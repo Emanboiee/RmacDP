@@ -57,11 +57,10 @@ sudo rm -rf /usr/local/libexec/rmacdp-logout-agent
 sudo rm -f ~SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.plist
 ```
 
-## Running multiple Roblox accounts
+## Notes & current limits
 
-You can connect to more than one macOS user at the same time from the same RmacDP window (each user gets its own viewer and isolated input routing).
-
-Because macOS's shared `/Applications/Roblox.app` blocks a second user from launching it at the same time, copy `Roblox.app` into each user's own `~/Applications/Roblox.app` folder.
+- **1 additional desktop for now:** RmacDP currently supports 1 extra macOS desktop at a time.
+- **Running Roblox on both accounts:** macOS's shared `/Applications/Roblox.app` blocks a second user from launching it at the same time — copy `Roblox.app` into the second user's own `~/Applications/Roblox.app` folder.
 
 ## Safety & troubleshooting
 
