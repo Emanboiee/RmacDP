@@ -511,6 +511,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var manualVideoPaused = false
     private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
+    private var disconnectTitlebarButton: NSButton?
     private var lastSyncedPasteboardCount = -1
     var autoSyncClipboard = true
     var onFocusChanged: ((Bool) -> Void)?
@@ -1372,6 +1373,27 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         pasteAccessory.layoutAttribute = .trailing
         window.addTitlebarAccessoryViewController(pasteAccessory)
         pasteClipboardButton = pasteBtn
+
+        let disconnectBtn = NSButton(title: "Disconnect", target: self, action: #selector(disconnectFromTitlebar))
+        disconnectBtn.bezelStyle = .texturedRounded
+        disconnectBtn.controlSize = .small
+        disconnectBtn.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        disconnectBtn.image = NSImage(systemSymbolName: "power", accessibilityDescription: "Disconnect")
+        disconnectBtn.imagePosition = .imageLeading
+        disconnectBtn.contentTintColor = .systemRed
+        disconnectBtn.toolTip = "Disconnect this viewer and log the remote account out."
+        let disconnectContainer = NSView(frame: NSRect(x: 0, y: 0, width: 102, height: PauseVideoTitlebar.height))
+        disconnectBtn.frame = NSRect(x: 4, y: 2, width: 94, height: PauseVideoTitlebar.height - 4)
+        disconnectContainer.addSubview(disconnectBtn)
+        let disconnectAccessory = NSTitlebarAccessoryViewController()
+        disconnectAccessory.view = disconnectContainer
+        disconnectAccessory.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(disconnectAccessory)
+        disconnectTitlebarButton = disconnectBtn
+    }
+
+    @objc private func disconnectFromTitlebar() {
+        window.performClose(nil)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
