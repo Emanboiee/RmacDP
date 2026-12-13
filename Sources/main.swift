@@ -1861,6 +1861,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let seg = NSSegmentedControl(labels: ["Connect", "Settings"], trackingMode: .selectOne, target: self, action: #selector(launcherTabChanged))
         seg.selectedSegment = 0
         seg.segmentStyle = .rounded
+        seg.setWidth(120, forSegment: 0)
+        seg.setWidth(120, forSegment: 1)
         return seg
     }()
     private var connectTabStack: NSStackView?
@@ -2020,21 +2022,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         window.isReleasedWhenClosed = false
         if !isOffConsole {
 #if RMACDP_EXPERIMENTAL
-            // The virtual-display controls and the dual-display warning need
-            // more vertical room than the standard launcher.
-            window.setContentSize(NSSize(width: 520, height: 560))
+            window.setContentSize(NSSize(width: 540, height: 520))
 #else
             window.setContentSize(NSSize(width: 520, height: 330))
 #endif
         }
 
+#if RMACDP_EXPERIMENTAL
+        let title = NSTextField(labelWithString: "RmacDP")
+        title.font = .systemFont(ofSize: 20, weight: .bold)
+        let instructions = NSTextField(wrappingLabelWithString:
+            "Run a second macOS desktop in the background with macro input shielding.")
+        instructions.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        instructions.textColor = .secondaryLabelColor
+#else
         let title = NSTextField(labelWithString: "Open a second desktop")
         title.font = .systemFont(ofSize: 23, weight: .semibold)
         let instructions = NSTextField(wrappingLabelWithString:
             "Create a standard macOS account and allow it in System Settings → General → Sharing → Screen Sharing.")
         instructions.textColor = .secondaryLabelColor
+#endif
 
+#if RMACDP_EXPERIMENTAL
+        let label = NSTextField(labelWithString: "Account")
+        label.alignment = .right
+        label.widthAnchor.constraint(equalToConstant: 76).isActive = true
+#else
         let label = NSTextField(labelWithString: "Account short name")
+#endif
         account.placeholderString = "e.g. macro-user"
         lastAccount = UserDefaults.standard.string(forKey: "account")
         updateRecentAccounts()
@@ -2060,17 +2075,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         connectionStatus.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         disconnect.isEnabled = false
 #if RMACDP_EXPERIMENTAL
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let viewerRow = NSStackView(views: [connectionStatus, busySpinner, spacer, shieldBadge, disconnect])
+        let viewerSpacer = NSView()
+        viewerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let viewerRow = NSStackView(views: [connectionStatus, viewerSpacer, disconnect])
         viewerRow.spacing = 10
         viewerRow.alignment = .centerY
+        let form = NSStackView(views: [label, account])
+        form.spacing = 8
+        form.alignment = .centerY
 #else
         let viewerRow = NSStackView(views: [connectionStatus, disconnect])
         viewerRow.spacing = 12
-#endif
         let form = NSStackView(views: [label, account, connect, reconnect])
         form.spacing = 8
+#endif
         account.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let defaults = UserDefaults.standard
@@ -2091,13 +2109,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                                        logOutOnClose]
 #if RMACDP_EXPERIMENTAL
         let heroHeader = makeExperimentalHeroHeader(title: title, instructions: instructions)
-        let setupRow = NSStackView(views: [screenSharingPill, accessibilityPill, logoutHelperPill, runtimePill, relaunchPill])
+        let setupSpacer = NSView()
+        setupSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let setupRow = NSStackView(views: [screenSharingPill, accessibilityPill, logoutHelperPill, runtimePill, setupSpacer, relaunchPill])
         setupRow.orientation = .horizontal
         setupRow.alignment = .centerY
-        setupRow.spacing = 8
+        setupRow.spacing = 6
+
+        let tabContainer = NSView()
+        launcherTabs.translatesAutoresizingMaskIntoConstraints = false
+        tabContainer.addSubview(launcherTabs)
+        NSLayoutConstraint.activate([
+            launcherTabs.centerXAnchor.constraint(equalTo: tabContainer.centerXAnchor),
+            launcherTabs.topAnchor.constraint(equalTo: tabContainer.topAnchor),
+            launcherTabs.bottomAnchor.constraint(equalTo: tabContainer.bottomAnchor),
+        ])
+
         let passLabel = NSTextField(labelWithString: "Password")
         passLabel.alignment = .right
-        passLabel.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        passLabel.widthAnchor.constraint(equalToConstant: 76).isActive = true
         passwordField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         visiblePasswordField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         passwordField.delegate = self
@@ -2129,12 +2159,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? true) ? .on : .off
         inputShield.forwardFocusedShortcuts = forwardShortcutsBox.state == .on
 
+        let actionSpacer = NSView()
+        actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let actionRow = NSStackView(views: [shieldBadge, busySpinner, actionSpacer, reconnect, connect])
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 8
+
+        let accountCard = makeTintedCard(views: [form, passwordRow, actionRow], tint: .systemBlue)
+
         let displayCard = makeTintedCard(
             views: makeExperimentalDisplayViews(),
             tint: .systemIndigo
         )
 
-        let connectStack = NSStackView(views: [form, passwordRow, viewerRow, displayCard])
+        let connectStack = NSStackView(views: [accountCard, displayCard, viewerRow])
         connectStack.orientation = .vertical
         connectStack.alignment = .leading
         connectStack.spacing = 12
@@ -2157,7 +2196,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         settingsStack.isHidden = true
         settingsTabStack = settingsStack
 
-        launcherViews = [heroHeader, setupRow, launcherTabs, connectStack, settingsStack]
+        let statusDivider = NSBox()
+        statusDivider.boxType = .separator
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+
+        launcherViews = [heroHeader, setupRow, tabContainer, connectStack, settingsStack, statusDivider]
 #endif
         let content = NSStackView(views: launcherViews)
         content.addArrangedSubview(status)
@@ -2171,24 +2214,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let view = NSView()
         view.addSubview(content)
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: view.topAnchor, constant: 24),
-            content.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            content.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-            form.widthAnchor.constraint(equalTo: content.widthAnchor),
+            content.topAnchor.constraint(equalTo: view.topAnchor, constant: 18),
+            content.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
+            content.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
             status.widthAnchor.constraint(equalTo: content.widthAnchor),
-            content.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -20),
+            content.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -16),
         ])
 #if RMACDP_EXPERIMENTAL
         heroHeader.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        setupRow.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        tabContainer.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         connectStack.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         settingsStack.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        statusDivider.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        accountCard.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
+        form.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
+        passwordRow.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
+        actionRow.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
         kbCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         sessionCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
-        passwordRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
         viewerRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
         displayCard.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
         experimentalWarning.widthAnchor.constraint(lessThanOrEqualTo: displayCard.widthAnchor, constant: -24).isActive = true
 #else
+        form.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         instructions.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
 #endif
         window.contentView = view
@@ -2249,8 +2298,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         icon.translatesAutoresizingMaskIntoConstraints = false
         iconBg.addSubview(icon)
         NSLayoutConstraint.activate([
-            iconBg.widthAnchor.constraint(equalToConstant: 46),
-            iconBg.heightAnchor.constraint(equalToConstant: 46),
+            iconBg.widthAnchor.constraint(equalToConstant: 40),
+            iconBg.heightAnchor.constraint(equalToConstant: 40),
             icon.centerXAnchor.constraint(equalTo: iconBg.centerXAnchor),
             icon.centerYAnchor.constraint(equalTo: iconBg.centerYAnchor),
         ])
@@ -2701,7 +2750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         func row(_ title: String, _ control: NSView) -> NSStackView {
             let label = NSTextField(labelWithString: title)
             label.alignment = .right
-            label.widthAnchor.constraint(equalToConstant: 92).isActive = true
+            label.widthAnchor.constraint(equalToConstant: 76).isActive = true
             let stack = NSStackView(views: [label, control])
             stack.orientation = .horizontal
             stack.alignment = .centerY
