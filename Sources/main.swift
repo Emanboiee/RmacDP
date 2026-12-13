@@ -2,7 +2,7 @@ import AppKit
 import Network
 import SystemConfiguration
 #if RMACDP_EXPERIMENTAL
-import Security
+import LocalAuthentication
 #endif
 
 // BEGIN display-guard-core
@@ -1710,13 +1710,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
     private let passwordField: NSSecureTextField = {
         let field = NSSecureTextField()
-        field.placeholderString = "Account password (auto-saved in Keychain)"
+        field.placeholderString = "Account password (auto-saved)"
         field.setAccessibilityLabel("Account password")
         return field
     }()
     private let visiblePasswordField: NSTextField = {
         let field = NSTextField()
-        field.placeholderString = "Account password (auto-saved in Keychain)"
+        field.placeholderString = "Account password (auto-saved)"
         field.setAccessibilityLabel("Account password")
         field.isHidden = true
         return field
@@ -2296,7 +2296,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         NSApp.terminate(nil)
     }
 
-    private static let keychainService = "local.rmacdp.experimental.account"
+    private static var savedPasswordsURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("RmacDP Experimental", isDirectory: true)
+            .appendingPathComponent("passwords.json")
+    }
 
     private var currentPassword: String {
         passwordVisible ? visiblePasswordField.stringValue : passwordField.stringValue
@@ -2327,23 +2332,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         togglePasswordLockButton.contentTintColor = passwordLocked ? .systemOrange : nil
     }
 
+    private func authenticateOwner(reason: String, completion: @escaping (Bool) -> Void) {
+        let ctx = LAContext()
+        var error: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
+        ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+            DispatchQueue.main.async { completion(success) }
+        }
+    }
+
     @objc private func togglePasswordVisibility() {
         guard !passwordLocked else { return }
-        let val = currentPassword
-        passwordVisible.toggle()
-        setCurrentPassword(val)
-        updatePasswordControls()
+        if passwordVisible {
+            let val = currentPassword
+            passwordVisible = false
+            setCurrentPassword(val)
+            updatePasswordControls()
+            return
+        }
+        authenticateOwner(reason: "view the saved account password") { [weak self] ok in
+            guard let self, ok, !self.passwordLocked else { return }
+            let val = self.currentPassword
+            self.passwordVisible = true
+            self.setCurrentPassword(val)
+            self.updatePasswordControls()
+        }
     }
 
     @objc private func togglePasswordLock() {
-        let val = currentPassword
-        passwordLocked.toggle()
-        UserDefaults.standard.set(passwordLocked, forKey: "passwordLocked")
-        setCurrentPassword(val)
-        if !username.isEmpty && !val.isEmpty {
-            savePasswordToKeychain(val, for: username)
+        if !passwordLocked {
+            let val = currentPassword
+            passwordLocked = true
+            UserDefaults.standard.set(true, forKey: "passwordLocked")
+            setCurrentPassword(val)
+            if !username.isEmpty && !val.isEmpty {
+                savePassword(val, for: username)
+            }
+            updatePasswordControls()
+            return
         }
-        updatePasswordControls()
+        authenticateOwner(reason: "unlock the saved account password") { [weak self] ok in
+            guard let self, ok else { return }
+            let val = self.currentPassword
+            self.passwordLocked = false
+            UserDefaults.standard.set(false, forKey: "passwordLocked")
+            self.setCurrentPassword(val)
+            self.updatePasswordControls()
+        }
+    }
+
+    private func readSavedPasswords() -> [String: String] {
+        guard let data = try? Data(contentsOf: Self.savedPasswordsURL),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    private func writeSavedPasswords(_ dict: [String: String]) {
+        let url = Self.savedPasswordsURL
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard let data = try? JSONEncoder().encode(dict) else { return }
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private func loadSavedPassword(for accountName: String) {
@@ -2352,45 +2407,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             setCurrentPassword("")
             return
         }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: trimmed,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-           let data = item as? Data,
-           let str = String(data: data, encoding: .utf8) {
-            setCurrentPassword(str)
-        } else {
-            setCurrentPassword("")
-        }
+        let saved = readSavedPasswords()[trimmed] ?? ""
+        setCurrentPassword(saved)
     }
 
-    private func savePasswordToKeychain(_ password: String, for accountName: String) {
+    private func savePassword(_ password: String, for accountName: String) {
         let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !password.isEmpty, let data = password.data(using: .utf8) else { return }
-        deletePasswordFromKeychain(for: trimmed)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: trimmed,
-            kSecValueData as String: data,
-        ]
-        _ = SecItemAdd(query as CFDictionary, nil)
+        guard !trimmed.isEmpty, !password.isEmpty else { return }
+        var dict = readSavedPasswords()
+        dict[trimmed] = password
+        writeSavedPasswords(dict)
     }
 
-    private func deletePasswordFromKeychain(for accountName: String) {
+    private func deletePassword(for accountName: String) {
         let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: trimmed,
-        ]
-        SecItemDelete(query as CFDictionary)
+        var dict = readSavedPasswords()
+        dict.removeValue(forKey: trimmed)
+        writeSavedPasswords(dict)
     }
 
     private func fitExperimentalWindowHeight() {
@@ -2417,9 +2451,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             }
             if !username.isEmpty {
                 if val.isEmpty {
-                    deletePasswordFromKeychain(for: username)
+                    deletePassword(for: username)
                 } else {
-                    savePasswordToKeychain(val, for: username)
+                    savePassword(val, for: username)
                 }
             }
             return
@@ -3470,7 +3504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
         let enteredPassword = currentPassword
         if !enteredPassword.isEmpty {
-            savePasswordToKeychain(enteredPassword, for: username)
+            savePassword(enteredPassword, for: username)
         }
         let viewer = DesktopViewer(username: username, password: enteredPassword.isEmpty ? nil : enteredPassword)
 #else

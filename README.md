@@ -7,7 +7,7 @@ Run a second macOS desktop in a background window on the same Mac — built for 
 - **Isolated background desktop:** Uses Apple's built-in Screen Sharing over localhost (`127.0.0.1`) with bundled `noVNC-ARD` — no external VNC client needed.
 - **Mandatory Macro Input Shield:** Blocks leaked HID/macro keystrokes and clicks from the secondary account from touching your main desktop, forwarding them directly into the remote session.
 - **Pause Video:** Stops video decoding while keeping input forwarding active (and switches the viewer to Observe mode so accidental clicks don't interfere).
-- **Auto-login with Keychain:** Save the secondary account's password in macOS Keychain with Show/Hide and Lock controls.
+- **Auto-login with protected password storage:** Auto-saves the secondary account's password locally (`0600`) with Show/Hide and Lock controls gated by Touch ID / macOS login password.
 - **Automatic Logout & Multi-Account Support:** Cleanly logs out the secondary account on disconnect, and supports running multiple isolated user accounts simultaneously.
 
 ## 5-Minute Quick Start
