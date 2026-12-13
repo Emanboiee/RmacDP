@@ -510,6 +510,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var latencyActivity: NSObjectProtocol?
     private var manualVideoPaused = false
     private var pauseVideoButton: NSButton?
+    private var pasteClipboardButton: NSButton?
+    private var lastSyncedPasteboardCount = -1
     /// Bumped by every pause request, reset, and disconnect. An asynchronous
     /// page answer only applies when it belongs to the newest request.
     private var pauseToggleGeneration = 0
@@ -1351,6 +1353,72 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         window.addTitlebarAccessoryViewController(accessory)
         pauseVideoButton = button
         updatePauseVideoButton()
+
+        let pasteBtn = NSButton(title: "Paste", target: self, action: #selector(pasteClipboardToRemote))
+        pasteBtn.bezelStyle = .texturedRounded
+        pasteBtn.controlSize = .small
+        pasteBtn.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        pasteBtn.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "Paste")
+        pasteBtn.imagePosition = .imageLeading
+        pasteBtn.isEnabled = false
+        pasteBtn.toolTip = "Send your Mac's clipboard to the remote desktop and press ⌘V."
+        let pasteContainer = NSView(frame: NSRect(x: 0, y: 0, width: 78, height: PauseVideoTitlebar.height))
+        pasteBtn.frame = NSRect(x: 4, y: 2, width: 70, height: PauseVideoTitlebar.height - 4)
+        pasteContainer.addSubview(pasteBtn)
+        let pasteAccessory = NSTitlebarAccessoryViewController()
+        pasteAccessory.view = pasteContainer
+        pasteAccessory.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(pasteAccessory)
+        pasteClipboardButton = pasteBtn
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        syncLocalClipboardToRemote()
+    }
+
+    private func syncLocalClipboardToRemote(force: Bool = false, completion: (() -> Void)? = nil) {
+        guard !stopped, connectionUp else {
+            completion?()
+            return
+        }
+        let pb = NSPasteboard.general
+        if !force && pb.changeCount == lastSyncedPasteboardCount {
+            completion?()
+            return
+        }
+        guard let text = pb.string(forType: .string), !text.isEmpty,
+              let json = try? JSONEncoder().encode(text),
+              let lit = String(data: json, encoding: .utf8) else {
+            completion?()
+            return
+        }
+        lastSyncedPasteboardCount = pb.changeCount
+        webView.evaluateJavaScript(
+            """
+            (() => {
+              const el = document.getElementById('noVNC_clipboard_text');
+              if (!el) return false;
+              el.value = \(lit);
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              return true;
+            })();
+            """
+        ) { _, _ in
+            completion?()
+        }
+    }
+
+    @objc private func pasteClipboardToRemote() {
+        guard !stopped, connectionUp, !manualVideoPaused else { return }
+        syncLocalClipboardToRemote(force: true) { [weak self] in
+            guard let self, !self.stopped, self.connectionUp else { return }
+            // Brief delay so ARD delivers the clipboard packet before Cmd+V.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self, !self.stopped, self.connectionUp else { return }
+                let cmdV = "[{\"type\":\"key\",\"keysym\":65515,\"down\":true},{\"type\":\"key\",\"keysym\":118,\"down\":true},{\"type\":\"key\",\"keysym\":118,\"down\":false},{\"type\":\"key\",\"keysym\":65515,\"down\":false}]"
+                self.forwardForeignInputBatch(cmdV)
+            }
+        }
     }
 
     /// Sets the title, symbol, and accessibility label that belong to one pause
@@ -1372,6 +1440,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             frameSeen: frameSeen, dualMode: dualMode, dualVerified: dualVerified,
             fixedMode: fixedMode, fixedVerified: fixedVerified)
         applyPauseVideoButtonContent(button, paused: manualVideoPaused)
+        pasteClipboardButton?.isEnabled = !stopped && connectionUp && !manualVideoPaused
     }
 
     /// Clears the local pause claim and invalidates any in-flight page answer.
