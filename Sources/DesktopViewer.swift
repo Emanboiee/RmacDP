@@ -1424,7 +1424,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             // Brief delay so ARD delivers the clipboard packet before Cmd+V.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self, !self.stopped, self.connectionUp else { return }
-                let cmdV = "[{\"type\":\"key\",\"keysym\":65515,\"down\":true},{\"type\":\"key\",\"keysym\":118,\"down\":true},{\"type\":\"key\",\"keysym\":118,\"down\":false},{\"type\":\"key\",\"keysym\":65515,\"down\":false}]"
+                let cmdV = "[{\"kind\":\"key\",\"keysym\":65515,\"down\":true},{\"kind\":\"key\",\"keysym\":118,\"down\":true},{\"kind\":\"key\",\"keysym\":118,\"down\":false},{\"kind\":\"key\",\"keysym\":65515,\"down\":false}]"
                 self.forwardForeignInputBatch(cmdV)
             }
         }

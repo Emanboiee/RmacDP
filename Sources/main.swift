@@ -1617,12 +1617,12 @@ final class ForeignInputShield {
 
     private func sendRemoteShortcut(uid: uid_t, keysym: UInt32, shift: Bool) {
         var events: [String] = []
-        events.append("{\"type\":\"key\",\"keysym\":65515,\"down\":true}")
-        if shift { events.append("{\"type\":\"key\",\"keysym\":65505,\"down\":true}") }
-        events.append("{\"type\":\"key\",\"keysym\":\(keysym),\"down\":true}")
-        events.append("{\"type\":\"key\",\"keysym\":\(keysym),\"down\":false}")
-        if shift { events.append("{\"type\":\"key\",\"keysym\":65505,\"down\":false}") }
-        events.append("{\"type\":\"key\",\"keysym\":65515,\"down\":false}")
+        events.append("{\"kind\":\"key\",\"keysym\":65515,\"down\":true}")
+        if shift { events.append("{\"kind\":\"key\",\"keysym\":65505,\"down\":true}") }
+        events.append("{\"kind\":\"key\",\"keysym\":\(keysym),\"down\":true}")
+        events.append("{\"kind\":\"key\",\"keysym\":\(keysym),\"down\":false}")
+        if shift { events.append("{\"kind\":\"key\",\"keysym\":65505,\"down\":false}") }
+        events.append("{\"kind\":\"key\",\"keysym\":65515,\"down\":false}")
         let payload = "[" + events.joined(separator: ",") + "]"
         DispatchQueue.main.async { [weak self] in
             self?.onForwardBatch?(uid, payload)
