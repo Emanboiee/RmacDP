@@ -1338,10 +1338,21 @@ final class ForeignInputShield {
     private var translator = ForeignInputTranslator()
     private var pendingByUID: [uid_t: [String]] = [:]
     private var drainScheduled = false
+    private var focusedViewerUID: uid_t?
+    private var interceptedLocalKeyCodes: Set<Int64> = []
 
     /// Invoked asynchronously on the main queue with `(sourceUID, jsonArrayPayload)`
     /// for each batch of dropped foreign events that have an RFB translation.
     var onForwardBatch: ((uid_t, String) -> Void)?
+    /// Invoked on the main queue when ⌘V is pressed inside a focused viewer.
+    var onPasteShortcut: ((uid_t) -> Void)?
+
+    func setFocusedViewerUID(_ uid: uid_t?) {
+        stateLock.lock()
+        focusedViewerUID = uid
+        if uid == nil { interceptedLocalKeyCodes.removeAll() }
+        stateLock.unlock()
+    }
 
     var isActive: Bool {
         stateLock.lock()
@@ -1431,6 +1442,9 @@ final class ForeignInputShield {
                 shield.enqueueForeignEvent(type: type, event: event, uid: uid_t(srcUID))
                 return nil
             }
+            if shield.handleFocusedViewerShortcut(type: type, event: event) {
+                return nil
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -1508,6 +1522,94 @@ final class ForeignInputShield {
         stateLock.unlock()
         if let activeTap {
             CGEvent.tapEnable(tap: activeTap, enable: true)
+        }
+    }
+
+    private func handleFocusedViewerShortcut(type: CGEventType, event: CGEvent) -> Bool {
+        guard type == .keyDown || type == .keyUp else { return false }
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        stateLock.lock()
+        let targetUID = focusedViewerUID
+        let wasIntercepted = interceptedLocalKeyCodes.contains(keyCode)
+        stateLock.unlock()
+
+        if type == .keyUp {
+            guard wasIntercepted else { return false }
+            stateLock.lock()
+            interceptedLocalKeyCodes.remove(keyCode)
+            stateLock.unlock()
+            return true
+        }
+
+        guard let uid = targetUID else { return false }
+        let flags = event.flags
+        let hasCmd = flags.contains(.maskCommand)
+        let hasOpt = flags.contains(.maskAlternate)
+        let hasCtrl = flags.contains(.maskControl)
+        let hasShift = flags.contains(.maskShift)
+
+        // Never intercept RmacDP's own Quit (⌘Q) or Disconnect All (⌘⇧D).
+        if hasCmd && keyCode == 0x0C { return false }
+        if hasCmd && hasShift && keyCode == 0x02 { return false }
+
+        // ⌘V -> sync Mac clipboard then paste on remote desktop.
+        if hasCmd && !hasOpt && !hasCtrl && !hasShift && keyCode == 0x09 {
+            stateLock.lock()
+            interceptedLocalKeyCodes.insert(keyCode)
+            stateLock.unlock()
+            DispatchQueue.main.async { [weak self] in
+                self?.onPasteShortcut?(uid)
+            }
+            return true
+        }
+
+        // Alt+Tab or Cmd+Tab -> remote Cmd+Tab (with Shift if held).
+        if (hasOpt || hasCmd) && !hasCtrl && keyCode == 0x30 {
+            stateLock.lock()
+            interceptedLocalKeyCodes.insert(keyCode)
+            stateLock.unlock()
+            sendRemoteShortcut(uid: uid, keysym: 0xFF09, shift: hasShift)
+            return true
+        }
+
+        // Common macOS Cmd shortcuts forwarded straight to the remote desktop.
+        let cmdMap: [Int64: UInt32] = [
+            0x31: 0x0020, // Space (Spotlight)
+            0x08: 0x0063, // C
+            0x07: 0x0078, // X
+            0x00: 0x0061, // A
+            0x06: 0x007A, // Z
+            0x0D: 0x0077, // W
+            0x11: 0x0074, // T
+            0x2D: 0x006E, // N
+            0x0F: 0x0072, // R
+            0x25: 0x006C, // L
+            0x03: 0x0066, // F
+            0x04: 0x0068, // H
+            0x2E: 0x006D, // M
+            0x32: 0x0060, // ` (switch windows)
+        ]
+        if hasCmd && !hasOpt && !hasCtrl, let keysym = cmdMap[keyCode] {
+            stateLock.lock()
+            interceptedLocalKeyCodes.insert(keyCode)
+            stateLock.unlock()
+            sendRemoteShortcut(uid: uid, keysym: keysym, shift: hasShift)
+            return true
+        }
+        return false
+    }
+
+    private func sendRemoteShortcut(uid: uid_t, keysym: UInt32, shift: Bool) {
+        var events: [String] = []
+        events.append("{\"type\":\"key\",\"keysym\":65515,\"down\":true}")
+        if shift { events.append("{\"type\":\"key\",\"keysym\":65505,\"down\":true}") }
+        events.append("{\"type\":\"key\",\"keysym\":\(keysym),\"down\":true}")
+        events.append("{\"type\":\"key\",\"keysym\":\(keysym),\"down\":false}")
+        if shift { events.append("{\"type\":\"key\",\"keysym\":65505,\"down\":false}") }
+        events.append("{\"type\":\"key\",\"keysym\":65515,\"down\":false}")
+        let payload = "[" + events.joined(separator: ",") + "]"
+        DispatchQueue.main.async { [weak self] in
+            self?.onForwardBatch?(uid, payload)
         }
     }
 
@@ -1947,6 +2049,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         inputShield.onForwardBatch = { [weak self] userID, jsonArrayPayload in
             self?.desktopViewers[userID]?.forwardForeignInputBatch(jsonArrayPayload)
         }
+        inputShield.onPasteShortcut = { [weak self] userID in
+            self?.desktopViewers[userID]?.pasteClipboardToRemote()
+        }
 #endif
         updateLaunchOptions()
 
@@ -2143,6 +2248,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             window.center()
         }
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        inputShield.setFocusedViewerUID(nil)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -3511,6 +3620,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let viewer = DesktopViewer(username: username)
 #endif
         viewer.targetAccount = username
+#if RMACDP_EXPERIMENTAL
+        viewer.onFocusChanged = { [weak self] focused in
+            self?.inputShield.setFocusedViewerUID(focused ? userID : nil)
+        }
+#endif
         desktopViewers[userID] = viewer
 #if RMACDP_EXPERIMENTAL
         viewerDisplayConfigurations[userID] = displayConfiguration

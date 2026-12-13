@@ -512,6 +512,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
     private var lastSyncedPasteboardCount = -1
+    var onFocusChanged: ((Bool) -> Void)?
     /// Bumped by every pause request, reset, and disconnect. An asynchronous
     /// page answer only applies when it belongs to the newest request.
     private var pauseToggleGeneration = 0
@@ -1374,6 +1375,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     func windowDidBecomeKey(_ notification: Notification) {
         syncLocalClipboardToRemote()
+        onFocusChanged?(connectionUp && !manualVideoPaused && !stopped)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        onFocusChanged?(false)
     }
 
     private func syncLocalClipboardToRemote(force: Bool = false, completion: (() -> Void)? = nil) {
@@ -1408,7 +1414,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
     }
 
-    @objc private func pasteClipboardToRemote() {
+    @objc func pasteClipboardToRemote() {
         guard !stopped, connectionUp, !manualVideoPaused else { return }
         syncLocalClipboardToRemote(force: true) { [weak self] in
             guard let self, !self.stopped, self.connectionUp else { return }
@@ -1441,6 +1447,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             fixedMode: fixedMode, fixedVerified: fixedVerified)
         applyPauseVideoButtonContent(button, paused: manualVideoPaused)
         pasteClipboardButton?.isEnabled = !stopped && connectionUp && !manualVideoPaused
+        if window.isKeyWindow {
+            onFocusChanged?(!stopped && connectionUp && !manualVideoPaused)
+        }
     }
 
     /// Clears the local pause claim and invalidates any in-flight page answer.
