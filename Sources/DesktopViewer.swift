@@ -512,6 +512,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
     private var lastSyncedPasteboardCount = -1
+    var autoSyncClipboard = true
     var onFocusChanged: ((Bool) -> Void)?
     /// Bumped by every pause request, reset, and disconnect. An asynchronous
     /// page answer only applies when it belongs to the newest request.
@@ -1374,7 +1375,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        syncLocalClipboardToRemote()
+        if autoSyncClipboard {
+            syncLocalClipboardToRemote()
+        }
         onFocusChanged?(connectionUp && !manualVideoPaused && !stopped)
     }
 

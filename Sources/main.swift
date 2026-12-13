@@ -1340,6 +1340,21 @@ final class ForeignInputShield {
     private var drainScheduled = false
     private var focusedViewerUID: uid_t?
     private var interceptedLocalKeyCodes: Set<Int64> = []
+    private var shortcutsEnabled = true
+
+    var forwardFocusedShortcuts: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return shortcutsEnabled
+        }
+        set {
+            stateLock.lock()
+            shortcutsEnabled = newValue
+            if !newValue { interceptedLocalKeyCodes.removeAll() }
+            stateLock.unlock()
+        }
+    }
 
     /// Invoked asynchronously on the main queue with `(sourceUID, jsonArrayPayload)`
     /// for each batch of dropped foreign events that have an RFB translation.
@@ -1529,6 +1544,7 @@ final class ForeignInputShield {
         guard type == .keyDown || type == .keyUp else { return false }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         stateLock.lock()
+        let enabled = shortcutsEnabled
         let targetUID = focusedViewerUID
         let wasIntercepted = interceptedLocalKeyCodes.contains(keyCode)
         stateLock.unlock()
@@ -1541,7 +1557,7 @@ final class ForeignInputShield {
             return true
         }
 
-        guard let uid = targetUID else { return false }
+        guard enabled, let uid = targetUID else { return false }
         let flags = event.flags
         let hasCmd = flags.contains(.maskCommand)
         let hasOpt = flags.contains(.maskAlternate)
@@ -1841,6 +1857,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }()
     private var passwordVisible = false
     private var passwordLocked = false
+    private lazy var launcherTabs: NSSegmentedControl = {
+        let seg = NSSegmentedControl(labels: ["Connect", "Settings"], trackingMode: .selectOne, target: self, action: #selector(launcherTabChanged))
+        seg.selectedSegment = 0
+        seg.segmentStyle = .rounded
+        return seg
+    }()
+    private var connectTabStack: NSStackView?
+    private var settingsTabStack: NSStackView?
+    private lazy var forwardShortcutsBox = NSButton(
+        checkboxWithTitle: "Forward system shortcuts in viewer (⌘Tab, ⌥Tab, ⌘Space, ⌘C/V/W…)",
+        target: self, action: #selector(updateLaunchOptions)
+    )
+    private lazy var autoSyncClipboardBox = NSButton(
+        checkboxWithTitle: "Auto-sync Mac clipboard when focusing viewer",
+        target: self, action: #selector(updateLaunchOptions)
+    )
 #endif
     private let connectionStatus = NSTextField(labelWithString: "Starting local relay…")
     private lazy var reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectViewer))
@@ -2059,13 +2091,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                                        logOutOnClose]
 #if RMACDP_EXPERIMENTAL
         let heroHeader = makeExperimentalHeroHeader(title: title, instructions: instructions)
-        launcherViews.removeFirst(2)
-        launcherViews.insert(heroHeader, at: 0)
         let setupRow = NSStackView(views: [screenSharingPill, accessibilityPill, logoutHelperPill, runtimePill, relaunchPill])
         setupRow.orientation = .horizontal
         setupRow.alignment = .centerY
         setupRow.spacing = 8
-        launcherViews.insert(setupRow, at: 1)
         let passLabel = NSTextField(labelWithString: "Password")
         passLabel.alignment = .right
         passLabel.widthAnchor.constraint(equalToConstant: 92).isActive = true
@@ -2093,15 +2122,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         passwordRow.orientation = .horizontal
         passwordRow.alignment = .centerY
         passwordRow.spacing = 6
-        launcherViews.insert(passwordRow, at: 3)
         passwordLocked = defaults.bool(forKey: "passwordLocked")
         loadSavedPassword(for: account.stringValue)
         updatePasswordControls()
+        forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
+        autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? true) ? .on : .off
+        inputShield.forwardFocusedShortcuts = forwardShortcutsBox.state == .on
+
         let displayCard = makeTintedCard(
             views: makeExperimentalDisplayViews(),
             tint: .systemIndigo
         )
-        launcherViews.append(displayCard)
+
+        let connectStack = NSStackView(views: [form, passwordRow, viewerRow, displayCard])
+        connectStack.orientation = .vertical
+        connectStack.alignment = .leading
+        connectStack.spacing = 12
+        connectTabStack = connectStack
+
+        let kbHeading = NSTextField(labelWithString: "Keyboard & Clipboard")
+        kbHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        kbHeading.textColor = .systemBlue
+        let kbCard = makeTintedCard(views: [kbHeading, forwardShortcutsBox, autoSyncClipboardBox], tint: .systemBlue)
+
+        let sessionHeading = NSTextField(labelWithString: "Session & Power")
+        sessionHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        sessionHeading.textColor = .systemTeal
+        let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose], tint: .systemTeal)
+
+        let settingsStack = NSStackView(views: [kbCard, sessionCard])
+        settingsStack.orientation = .vertical
+        settingsStack.alignment = .leading
+        settingsStack.spacing = 12
+        settingsStack.isHidden = true
+        settingsTabStack = settingsStack
+
+        launcherViews = [heroHeader, setupRow, launcherTabs, connectStack, settingsStack]
 #endif
         let content = NSStackView(views: launcherViews)
         content.addArrangedSubview(status)
@@ -2124,9 +2180,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         ])
 #if RMACDP_EXPERIMENTAL
         heroHeader.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        passwordRow.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        viewerRow.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        displayCard.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        connectStack.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        settingsStack.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        kbCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
+        sessionCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
+        passwordRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
+        viewerRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
+        displayCard.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
         experimentalWarning.widthAnchor.constraint(lessThanOrEqualTo: displayCard.widthAnchor, constant: -24).isActive = true
 #else
         instructions.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
@@ -2536,6 +2596,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         writeSavedPasswords(dict)
     }
 
+    @objc private func launcherTabChanged() {
+        let showSettings = launcherTabs.selectedSegment == 1
+        connectTabStack?.isHidden = showSettings
+        settingsTabStack?.isHidden = !showSettings
+        fitExperimentalWindowHeight()
+    }
+
     private func fitExperimentalWindowHeight() {
         guard !isOffConsole, let content = launcherContent else { return }
         content.layoutSubtreeIfNeeded()
@@ -2589,6 +2656,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         UserDefaults.standard.set(minimizeLauncher.state == .on, forKey: "minimizeLauncher")
         UserDefaults.standard.set(logOutOnClose.state == .on, forKey: "logOutOnClose")
 #if RMACDP_EXPERIMENTAL
+        let forwardShortcuts = forwardShortcutsBox.state == .on
+        let autoClipboard = autoSyncClipboardBox.state == .on
+        UserDefaults.standard.set(forwardShortcuts, forKey: "forwardSystemShortcuts")
+        UserDefaults.standard.set(autoClipboard, forKey: "autoSyncClipboard")
+        inputShield.forwardFocusedShortcuts = forwardShortcuts
+        for viewer in desktopViewers.values {
+            viewer.autoSyncClipboard = autoClipboard
+        }
         if !inputShield.isActive && !inputShield.start(promptForAccessibility: true) {
             status.stringValue = "Grant Accessibility to activate the input shield before connecting."
         }
@@ -3616,6 +3691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             savePassword(enteredPassword, for: username)
         }
         let viewer = DesktopViewer(username: username, password: enteredPassword.isEmpty ? nil : enteredPassword)
+        viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
 #else
         let viewer = DesktopViewer(username: username)
 #endif
