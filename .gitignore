@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+._*
+
+# Built app bundles & staging
+*.app/
+.build-experimental/
+dist/
+*.zip
+*.dmg
+
+# Local trials, backups & diagnostics
+Backups/
+.backup-*/
+*Trial/
+*Trial-*/
+evidence/
+
+# Legacy scratch files
+Launch macrdp.command
+macrdp-low.rdp
+rmacdp.py
