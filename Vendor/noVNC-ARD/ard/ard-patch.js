@@ -2949,7 +2949,8 @@ Websock.prototype.enableEncryption = function (cbcCipher, sha1Fn, iv) {
     this._encRecvIV = new Uint8Array(iv);
     this._encSendSeq = 0;
     this._encRecvSeq = 0;
-    this._encRecvBuf = new Uint8Array(0); // Accumulation buffer for incoming
+    this._encRecvBuf = new Uint8Array(2); // Scratch for one split record
+    this._encRecvUsed = 0;
     Log.Info("ARD: Websock encryption initialized");
 };
 
@@ -3013,39 +3014,55 @@ Websock.prototype._encryptedFlush = function () {
 };
 
 Websock.prototype._encryptedRecv = function (incoming) {
-    // Append incoming to accumulation buffer
-    const newBuf = new Uint8Array(this._encRecvBuf.length + incoming.length);
-    newBuf.set(this._encRecvBuf);
-    newBuf.set(incoming, this._encRecvBuf.length);
-    this._encRecvBuf = newBuf;
-
+    // Process complete records directly from the WebSocket message. Only a
+    // split record needs storage across calls, bounded by its 16-bit length.
+    let pos = 0;
     let processed = false;
-    while (this._encRecvBuf.length >= 2) {
-        // Stop processing if the connection has been torn down
+    while (pos < incoming.length) {
         if (this.readyState !== 'open') {
             Log.Warn("ARD: _encryptedRecv stopping — socket no longer open");
-            this._encRecvBuf = new Uint8Array(0);
+            this._encRecvUsed = 0;
             return;
         }
-
-        // Read ciphertext length
-        const ctLen = (this._encRecvBuf[0] << 8) | this._encRecvBuf[1];
+        let used = this._encRecvUsed;
+        if (used === 0 && incoming.length - pos === 1) {
+            this._encRecvBuf[0] = incoming[pos];
+            this._encRecvUsed = 1;
+            break;
+        }
+        if (used === 1) {
+            this._encRecvBuf[used++] = incoming[pos++];
+        }
+        const ctLen = used ? (this._encRecvBuf[0] << 8) | this._encRecvBuf[1]
+                           : (incoming[pos] << 8) | incoming[pos + 1];
         if (ctLen === 0 || ctLen % 16 !== 0) {
             Log.Error("ARD: Invalid encrypted packet length: " + ctLen);
-            this._encRecvBuf = new Uint8Array(0);
+            this._encRecvUsed = 0;
             return;
         }
 
-        if (this._encRecvBuf.length < 2 + ctLen) {
-            break; // Wait for more data
+        const end = 2 + ctLen;
+        let ct;
+        if (!used && incoming.length - pos >= end) {
+            ct = incoming.subarray(pos + 2, pos + end);
+            pos += end;
+        } else {
+            if (this._encRecvBuf.length < end) {
+                const next = new Uint8Array(end);
+                next.set(this._encRecvBuf.subarray(0, used));
+                this._encRecvBuf = next;
+            }
+            const take = Math.min(end - used, incoming.length - pos);
+            this._encRecvBuf.set(incoming.subarray(pos, pos + take), used);
+            pos += take;
+            this._encRecvUsed = used + take;
+            if (this._encRecvUsed < end) break;
+            ct = this._encRecvBuf.subarray(2, end);
+            this._encRecvUsed = 0;
         }
 
-        // Extract and decrypt
-        const ct = this._encRecvBuf.slice(2, 2 + ctLen);
-        this._encRecvBuf = this._encRecvBuf.slice(2 + ctLen);
-
         const result = this._encCipher.decrypt(ct, this._encRecvIV);
-        this._encRecvIV = new Uint8Array(ct.slice(ct.length - 16)); // Last ciphertext block
+        this._encRecvIV = result.iv;
         const plaintext = result.data;
 
         // Extract payload: [u16be(payloadLen)][vncData][padding][SHA-1(20)]
@@ -3077,11 +3094,9 @@ Websock.prototype._encryptedRecv = function (incoming) {
         // Append decrypted VNC data to receive queue
         const vncData = plaintext.subarray(2, 2 + payloadLen);
         if (vncData.length > 0) {
-            // Debug: log first byte (VNC message type) of each decrypted packet
-            Log.Debug("ARD enc-recv: seq=" + (this._encRecvSeq - 1) +
-                      " len=" + vncData.length +
-                      " type=0x" + vncData[0].toString(16) +
-                      (vncData.length > 1 ? " [" + Array.from(vncData.subarray(0, Math.min(8, vncData.length))).map(b => b.toString(16).padStart(2, '0')).join(' ') + "]" : ""));
+            if (Log.getLogging() === 'debug') {
+                Log.Debug("ARD enc-recv: seq=" + (this._encRecvSeq - 1) + " len=" + vncData.length);
+            }
             if (this._rQlen === this._rQi) {
                 this._rQlen = 0;
                 this._rQi = 0;

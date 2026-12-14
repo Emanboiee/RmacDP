@@ -102,6 +102,7 @@ before(() => {
     for (const file of ['DesktopViewer.swift', 'main.swift', 'remote-clicker.js', 'viewer-relay.mjs']) {
         fs.writeFileSync(path.join(copy, 'Sources', file), `// scratch ${file}\n`);
     }
+    fs.cpSync(path.join(repository, 'Sources', 'Icons'), path.join(copy, 'Sources', 'Icons'), {recursive: true});
     fs.mkdirSync(path.join(copy, 'Sources', 'LogoutAgent'), { recursive: true });
     fs.writeFileSync(path.join(copy, 'Sources', 'LogoutAgent', 'main.swift'), '// scratch agent\n');
     writeExecutable(path.join(copy, 'install-logout-helper.sh'),
@@ -164,6 +165,10 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
     assert.equal(result.status, 0, result.stderr);
 
     const built = path.join(copy, 'RmacDP Experimental.app');
+    for (const icon of ['RmacDPDark.icns', 'RmacDPLight.icns']) {
+        assert.equal(sha256(path.join(built, 'Contents', 'Resources', icon)),
+                     sha256(path.join(repository, 'Sources', 'Icons', icon)));
+    }
     const bundledAgent = agentExecutable(path.join(built, 'Contents', 'Helpers'));
     assert.equal(sha256(bundledAgent), originalHash);
     assert.equal(sha256(agentExecutable()), originalHash);

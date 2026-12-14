@@ -96,6 +96,7 @@ fi
 plutil -lint "$plist" >/dev/null
 
 # --- resources (same set as build-app.sh, all current vendor files) ----------
+cp Sources/Icons/RmacDP{Dark,Light}.icns "$stage_app/Contents/Resources/"
 ditto Vendor/noVNC-ARD "$stage_app/Contents/Resources/noVNC-ARD"
 cp Sources/remote-clicker.js "$stage_app/Contents/Resources/noVNC-ARD/remote-clicker.js"
 cp Sources/viewer-relay.mjs "$stage_app/Contents/Resources/viewer-relay.mjs"

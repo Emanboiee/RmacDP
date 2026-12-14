@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Sources/Icons/RmacDPDark.png">
+  <img alt="" width="96" src="Sources/Icons/RmacDPLight.png">
+</picture>
+
 # RmacDP
 
 Run a second macOS user account in a window on your Mac so your macro can run in the background while you use your main desktop normally.

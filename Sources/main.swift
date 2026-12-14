@@ -371,6 +371,21 @@ struct FixedResolutionGuard: Equatable {
         return sawCurrent ? .currentUserOnly : .currentUserMissing
     }
 
+    /// Skip history only when current evidence already forces loggedIn.
+    /// Never reuse a logout result across samples or connection attempts.
+    static func needsLoginwindowLog(owner: uid_t?, domain: LaunchctlDomainState?,
+                                    consoleList: ConsoleSessionListState,
+                                    processTable: String?, currentUserID: uid_t,
+                                    targetUserID: uid_t) -> Bool {
+        guard owner == targetUserID || domain == .inconclusive || consoleList == .targetPresent
+        else { return false }
+        // A conflicting owner has separate precedence in accountSession.
+        if let owner, owner != currentUserID && owner != targetUserID && owner != 0 { return true }
+        if domain == .exists { return false }
+        return loginwindowTable(processTable, currentUserID: currentUserID,
+                                targetUserID: targetUserID) != .targetPresent
+    }
+
     /// Extracts the loginwindow PID that emitted a unified-log line.
     private static func loginwindowPID(in line: String) -> Int32? {
         guard let range = line.range(of: "loginwindow[") else { return nil }
@@ -2438,7 +2453,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var pendingLogoutRequests: [Process] = []
 #endif
 
+    private var appearanceObservation: NSKeyValueObservation?
+    private let launcherIcon = NSImageView()
+
+    private func updateAppIcon(for appearance: NSAppearance) {
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let name = dark ? "RmacDPDark" : "RmacDPLight"
+        guard let url = Bundle.main.url(forResource: name, withExtension: "icns"),
+              let image = NSImage(contentsOf: url) else { return }
+        NSApp.applicationIconImage = image
+        launcherIcon.image = image
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) {
+            [weak self] app, _ in
+            self?.updateAppIcon(for: app.effectiveAppearance)
+        }
 #if RMACDP_EXPERIMENTAL
         window.title = "RmacDP Experimental"
 #else
@@ -2726,27 +2757,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private func makeExperimentalHeroHeader(title: NSTextField, instructions: NSTextField) -> NSStackView {
-        let iconBg = NSView()
-        iconBg.wantsLayer = true
-        iconBg.layer?.cornerRadius = 12
-        iconBg.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.16).cgColor
-        iconBg.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.35).cgColor
-        iconBg.layer?.borderWidth = 1
-        iconBg.translatesAutoresizingMaskIntoConstraints = false
-
-        let icon = NSImageView()
-        if let sym = NSImage(systemSymbolName: "desktopcomputer", accessibilityDescription: "RmacDP") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
-            icon.image = sym.withSymbolConfiguration(cfg)
-        }
-        icon.contentTintColor = .systemBlue
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        iconBg.addSubview(icon)
+        launcherIcon.imageScaling = .scaleProportionallyUpOrDown
+        launcherIcon.translatesAutoresizingMaskIntoConstraints = false
+        launcherIcon.setAccessibilityElement(false)
         NSLayoutConstraint.activate([
-            iconBg.widthAnchor.constraint(equalToConstant: 40),
-            iconBg.heightAnchor.constraint(equalToConstant: 40),
-            icon.centerXAnchor.constraint(equalTo: iconBg.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: iconBg.centerYAnchor),
+            launcherIcon.widthAnchor.constraint(equalToConstant: 48),
+            launcherIcon.heightAnchor.constraint(equalToConstant: 48),
         ])
 
         title.textColor = .labelColor
@@ -2757,7 +2773,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         instructions.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let header = NSStackView(views: [iconBg, textCol])
+        let header = NSStackView(views: [launcherIcon, textCol])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 12
@@ -3607,11 +3623,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let consoleList = FixedResolutionGuard.consoleSessionList(
             entries, currentUserName: NSUserName(), currentUserID: getuid(),
             targetUserName: username, targetUserID: userID)
-        // The log scan is the expensive source. It only matters when a stale
-        // target session could otherwise be mistaken for a live one.
-        let needsLoginwindowLog = owner == userID
-            || domainState == .inconclusive
-            || consoleList == .targetPresent
+        let needsLoginwindowLog = FixedResolutionGuard.needsLoginwindowLog(
+            owner: owner, domain: domainState, consoleList: consoleList,
+            processTable: processTable?.output, currentUserID: getuid(), targetUserID: userID)
         return LogoutEvidence(
             targetUserID: userID,
             targetUserName: username,
@@ -4320,11 +4334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let consoleList = FixedResolutionGuard.consoleSessionList(
             consoleEntries, currentUserName: NSUserName(), currentUserID: getuid(),
             targetUserName: username, targetUserID: userID)
-        // The log scan is the expensive source. It only matters when a stale
-        // target session could otherwise be mistaken for a live one.
-        let needsLoginwindowLog = consoleOwner == userID
-            || domainState == .inconclusive
-            || consoleList == .targetPresent
+        let needsLoginwindowLog = FixedResolutionGuard.needsLoginwindowLog(
+            owner: consoleOwner, domain: domainState, consoleList: consoleList,
+            processTable: processTable?.output, currentUserID: getuid(), targetUserID: userID)
         let loginwindowLog = needsLoginwindowLog
             ? loginwindowLogOutput(since: Self.fixedResolutionLogWindow) : nil
         let target = FixedResolutionGuard.accountSession(

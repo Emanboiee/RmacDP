@@ -46,6 +46,25 @@ export default class MvsBitstream {
         return value;
     }
 
+    // In partial updates each unchanged tile is 00. Consume only complete
+    // pairs, even when a variable-length tile left us between bytes.
+    skipZeroPairs(limit) {
+        const start = this._bytePos * 8 + this._bitPos;
+        const end = Math.min(start + limit * 2, this._length * 8);
+        let bit = start;
+        while (bit < end) {
+            const byte = this._data[this._offset + (bit >>> 3)];
+            const remaining = 8 - (bit & 7);
+            if (byte & ((1 << remaining) - 1)) break;
+            bit += remaining;
+        }
+        const pairs = Math.floor((Math.min(bit, end) - start) / 2);
+        const next = start + pairs * 2;
+        this._bytePos = next >>> 3;
+        this._bitPos = next & 7;
+        return pairs;
+    }
+
     readByte() {
         return this.readBits(8);
     }

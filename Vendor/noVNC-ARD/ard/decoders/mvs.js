@@ -354,6 +354,11 @@ export default class ArdMVSDecoder {
 
         try {
             for (let tileIdx = 0; tileIdx < totalTiles; tileIdx++) {
+                const kind = bs.readBits(2);
+                if (kind === 0) {
+                    tileIdx += bs.skipZeroPairs(totalTiles - tileIdx - 1);
+                    continue;
+                }
                 const tileCol = tileIdx % tilesX;
                 const tileRow = (tileIdx - tileCol) / tilesX;
                 const tileX = x + tileCol * 8;
@@ -364,10 +369,7 @@ export default class ArdMVSDecoder {
 
                 let changed = false;
 
-                switch (bs.readBits(2)) {
-                    case 0: // Skip — tile unchanged
-                        break;
-
+                switch (kind) {
                     case 1: // DCT, coded against the tile's descriptor
                         this._decodePartialDCT(bs, screenIdx, crACLimit, cbACLimit);
                         this._putTile(tileX, tileY, tileW, tileH);
@@ -832,25 +834,30 @@ export default class ArdMVSDecoder {
 
     // --- Framebuffer ---
 
+    _copyWholeRows(tile, src, srcStride, dst, tileH) {
+        const fb = this._fb32;
+        // Whole tile: unrolled row copy, no inner loop per pixel.
+        for (let row = 0; row < tileH; row++) {
+            fb[dst] = tile[src];
+            fb[dst + 1] = tile[src + 1];
+            fb[dst + 2] = tile[src + 2];
+            fb[dst + 3] = tile[src + 3];
+            fb[dst + 4] = tile[src + 4];
+            fb[dst + 5] = tile[src + 5];
+            fb[dst + 6] = tile[src + 6];
+            fb[dst + 7] = tile[src + 7];
+            dst += this._fbWidth;
+            src += srcStride;
+        }
+    }
+
     // Write _tileBuf to the framebuffer
     _putTile(tileX, tileY, tileW, tileH) {
         const fb = this._fb32;
         const tile = this._tileBuf32;
         let dst = tileY * this._fbWidth + tileX;
         if (tileW === 8) {
-            // Whole tile: unrolled row copy, no inner loop per pixel.
-            for (let row = 0; row < tileH; row++) {
-                const src = row * 8;
-                fb[dst] = tile[src];
-                fb[dst + 1] = tile[src + 1];
-                fb[dst + 2] = tile[src + 2];
-                fb[dst + 3] = tile[src + 3];
-                fb[dst + 4] = tile[src + 4];
-                fb[dst + 5] = tile[src + 5];
-                fb[dst + 6] = tile[src + 6];
-                fb[dst + 7] = tile[src + 7];
-                dst += this._fbWidth;
-            }
+            this._copyWholeRows(tile, 0, 8, dst, tileH);
             return;
         }
         for (let row = 0; row < tileH; row++) {
@@ -865,7 +872,14 @@ export default class ArdMVSDecoder {
     // Copy a tile within the framebuffer. A source outside the framebuffer
     // leaves the destination as it is.
     _copyTile(srcX, srcY, dstX, dstY, tileW, tileH) {
-        if (srcX < 0 || srcY < 0) return;
+        if (srcX < 0 || srcY < 0 || srcX >= this._fbWidth || srcY >= this._fbHeight) return;
+        // Keep copyWithin's overlap semantics for shifted rows on the same line.
+        if (tileW === 8 && srcX + 8 <= this._fbWidth && srcY + tileH <= this._fbHeight &&
+            (srcY !== dstY || Math.abs(dstX - srcX) >= 8)) {
+            this._copyWholeRows(this._fb32, srcY * this._fbWidth + srcX, this._fbWidth,
+                                dstY * this._fbWidth + dstX, tileH);
+            return;
+        }
         const fb = this._fb;
         const stride = this._fbWidth * 4;
         const rowBytes = Math.min(tileW, this._fbWidth - srcX) * 4;

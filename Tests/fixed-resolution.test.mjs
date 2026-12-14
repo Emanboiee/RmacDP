@@ -130,6 +130,11 @@ case "list":
     case .targetPresent: print("targetPresent")
     case .invalid: print("invalid")
     }
+case "scan":
+    print(FixedResolutionGuard.needsLoginwindowLog(
+        owner: optionalUid(args[1]), domain: args[2] == "live" ? .exists : .inconclusive,
+        consoleList: .targetPresent, processTable: text(args[3]).map(decoded),
+        currentUserID: 501, targetUserID: 504) ? "scan" : "skip")
 case "loginwindow":
     switch FixedResolutionGuard.loginwindowTable(
         text(args[1]).map(decoded), currentUserID: uid_t(args[2])!,
@@ -666,6 +671,20 @@ test('a fixed refusal returns before any logout code', () => {
         /await fixedResolutionProblem\(username: username, userID: userID\)[\s\S]*?if let problem \{([\s\S]*?return)\s*\}/);
     assert.ok(refusal, 'fixed refusal block is missing');
     assert.doesNotMatch(refusal[1], /logOutAccount|bootout/);
+});
+
+test('skip log scans only on decisive live session evidence, recheck after exit', () => {
+    for (const pid of ['', '123 ']) {
+        const current = '501 ' + pid + '/System/loginwindow\n';
+        const live = current + '504 ' + pid + '/System/loginwindow\n';
+        assert.equal(guard('scan','504','125',base64(live)), 'skip');
+        assert.equal(guard('scan','504','125',base64(current)), 'scan');
+        assert.equal(guard('scan','505','125',base64(live)), 'scan');
+        assert.equal(guard('scan','501','125',base64(live + 'invalid')), 'scan');
+    }
+    assert.equal(guard('scan','504','125','-'), 'scan');
+    assert.equal(guard('scan','504','live','-'), 'skip');
+    assert.equal(mainSource.match(/FixedResolutionGuard\.needsLoginwindowLog\(/g).length, 2);
 });
 
 test('the production guard reads every independent evidence source', () => {

@@ -168,15 +168,14 @@ class AES128 {
         return out;
     }
 
-    decryptBlock(block) {
-        const out = new Uint8Array(16);
+    decryptBlock(block, offset = 0, out = new Uint8Array(16)) {
         const k = this._decKey;
         const ek = this._encKey;
 
-        let s0 = ((block[0] << 24) | (block[1] << 16) | (block[2] << 8) | block[3]) ^ ek[40];
-        let s1 = ((block[4] << 24) | (block[5] << 16) | (block[6] << 8) | block[7]) ^ ek[41];
-        let s2 = ((block[8] << 24) | (block[9] << 16) | (block[10] << 8) | block[11]) ^ ek[42];
-        let s3 = ((block[12] << 24) | (block[13] << 16) | (block[14] << 8) | block[15]) ^ ek[43];
+        let s0 = ((block[offset + 0] << 24) | (block[offset + 1] << 16) | (block[offset + 2] << 8) | block[offset + 3]) ^ ek[40];
+        let s1 = ((block[offset + 4] << 24) | (block[offset + 5] << 16) | (block[offset + 6] << 8) | block[offset + 7]) ^ ek[41];
+        let s2 = ((block[offset + 8] << 24) | (block[offset + 9] << 16) | (block[offset + 10] << 8) | block[offset + 11]) ^ ek[42];
+        let s3 = ((block[offset + 12] << 24) | (block[offset + 13] << 16) | (block[offset + 14] << 8) | block[offset + 15]) ^ ek[43];
 
         let t0, t1, t2, t3;
         for (let r = 9; r > 0; r--) {
@@ -281,19 +280,21 @@ export class AES128CBC {
     }
 
     decrypt(ciphertext, iv) {
-        const x = new Uint8Array(ciphertext);
-        let prev = new Uint8Array(iv);
+        const x = ciphertext instanceof Uint8Array ? ciphertext : new Uint8Array(ciphertext);
         if (x.length % 16 !== 0) { return null; }
         const out = new Uint8Array(x.length);
-        const n = x.length / 16;
-        for (let i = 0; i < n; i++) {
-            const block = x.slice(i * 16, i * 16 + 16);
-            const dec = this._cipher.decryptBlock(block);
+        // CBC chains against the previous input block. Keep the input read-only
+        // and reuse the same 16-byte scratch for the entire record.
+        const dec = new Uint8Array(16);
+        if (!(iv instanceof Uint8Array)) iv = new Uint8Array(iv);
+        for (let pos = 0; pos < x.length; pos += 16) {
+            this._cipher.decryptBlock(x, pos, dec);
+            const prev = pos === 0 ? iv : x;
+            const base = pos === 0 ? 0 : pos - 16;
             for (let j = 0; j < 16; j++) {
-                out[i * 16 + j] = dec[j] ^ prev[j];
+                out[pos + j] = dec[j] ^ prev[base + j];
             }
-            prev = block;
         }
-        return { data: out, iv: prev };
+        return { data: out, iv: new Uint8Array(x.length ? x.subarray(-16) : iv) };
     }
 }
