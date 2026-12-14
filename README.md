@@ -9,34 +9,32 @@ Run a second macOS user account in a window on your Mac so your macro can run in
 
 RmacDP connects to Apple's built-in Screen Sharing over `127.0.0.1` using a bundled `noVNC-ARD` viewer, and uses an input shield to keep macro events from the second account off your main desktop.
 
-## What you need
-
-- macOS with **Node.js** installed (`brew install node`)
-- Xcode Command Line Tools (`xcode-select --install`) to build from source
-
 ## Setup
 
-### 1. Make a second macOS user
-1. Go to **System Settings → Users & Groups** and create a **Standard** account (for example `macro`).
-2. Go to **System Settings → General → Sharing → Screen Sharing**, turn it on, and allow that account.
-3. Make sure that account is **logged out** before connecting (Apple menu → Log Out). If it's already logged in on the main screen, macOS will hand over your physical display to it.
+The new build runs on Apple silicon with macOS 13.5 or later. It includes Node.js and the noVNC viewer. The older v0.1.1 download still needs a separate Node.js install.
 
-### 2. Build and open RmacDP
+1. Make a **Standard** account in **System Settings → Users & Groups**. Log it out completely before connecting. Switching users leaves the desktop running.
+2. Open **RmacDP**. The launcher shows the next setup step and checks again when you return from System Settings.
+3. Choose **Grant Access** to enable Accessibility for RmacDP. If the launcher asks, relaunch it to start the input shield.
+4. Choose **Open Sharing** to turn on **Screen Sharing** and allow the second account.
+5. Select the second account, enter its password, and choose **Connect**. **Set Up Logout** is optional. You can turn automatic logout off in Settings.
+
+macOS controls permission prompts. Setup never logs you out or installs the logout helper without confirmation. If you used the earlier build, quit it before starting this one. Finish any remote work first since quitting can log out the other account.
+
+## Build from source
+
+Install the Xcode Command Line Tools with `xcode-select --install`, then run:
+
 ```bash
 git clone https://github.com/Emanboiee/RmacDP.git
 cd RmacDP
-bash build-logout-agent.sh
-bash build-experimental.sh
-open "RmacDP Experimental.app"
+bash build-app.sh
+open "dist/RmacDP.app"
 ```
-If you have a code-signing identity for RmacDP, save its exact Keychain name **before building** with `bash signing-identity.sh save "Your Certificate Name"`. Both builds will reuse it. Run `bash signing-identity.sh show` to check the setting or `bash signing-identity.sh clear` to go back to ad hoc signing. Consistent signing reduces repeat permission prompts. With ad hoc signing, macOS may ask again after a rebuild.
 
-### 3. Grant Accessibility
-1. Check the status pills at the top of the launcher (**Screen Sharing**, **Accessibility**, **Logout Helper** / **Set Up Logout**, and **Relaunch**).
-2. Click **Grant Accessibility**, enable `RmacDP Experimental` in System Settings, then click **Relaunch**.
-3. Once it says **Shield On**, choose the second account from the dropdown or type its short name. Enter its password, pick a resolution (default `1366x768`), and click **Connect**.
+The first build downloads a pinned Node.js archive and verifies its SHA-256 checksum. For an offline build using your own Node.js, run `bash build-app.sh --system-node`. Running the offline tests also requires Node.js.
 
-The input shield is always required before connecting so background macro inputs can't hijack your main cursor or keyboard.
+No paid Apple developer account is required. Builds use ad hoc signing by default. To reuse a local code-signing identity, run `bash signing-identity.sh save "Your Certificate Name"` before building. macOS may ask for Accessibility approval again after an upgrade.
 
 ## Using the viewer
 
@@ -93,5 +91,11 @@ Run the full offline test suite (Swift typecheck, display guard, JS syntax, vend
 ```bash
 bash Tests/check-offline.sh
 ```
+
+### Video diagnostics
+
+Run `swift Tests/native-video-probe.swift` to check hardware HEVC support and the WebKit codec configuration on this Mac. The embedded relay has no UDP media channels, so this probe does not enable High Performance mode. Adaptive quality uses MVS. The single fixed 1080p preset prefers RGB555 pixels compressed with zlib.
+
+Run `node Tests/Benchmarks/native-inflate.mjs` to compare the viewer inflater with native zlib on synthetic desktop, gradient and noise frames at every fixed resolution in the launcher. It tests the Thousands format at each size without changing the viewer’s color defaults. The benchmark excludes network, interprocess transfer, pixel conversion and display costs. A live decoder must also preserve the compression dictionary across successive rectangles.
 
 Built on [noVNC-ARD](https://github.com/peetinc/noVNC-ARD) and Apple's [Screen Sharing virtual display](https://support.apple.com/guide/remote-desktop/apd4f46319e/mac) support.

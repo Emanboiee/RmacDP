@@ -902,6 +902,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     static func findNodeExecutable() -> String? {
         let fm = FileManager.default
+        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "node"),
+           fm.isExecutableFile(atPath: bundled.path) { return bundled.path }
         let home = fm.homeDirectoryForCurrentUser.path
         var candidates = [
             "/opt/homebrew/bin/node",

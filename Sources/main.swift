@@ -774,7 +774,7 @@ struct LogoutGuard {
                                    invokerUserID: uid_t) -> [String]? {
         guard isPlainShortName(userName) else { return nil }
         let shell = "\(helperPath) --user \(userName) --uid \(userID) --invoker \(invokerUserID)"
-        let script = "do shell script \"\(shell)\" with administrator privileges with prompt \"RmacDP Experimental wants to log out \(userName).\""
+        let script = "do shell script \"\(shell)\" with administrator privileges with prompt \"RmacDP wants to log out \(userName).\""
         return ["/usr/bin/osascript", "-e", script]
     }
 
@@ -2367,6 +2367,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }()
     private var experimentalSecondRow: NSStackView!
     private var launcherContent: NSStackView?
+    private var sharingReady: Bool?
+    private lazy var setupAction = NSButton(title: "Set Up", target: self, action: #selector(continueSetup))
+    private let setupHint = NSTextField(wrappingLabelWithString: "")
+    private var nextSetupStep: SetupStep = .checking
+
+    // BEGIN guided-setup
+    enum SetupStep: Equatable {
+        case runtime, accessibility, restart, checking, sharing, account, logout, ready
+        static func next(runtime: Bool, trusted: Bool, shield: Bool, sharing: Bool?,
+                         validAccount: Bool, needsLogout: Bool) -> Self {
+            if !runtime { return .runtime }
+            if !trusted { return .accessibility }
+            if !shield { return .restart }
+            guard let sharing else { return .checking }
+            if !sharing { return .sharing }
+            if !validAccount { return .account }
+            return needsLogout ? .logout : .ready
+        }
+    }
+    // END guided-setup
+
+    private func updateSetupGuide(_ logout: LogoutSetup) {
+        let step = SetupStep.next(runtime: runtimePill.isHidden, trusted: AXIsProcessTrusted(),
+            shield: inputShield.isActive, sharing: sharingReady, validAccount: logout != .invalid,
+            needsLogout: logsOutOnClose && logout != .ready)
+        nextSetupStep = step
+        let copy: (String, String)
+        switch step {
+        case .runtime: copy = ("Check Files", "The viewer needs its bundled runtime and display files.")
+        case .accessibility: copy = ("Grant Access", "Allow RmacDP in Accessibility to keep remote input separate.")
+        case .restart: copy = ("Relaunch", "Restart RmacDP to activate the input shield.")
+        case .checking: copy = ("", "Checking Screen Sharing…")
+        case .sharing: copy = ("Open Sharing", "Turn on Screen Sharing and allow the second account.")
+        case .account: copy = ("Select Account", "Choose a different standard macOS account for the second desktop.")
+        case .logout: copy = (logout.title, "Automatic logout is optional. You can turn it off in Settings.")
+        case .ready: copy = ("", "Open a second macOS desktop in the background.")
+        }
+        setupHint.stringValue = copy.1
+        setupAction.title = copy.0
+        setupAction.toolTip = copy.1
+        setupAction.isHidden = copy.0.isEmpty
+        setupAction.isEnabled = installingLogoutFor == nil && desktopViewers.isEmpty &&
+            probe == nil && !openingViewer && logoutAttempts.isEmpty
+    }
+
+    @objc private func continueSetup() {
+        let selected = nextSetupStep
+        refreshLogoutSetup()
+        guard selected == nextSetupStep, setupAction.isEnabled else { return }
+        switch selected {
+        case .accessibility: requestAccessibilityPermission()
+        case .restart: relaunchApp()
+        case .sharing: openScreenSharingSettings()
+        case .account:
+            launcherTabs.selectedSegment = 0
+            launcherTabChanged()
+            window.makeFirstResponder(account)
+            account.selectText(nil)
+        case .logout: showLogoutHelperHint()
+        case .runtime: showRuntimeHint()
+        case .checking, .ready: break
+        }
+    }
+
     private lazy var screenSharingPill = makeSetupPill(title: "Screen Sharing", action: #selector(openScreenSharingSettings))
     private lazy var accessibilityPill = makeSetupPill(title: "Accessibility", action: #selector(requestAccessibilityPermission))
     private lazy var logoutHelperPill = makeSetupPill(title: "Logout Helper", action: #selector(showLogoutHelperHint))
@@ -2376,7 +2440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         button.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Relaunch")
         button.contentTintColor = .systemBlue
         button.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.14).cgColor
-        button.toolTip = "Relaunch RmacDP Experimental to pick up new Accessibility permissions."
+        button.toolTip = "Relaunch RmacDP to pick up new Accessibility permissions."
         return button
     }()
     private var screenSharingProbe: NWConnection?
@@ -2470,11 +2534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             [weak self] app, _ in
             self?.updateAppIcon(for: app.effectiveAppearance)
         }
-#if RMACDP_EXPERIMENTAL
-        window.title = "RmacDP Experimental"
-#else
         window.title = "RmacDP"
-#endif
         window.isReleasedWhenClosed = false
         if !isOffConsole {
 #if RMACDP_EXPERIMENTAL
@@ -2487,8 +2547,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
         let title = NSTextField(labelWithString: "RmacDP")
         title.font = .systemFont(ofSize: 20, weight: .bold)
-        let instructions = NSTextField(wrappingLabelWithString:
-            "Run a second macOS desktop in the background with macro input shielding.")
+        setupHint.stringValue = "Checking this Mac…"
+        let instructions = setupHint
         instructions.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         instructions.textColor = .secondaryLabelColor
 #else
@@ -2773,7 +2833,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         textCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         instructions.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let header = NSStackView(views: [launcherIcon, textCol])
+        setupAction.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let header = NSStackView(views: [launcherIcon, textCol, setupAction])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 12
@@ -2864,11 +2925,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             title: axTrusted ? "Accessibility" : "Grant Accessibility",
             ok: axTrusted,
             hint: axTrusted
-                ? "Accessibility is enabled for RmacDP Experimental."
+                ? "Accessibility is enabled for RmacDP."
                 : "Click to open the Accessibility permission prompt."
         )
-
-        refreshLogoutSetup()
 
         let hasNode = DesktopViewer.findNodeExecutable() != nil
         let hasNoVNC = Bundle.main.url(forResource: "ard", withExtension: "html", subdirectory: "noVNC-ARD") != nil
@@ -2881,11 +2940,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 title: missing,
                 ok: false,
                 hint: !hasNode
-                    ? "Node.js is required (brew install node)."
+                    ? "Reinstall RmacDP to restore the bundled runtime."
                     : "Bundled noVNC-ARD resources are missing; rebuild the app."
             )
         }
 
+        refreshLogoutSetup()
         screenSharingProbe?.cancel()
         let probe = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
         screenSharingProbe = probe
@@ -2896,6 +2956,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 DispatchQueue.main.async {
                     guard let self, self.screenSharingProbe === probe else { return }
                     self.screenSharingProbe = nil
+                    self.sharingReady = true
+                    self.refreshLogoutSetup()
                     self.styleSetupPill(
                         self.screenSharingPill,
                         title: "Screen Sharing",
@@ -2908,6 +2970,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 DispatchQueue.main.async {
                     guard let self, self.screenSharingProbe === probe else { return }
                     self.screenSharingProbe = nil
+                    self.sharingReady = false
+                    self.refreshLogoutSetup()
                     self.styleSetupPill(
                         self.screenSharingPill,
                         title: "Enable Screen Sharing",
@@ -2942,6 +3006,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func refreshLogoutSetup() {
         let state = LogoutSetup.inspect(username)
+        updateSetupGuide(state)
         let disabled = !logsOutOnClose && state != .invalid
         let hint = disabled ? "Automatic logout is off. Click to turn it on." : state.help
         styleSetupPill(logoutHelperPill, title: installingLogoutFor != nil ? "Installing…" :
@@ -2993,9 +3058,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             NSPasteboard.general.setString(LogoutSetup.agent, forType: .string)
             return
         }
-        let setupAction: NSApplication.ModalResponse = install ? .alertFirstButtonReturn :
+        let installResponse: NSApplication.ModalResponse = install ? .alertFirstButtonReturn :
             (offersPath ? .alertThirdButtonReturn : .alertSecondButtonReturn)
-        guard action == setupAction,
+        guard action == installResponse,
               username == target, LogoutSetup.inspect(target) != .invalid else { return }
         if !install {
             let repair = NSAlert()
@@ -3007,7 +3072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
         guard let command = LogoutSetup.arguments(bundle: Bundle.main.bundleURL, target: target,
                                                    invoker: NSUserName()) else {
-            status.stringValue = "Setup files are missing. Open a complete RmacDP Experimental build."
+            status.stringValue = "Setup files are missing. Open a complete RmacDP build."
             return
         }
         installingLogoutFor = target
@@ -3062,9 +3127,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     @objc private func showRuntimeHint() {
         let hasNode = DesktopViewer.findNodeExecutable() != nil
         if !hasNode {
-            status.stringValue = "Node.js is required for the embedded viewer. Install with: brew install node"
+            status.stringValue = "The viewer runtime is missing. Reinstall the complete RmacDP app."
         } else {
-            status.stringValue = "Bundled noVNC-ARD viewer files are missing. Rebuild RmacDP Experimental."
+            status.stringValue = "Bundled noVNC-ARD viewer files are missing. Rebuild RmacDP."
         }
     }
 
@@ -3080,6 +3145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private static var savedPasswordsURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        // Preserve the existing on-disk location across the rename.
         return base.appendingPathComponent("RmacDP Experimental", isDirectory: true)
             .appendingPathComponent("passwords.json")
     }
@@ -3412,6 +3478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         experimentalCountPicker.isEnabled = pickersEnabled
         experimentalFirstPicker.isEnabled = pickersEnabled
         experimentalSecondPicker.isEnabled = pickersEnabled
+        setupAction.isEnabled = pickersEnabled && logoutAttempts.isEmpty && installingLogoutFor == nil
         relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
 #else
         connect.isEnabled = ready && differentAccount
@@ -4589,6 +4656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 }
 
 // Old LaunchAgents must never open a viewer or compete with the dedicated agent.
+
 if CommandLine.arguments.dropFirst().first == "--logout-agent" { exit(0) }
 
 
@@ -4615,8 +4683,8 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     let menu = NSMenu()
     let appItem = NSMenuItem()
 #if RMACDP_EXPERIMENTAL
-    let appMenu = NSMenu(title: "RmacDP Experimental")
-    appMenu.addItem(withTitle: "About RmacDP Experimental",
+    let appMenu = NSMenu(title: "RmacDP")
+    appMenu.addItem(withTitle: "About RmacDP",
                     action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                     keyEquivalent: "")
     appMenu.addItem(.separator())
@@ -4629,13 +4697,7 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     disconnectAll.keyEquivalentModifierMask = [.command, .shift]
     disconnectAll.target = delegate
     appMenu.addItem(.separator())
-#if RMACDP_EXPERIMENTAL
-    appMenu.addItem(withTitle: "Quit RmacDP Experimental",
-                    action: #selector(NSApplication.terminate(_:)),
-                    keyEquivalent: "q")
-#else
     appMenu.addItem(withTitle: "Quit RmacDP", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-#endif
     appItem.submenu = appMenu
     menu.addItem(appItem)
     let editItem = NSMenuItem()

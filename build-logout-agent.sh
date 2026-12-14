@@ -2,7 +2,7 @@
 # Build the standalone "RmacDP Logout Agent.app".
 #
 # The viewer packages an existing copy of this app under
-# RmacDP Experimental.app/Contents/Helpers and never rebuilds it, so the
+# RmacDP.app/Contents/Helpers and never rebuilds it, so the
 # independent agent keeps its own signing identity across viewer rebuilds.
 #
 # Signing uses RMACDP_SIGN_IDENTITY, then the saved per-user identity (see
@@ -43,7 +43,7 @@ else
 fi
 printf 'signing %s with: %s\n' "$app" "$sign_label"
 
-"$swiftc" -O Sources/LogoutAgent/main.swift -o "$out/MacOS/RmacDP Logout Agent"
+"$swiftc" -target arm64-apple-macos13.0 -O Sources/LogoutAgent/main.swift -o "$out/MacOS/RmacDP Logout Agent"
 "$codesign" --force --sign "$sign_identity" "$stage/$app"
 "$codesign" --verify --deep --strict "$stage/$app"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
