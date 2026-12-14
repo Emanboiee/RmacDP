@@ -294,9 +294,16 @@ final class RemoteLogoutAgent {
             return
         }
         var errorDict: NSDictionary?
+        // Try kAEReallyLogOut first (same normal graceful logout as ⌥⇧⌘Q,
+        // without the 60-second confirmation dialog). Fall back to System
+        // Events if loginwindow Automation is not authorized.
         let script = NSAppleScript(source: """
             with timeout of 25 seconds
-                tell application "System Events" to log out
+                try
+                    tell application "loginwindow" to «event aevtrlgo»
+                on error
+                    tell application "System Events" to log out
+                end try
             end timeout
             """)
         if script?.executeAndReturnError(&errorDict) != nil {

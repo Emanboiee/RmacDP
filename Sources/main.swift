@@ -3686,12 +3686,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #endif
 
 #if RMACDP_EXPERIMENTAL
+    /// Caches a verified LogoutComplete log snapshot for a stale /dev/console
+    /// state so the second pre-load guard check and subsequent connects skip
+    /// redundant 6-hour `log show` CLI scans. Invalidated immediately whenever
+    /// any live source changes (launchctl, who, console owner, or target login).
+    private final class VerifiedLogoutLogCache: @unchecked Sendable {
+        struct Key: Equatable {
+            let targetUserID: uid_t
+            let targetUserName: String
+            let consoleOwnerUID: uid_t?
+            let whoOutput: String
+        }
+        private struct Entry {
+            let key: Key
+            let logOutput: String
+            let recordedAt: Date
+        }
+        private let lock = NSLock()
+        private var entries: [uid_t: Entry] = [:]
+        private static let ttl: TimeInterval = 6 * 3600
+
+        func cachedLog(for key: Key, now: Date = Date()) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[key.targetUserID],
+                  entry.key == key,
+                  now.timeIntervalSince(entry.recordedAt) <= Self.ttl else {
+                return nil
+            }
+            return entry.logOutput
+        }
+
+        func store(logOutput: String, for key: Key, now: Date = Date()) {
+            lock.lock()
+            entries[key.targetUserID] = Entry(key: key, logOutput: logOutput, recordedAt: now)
+            lock.unlock()
+        }
+
+        func invalidate(userID: uid_t) {
+            lock.lock()
+            entries.removeValue(forKey: userID)
+            lock.unlock()
+        }
+    }
+
+    nonisolated private let verifiedLogoutLogCache = VerifiedLogoutLogCache()
+
+    private typealias ReadOnlyCommandResult = (status: Int32, output: String)
+
+    /// Runs `who`, `launchctl print gui/<uid>`, and `ps` concurrently.
+    nonisolated private func collectLiveSessionCommands(
+        userID: uid_t, includePID: Bool
+    ) async -> (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?) {
+        let fmt = includePID ? "uid=,pid=,comm=" : "uid=,comm="
+        async let who = Task.detached(priority: .userInitiated) {
+            Self.runReadOnlyCommand("/usr/bin/who", [])
+        }.value
+        async let domain = Task.detached(priority: .userInitiated) {
+            Self.runReadOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
+        }.value
+        async let processTable = Task.detached(priority: .userInitiated) {
+            Self.runReadOnlyCommand("/bin/ps", ["-axo", fmt])
+        }.value
+        return await (who, domain, processTable)
+    }
+
     /// Reads every live source once. Read-only commands only; a failure stays
     /// nil and refuses downstream.
     nonisolated private func logoutEvidence(for userID: uid_t, username: String) async -> LogoutEvidence {
-        let who = readOnlyCommand("/usr/bin/who", [])
-        let domain = readOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
-        let processTable = readOnlyCommand("/bin/ps", ["-axo", "uid=,pid=,comm="])
+        let live = await collectLiveSessionCommands(userID: userID, includePID: true)
+        let who = live.who
+        let domain = live.domain
+        let processTable = live.processTable
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         let loginDone = (session?[kCGSessionLoginDoneKey as String] as? Bool) ?? false
         let entries = consoleSessionEntries()
@@ -3705,6 +3771,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let needsLoginwindowLog = FixedResolutionGuard.needsLoginwindowLog(
             owner: owner, domain: domainState, consoleList: consoleList,
             processTable: processTable?.output, currentUserID: getuid(), targetUserID: userID)
+        if !needsLoginwindowLog && domainState == .exists {
+            verifiedLogoutLogCache.invalidate(userID: userID)
+        }
+        let logOutput = needsLoginwindowLog
+            ? loginwindowLogOutput(since: Self.logoutLogWindow,
+                username: username, userID: userID, consoleOwner: owner,
+                whoOutput: who?.output, fastWindow: "2m")
+            : nil
         return LogoutEvidence(
             targetUserID: userID,
             targetUserName: username,
@@ -3720,8 +3794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             currentSessionOnConsole: loginDone
                 ? session?[kCGSessionOnConsoleKey as String] as? Bool : nil,
             currentSessionUserName: session?[kCGSessionUserNameKey as String] as? String,
-            loginwindowLogOutput: needsLoginwindowLog
-                ? loginwindowLogOutput(since: Self.logoutLogWindow) : nil)
+            loginwindowLogOutput: logOutput)
     }
 
     /// Starts at most one logout per account. Every path that may send a
@@ -4335,6 +4408,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// Nothing here changes a setting or a session.
     nonisolated private func readOnlyCommand(_ path: String,
                                  _ arguments: [String]) -> (status: Int32, output: String)? {
+        Self.runReadOnlyCommand(path, arguments)
+    }
+
+    nonisolated private static func runReadOnlyCommand(_ path: String,
+                                 _ arguments: [String]) -> (status: Int32, output: String)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -4388,6 +4466,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return log.output
     }
 
+    /// Reuses a verified LogoutComplete log when all live sources match the
+    /// exact proven snapshot; otherwise checks a fast recent window first and
+    /// falls back to the full bounded window only if the fast window is absent.
+    nonisolated private func loginwindowLogOutput(
+        since fullWindow: String,
+        username: String, userID: uid_t, consoleOwner: uid_t?,
+        whoOutput: String?, fastWindow: String
+    ) -> String? {
+        let cacheKey = whoOutput.map {
+            VerifiedLogoutLogCache.Key(
+                targetUserID: userID,
+                targetUserName: username.lowercased(),
+                consoleOwnerUID: consoleOwner,
+                whoOutput: $0)
+        }
+        if let cacheKey, let cached = verifiedLogoutLogCache.cachedLog(for: cacheKey) {
+            return cached
+        }
+        if let fast = loginwindowLogOutput(since: fastWindow) {
+            let state = FixedResolutionGuard.loginwindowLog(
+                fast, targetUserName: username, targetUserID: userID)
+            if state == .loggedOut {
+                if let cacheKey { verifiedLogoutLogCache.store(logOutput: fast, for: cacheKey) }
+                return fast
+            }
+            if state == .loggedIn {
+                verifiedLogoutLogCache.invalidate(userID: userID)
+                return fast
+            }
+        }
+        let full = loginwindowLogOutput(since: fullWindow)
+        if let full {
+            let state = FixedResolutionGuard.loginwindowLog(
+                full, targetUserName: username, targetUserID: userID)
+            if state == .loggedOut, let cacheKey {
+                verifiedLogoutLogCache.store(logOutput: full, for: cacheKey)
+            } else if state == .loggedIn {
+                verifiedLogoutLogCache.invalidate(userID: userID)
+            }
+        }
+        return full
+    }
+
     /// Full guard for a single fixed resolution. Called before the probe and
     /// again immediately before the viewer loads. Returns a user-facing
     /// refusal, or nil when every check has positive evidence.
@@ -4402,9 +4523,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let owner = FixedResolutionGuard.consoleOwner(
             consoleUserName: session?[kCGSessionUserNameKey as String] as? String,
             currentUserName: NSUserName())
-        let who = readOnlyCommand("/usr/bin/who", [])
-        let domain = readOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
-        let processTable = readOnlyCommand("/bin/ps", ["-axo", "uid=,comm="])
+        async let whoTask = Task.detached(priority: .userInitiated) {
+            Self.runReadOnlyCommand("/usr/bin/who", [])
+        }.value
+        async let domainTask = Task.detached(priority: .userInitiated) {
+            Self.runReadOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
+        }.value
+        async let processTableTask = Task.detached(priority: .userInitiated) {
+            Self.runReadOnlyCommand("/bin/ps", ["-axo", "uid=,comm="])
+        }.value
+        let (who, domain, processTable) = await (whoTask, domainTask, processTableTask)
         let consoleEntries = consoleSessionEntries()
         let consoleOwner = consoleDeviceOwnerUID()
         let domainState = domain.map {
@@ -4416,8 +4544,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let needsLoginwindowLog = FixedResolutionGuard.needsLoginwindowLog(
             owner: consoleOwner, domain: domainState, consoleList: consoleList,
             processTable: processTable?.output, currentUserID: getuid(), targetUserID: userID)
+        if !needsLoginwindowLog && domainState == .exists {
+            verifiedLogoutLogCache.invalidate(userID: userID)
+        }
         let loginwindowLog = needsLoginwindowLog
-            ? loginwindowLogOutput(since: Self.fixedResolutionLogWindow) : nil
+            ? loginwindowLogOutput(since: Self.fixedResolutionLogWindow,
+                username: username, userID: userID, consoleOwner: consoleOwner,
+                whoOutput: who?.output, fastWindow: "5m")
+            : nil
         let target = FixedResolutionGuard.accountSession(
             whoStatus: who?.status,
             whoOutput: who?.output,
