@@ -38,6 +38,10 @@ No paid Apple developer account is required. Builds use ad hoc signing by defaul
 
 ## Using the viewer
 
+RmacDP uses WebKit’s native decompressor for RGB555 (Thousands), 16-gray, halftone and standard zlib rectangles at any resolution. On systems without native deflate support the same formats use the JavaScript decoder.
+
+For **1366×768** or another size, choose **Settings → Prefer 16-bit color at all resolutions** before connecting to request Thousands. This can cause visible banding. The server chooses the actual encoding. Leaving this option off keeps the existing defaults, with Thousands for one fixed 1920×1080 desktop and Adaptive elsewhere. Adaptive MVS frames still use the MVS decoder.
+
 With **Settings → Forward system shortcuts** enabled, click inside the viewer. RmacDP forwards combinations of Command, Option, Control and Shift using the physical keys on a US ANSI keyboard. Plain typing stays with the viewer’s text input. Quit (⌘Q) and Disconnect Viewers (⌘⇧D) stay local.
 
 Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shift** to go backwards. Release the modifier to select an app. Use **Control-Tab** for tabs within apps that support it.
@@ -94,8 +98,10 @@ bash Tests/check-offline.sh
 
 ### Video diagnostics
 
+After building, run `node Tests/Benchmarks/native-viewer.mjs` to send synthetic frames through the packaged RFB parser, WebKit decompressor and canvas in a hidden window. It uses a temporary loopback relay and never signs into another account.
+
 Run `swift Tests/native-video-probe.swift` to check hardware HEVC support and the WebKit codec configuration on this Mac. The embedded relay has no UDP media channels, so this probe does not enable High Performance mode. Adaptive quality uses MVS. The single fixed 1080p preset prefers RGB555 pixels compressed with zlib.
 
-Run `node Tests/Benchmarks/native-inflate.mjs` to compare the viewer inflater with native zlib on synthetic desktop, gradient and noise frames at every fixed resolution in the launcher. It tests the Thousands format at each size without changing the viewer’s color defaults. The benchmark excludes network, interprocess transfer, pixel conversion and display costs. A live decoder must also preserve the compression dictionary across successive rectangles.
+Run `node Tests/Benchmarks/native-inflate.mjs` to compare the viewer inflater with native zlib on synthetic desktop, gradient and noise frames at every fixed resolution in the launcher. It tests the Thousands format at each size without changing the viewer’s color defaults. The benchmark excludes network, interprocess transfer, pixel conversion and display costs. The viewer keeps a separate compression dictionary for each encoding across successive rectangles.
 
 Built on [noVNC-ARD](https://github.com/peetinc/noVNC-ARD) and Apple's [Screen Sharing virtual display](https://support.apple.com/guide/remote-desktop/apd4f46319e/mac) support.

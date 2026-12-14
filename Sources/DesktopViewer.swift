@@ -97,8 +97,9 @@ enum LaunchQualityDefault {
     /// Replaces the base ardQuality value in place for a qualifying request.
     /// Anything else gets the base items back untouched. The base query always
     /// carries ardQuality, so no duplicate parameter is ever appended.
-    static func queryItems(base: [URLQueryItem], request: [String]?) -> [URLQueryItem] {
-        let quality = quality(for: request)
+    static func queryItems(base: [URLQueryItem], request: [String]?,
+                           preferThousands: Bool = false) -> [URLQueryItem] {
+        let quality = preferThousands ? reduced : quality(for: request)
         guard quality != standard else { return base }
         return base.map { item in
             item.name == "ardQuality"
@@ -624,6 +625,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     private var disconnectTitlebarButton: NSButton?
     private var lastSyncedPasteboardCount = -1
+    var preferThousands = false
     var autoSyncClipboard = false
     var onFocusChanged: ((Bool) -> Void)?
     /// Bumped by every pause request, reset, and disconnect. An asynchronous
@@ -1067,7 +1069,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         // color) to cut rendering cost. This only seeds the page's quality
         // preset: the in-session slider can still switch quality live.
         queryItems = LaunchQualityDefault.queryItems(base: queryItems,
-                                                     request: experimentalRequest)
+                                                     request: experimentalRequest,
+                                                     preferThousands: preferThousands)
 #endif
         address.queryItems = queryItems
         guard let url = address.url else { return false }

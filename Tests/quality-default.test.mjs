@@ -73,14 +73,14 @@ case "quality":
     print(LaunchQualityDefault.quality(for: Array(args.dropFirst())))
 case "quality-nil":
     print(LaunchQualityDefault.quality(for: nil))
-case "query":
+case "query", "prefer":
     let base = [
         URLQueryItem(name: "autoconnect", value: "true"),
         URLQueryItem(name: "ardQuality", value: "adaptive"),
         URLQueryItem(name: "resize", value: "scale"),
     ]
     for item in LaunchQualityDefault.queryItems(base: base,
-                                                request: Array(args.dropFirst())) {
+                                                request: Array(args.dropFirst()), preferThousands: mode == "prefer") {
         print("\\(item.name)=\\(item.value ?? "")")
     }
 default:
@@ -149,6 +149,14 @@ test('the launch query replaces ardQuality in place without duplicates', () => {
         'ardQuality=thousands',
         'resize=scale',
     ]);
+});
+
+test('16-bit opt-in covers all sizes and automatic without changing resolution', () => {
+    for (const request of [[], ['1280x720@1'], ['1366x768@1'], ['1600x900@1'],
+                           ['1920x1080@1'], ['1366x768@1', '1280x720@1']]) {
+        assert.equal(run('prefer', ...request), 'autoconnect=true\nardQuality=thousands\nresize=scale');
+    }
+    assert.match(viewerSource, /request: experimentalRequest,\s+preferThousands: preferThousands/);
 });
 
 test('non-qualifying requests leave the launch query untouched', () => {

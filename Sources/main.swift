@@ -2204,6 +2204,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         checkboxWithTitle: "Forward system shortcuts in viewer (F1–F12, ⌘Tab, ⌥Tab, ⌃Tab…)",
         target: self, action: #selector(updateLaunchOptions)
     )
+    private lazy var preferThousandsBox = NSButton(
+        checkboxWithTitle: "Prefer 16-bit color at all resolutions",
+        target: self, action: #selector(updateLaunchOptions)
+    )
     private lazy var autoSyncClipboardBox = NSButton(
         checkboxWithTitle: "Auto-sync Mac clipboard when focusing viewer",
         target: self, action: #selector(updateLaunchOptions)
@@ -2617,6 +2621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         logOutOnClose.state = logsOutOnClose ? .on : .off
 #if RMACDP_EXPERIMENTAL
         forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
+        preferThousandsBox.state = defaults.bool(forKey: "preferThousands") ? .on : .off
         autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? false) ? .on : .off
         inputShield.onForwardBatch = { [weak self] userID, jsonArrayPayload in
             self?.desktopViewers[userID]?.forwardForeignInputBatch(jsonArrayPayload)
@@ -2725,7 +2730,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         sessionHint.textColor = .secondaryLabelColor
         let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose, sessionHint], tint: .systemTeal)
 
-        let settingsStack = NSStackView(views: [kbCard, sessionCard])
+        let colorHint = NSTextField(wrappingLabelWithString:
+            "Requests compressed pixels for native decoding on the next connection. Gradients may show banding.")
+        colorHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        colorHint.textColor = .secondaryLabelColor
+        let colorCard = makeTintedCard(views: [preferThousandsBox, colorHint], tint: .systemIndigo)
+        let settingsStack = NSStackView(views: [kbCard, sessionCard, colorCard])
         settingsStack.orientation = .vertical
         settingsStack.alignment = .leading
         settingsStack.spacing = 12
@@ -2767,6 +2777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         form.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
         passwordRow.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
         actionRow.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
+        colorCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         kbCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         sessionCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         viewerRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
@@ -3337,6 +3348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         UserDefaults.standard.set(logOutOnClose.state == .on, forKey: "logOutOnClose")
 #if RMACDP_EXPERIMENTAL
         refreshLogoutSetup()
+        UserDefaults.standard.set(preferThousandsBox.state == .on, forKey: "preferThousands")
         let forwardShortcuts = forwardShortcutsBox.state == .on
         let autoClipboard = autoSyncClipboardBox.state == .on
         UserDefaults.standard.set(forwardShortcuts, forKey: "forwardSystemShortcuts")
@@ -4571,6 +4583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 savePassword(enteredPassword, for: username)
             }
             let viewer = DesktopViewer(username: username, password: enteredPassword.isEmpty ? nil : enteredPassword)
+            viewer.preferThousands = preferThousandsBox.state == .on
             viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
 #else
             let viewer = DesktopViewer(username: username)

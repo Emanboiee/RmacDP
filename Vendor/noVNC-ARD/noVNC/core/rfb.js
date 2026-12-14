@@ -165,6 +165,7 @@ export default class RFB extends EventTargetMixin {
         this._sock = null;              // Websock object
         this._display = null;           // Display object
         this._flushing = false;         // Display flushing state
+        this._decodedRect = null;       // Deferred paint, consumed on the next turn
         // Paced message loop: a continuation runs in its own task so input
         // is not starved by a continuous update stream. The continuation is
         // a message task when possible, because timer tasks are clamped in
@@ -664,6 +665,8 @@ export default class RFB extends EventTargetMixin {
         clearTimeout(this._resizeTimeout);
         clearTimeout(this._mouseMoveTimer);
         this._cancelMessageResume();
+        this._decodedRect = null;
+        for (const decoder of Object.values(this._decoders)) decoder.dispose?.();
         document.removeEventListener(
             'visibilitychange', this._eventHandlers.handleVisibilityChange);
         Log.Debug("<< RFB.disconnect");
@@ -1014,7 +1017,7 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleMessage() {
-        if (this._sock.rQwait("message", 1)) {
+        if (!this._decodedRect && this._sock.rQwait("message", 1)) {
             Log.Warn("handleMessage called on an empty receive queue");
             return;
         }
@@ -2792,7 +2795,16 @@ export default class RFB extends EventTargetMixin {
                 this._FBU.encoding >>= 0;
             }
 
-            if (!this._handleRect()) {
+            if (this._decodedRect) {
+                const paint = this._decodedRect;
+                this._decodedRect = null;
+                try {
+                    paint();
+                } catch (error) {
+                    this._fail("Error painting rectangle: " + error);
+                    return false;
+                }
+            } else if (!this._handleRect()) {
                 return false;
             }
 
@@ -3145,10 +3157,26 @@ export default class RFB extends EventTargetMixin {
         }
 
         try {
-            return decoder.decodeRect(this._FBU.x, this._FBU.y,
-                                      this._FBU.width, this._FBU.height,
-                                      this._sock, this._display,
-                                      this._fbDepth);
+            const result = decoder.decodeRect(this._FBU.x, this._FBU.y,
+                                              this._FBU.width, this._FBU.height,
+                                              this._sock, this._display, this._fbDepth,
+                                              this._rfbAppleARD && this._ardEmbeddedViewer);
+            if (!(result instanceof Promise)) return result;
+
+            // Hold the current rectangle until its pixels are ready. Resume
+            // even when the final rectangle consumed the last socket byte.
+            this._flushing = true;
+            result.then(paint => {
+                if (this._rfbConnectionState !== 'connected') return;
+                this._decodedRect = paint;
+                this._flushing = false;
+                this._scheduleMessageResume();
+            }, error => {
+                if (this._rfbConnectionState !== 'connected') return;
+                this._flushing = false;
+                this._fail("Error inflating rectangle: " + error);
+            });
+            return false;
         } catch (err) {
             this._fail("Error decoding rect: " + err);
             return false;

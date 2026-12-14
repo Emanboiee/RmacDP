@@ -37,7 +37,7 @@ export default class ArdGray16Decoder {
         return this._pixels;
     }
 
-    decodeRect(x, y, width, height, sock, display, depth) {
+    decodeRect(x, y, width, height, sock, display, depth, native = false) {
         if ((width === 0) || (height === 0)) {
             return true;
         }
@@ -58,9 +58,15 @@ export default class ArdGray16Decoder {
         this._length = 0;
 
         const rowBytes = Math.ceil(width / 2);
-        this._zlib.setInput(data);
-        const gray4 = this._zlib.inflate(rowBytes * height);
-        this._zlib.setInput(null);
+        return this._zlib.inflateRect(data, rowBytes * height, native,
+            pixels => this._paint(x, y, width, height, display, pixels, rowBytes));
+    }
+
+    dispose() {
+        this._zlib.dispose();
+    }
+
+    _paint(x, y, width, height, display, gray4, rowBytes) {
 
         // Convert 4-bit grayscale (2 pixels per byte) to RGBA.
         const pixels = this._ensurePixels(width * height * 4);

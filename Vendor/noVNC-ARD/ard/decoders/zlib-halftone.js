@@ -40,7 +40,7 @@ export default class ArdHalftoneDecoder {
         return this._pixels;
     }
 
-    decodeRect(x, y, width, height, sock, display, depth) {
+    decodeRect(x, y, width, height, sock, display, depth, native = false) {
         if ((width === 0) || (height === 0)) {
             return true;
         }
@@ -61,9 +61,15 @@ export default class ArdHalftoneDecoder {
         this._length = 0;
 
         const rowBytes = Math.ceil(width / 8);
-        this._zlib.setInput(data);
-        const mono = this._zlib.inflate(rowBytes * height);
-        this._zlib.setInput(null);
+        return this._zlib.inflateRect(data, rowBytes * height, native,
+            pixels => this._paint(x, y, width, height, display, pixels, rowBytes));
+    }
+
+    dispose() {
+        this._zlib.dispose();
+    }
+
+    _paint(x, y, width, height, display, mono, rowBytes) {
 
         // Convert 1-bit monochrome (MSB first) to RGBA, eight pixels at a
         // time through the lookup table.
