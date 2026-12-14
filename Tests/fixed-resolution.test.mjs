@@ -644,7 +644,7 @@ function functionSlice(source, signature) {
     const start = source.indexOf(signature);
     assert.notEqual(start, -1, `missing ${signature}`);
     const rest = source.slice(start);
-    const next = rest.slice(1).search(/\n    (?:@objc )?(?:private )?(?:func|var|let) /);
+    const next = rest.slice(1).search(/\n    (?:@objc )?(?:nonisolated )?(?:private )?(?:func|var|let) /);
     return next === -1 ? rest : rest.slice(0, next + 1);
 }
 
@@ -663,7 +663,7 @@ test('main guards a single fixed request before the probe and again before the v
 test('a fixed refusal returns before any logout code', () => {
     const finish = functionSlice(mainSource, 'private func finishProbe');
     const refusal = finish.match(
-        /let problem = fixedResolutionProblem\(username: username, userID: userID\)([\s\S]*?)\n        \}/);
+        /await fixedResolutionProblem\(username: username, userID: userID\)[\s\S]*?if let problem \{([\s\S]*?return)\s*\}/);
     assert.ok(refusal, 'fixed refusal block is missing');
     assert.doesNotMatch(refusal[1], /logOutAccount|bootout/);
 });
@@ -703,13 +703,13 @@ test('the console evidence is read without changing anything', () => {
 });
 
 test('the viewer rechecks right before loading and fails through abort', () => {
-    const show = functionSlice(viewerSource, 'private func show(port: UInt16) -> Bool');
+    const show = functionSlice(viewerSource, 'private func show(port: UInt16) async -> Bool');
     assert.match(show, /configureFixedMode\(ExperimentalDisplayRequest\.singleFixedSize/);
-    assert.match(show, /if fixedMode, let problem = fixedResolutionProblem\?\(\)/);
+    assert.match(show, /if fixedMode \{\s*guard let fixedResolutionProblem else \{ return false \}[\s\S]*?Self\.startupCheckTimeout[\s\S]*?if let problem = await fixedResolutionProblem\(\)/);
     assert.match(show, /startupFailure = FixedResolutionError/);
 
     const abort = functionSlice(viewerSource, 'private func abort(');
-    assert.match(abort, /startupFailure \?\? StartupError\.failed/);
+    assert.match(abort, /startupFailure \?\? reason/);
 
     assert.match(viewerSource, /abort\("fixed-resolution-mismatch"/);
     assert.doesNotMatch(viewerSource, /logOutAccount/);

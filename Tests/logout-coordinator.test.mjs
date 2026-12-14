@@ -16,6 +16,25 @@ function markedBlock(text, name) {
     return text.slice(begin, end);
 }
 
+function swiftFunction(text, signature) {
+    const start = text.indexOf(signature);
+    assert.notEqual(start, -1, `missing ${signature}`);
+    let depth = 0;
+    let seenBrace = false;
+    for (let index = start; index < text.length; index += 1) {
+        if (text[index] === '{') {
+            depth += 1;
+            seenBrace = true;
+        } else if (text[index] === '}') {
+            depth -= 1;
+            if (seenBrace && depth === 0) {
+                return text.slice(start, index + 1);
+            }
+        }
+    }
+    assert.fail(`unterminated ${signature}`);
+}
+
 const fixedBlock = markedBlock(source, 'fixed-resolution-guard');
 const guardBlock = markedBlock(source, 'logout-guard-core');
 const coordinatorBlock = markedBlock(source, 'logout-coordinator-core');
@@ -231,6 +250,43 @@ case "registry":
     print(registry.begin(504), registry.begin(504), registry.begin(505))
     registry.end(504)
     print(registry.begin(504))
+case "reconnect":
+    switch LogoutCoordinator.reconnectDecision(evidence: evidence(args[1]),
+                                               inFlight: args[2] == "1") {
+    case .notNeeded: print("notNeeded")
+    case .alreadyInFlight: print("alreadyInFlight")
+    case .refuse(let message): print("refuse:" + message)
+    case .offer(let fingerprint):
+        print("offer:" + String(fingerprint.loginwindowPID ?? -1)
+            + ":" + String(fingerprint.hasLiveTargetSession))
+    }
+case "reconnectOutcome":
+    let expected = LogoutSessionFingerprint(evidence: evidence(args[1]))
+    let current = LogoutSessionFingerprint(evidence: evidence(args[2]))
+    let completion: LogoutCompletionState
+    switch args[3] {
+    case "confirmed": completion = .confirmed
+    case "stillSignedIn": completion = .stillSignedIn("still")
+    default: completion = .unknown("unknown")
+    }
+    switch LogoutCoordinator.reconnectOutcome(
+        expected: expected, current: current, completion: completion,
+        sameTarget: args[4] == "1", sameConfiguration: args[5] == "1") {
+    case .reconnect: print("reconnect")
+    case .wait: print("wait")
+    case .cancel(let reason): print("cancel:" + reason)
+    }
+case "offers":
+    var registry = LogoutReconnectOfferRegistry()
+    let first = LogoutSessionFingerprint(evidence: evidence("signedInOffConsole"))
+    let sameSession = LogoutSessionFingerprint(evidence: evidence("signedInNoConsoleEntry"))
+    let second = LogoutSessionFingerprint(evidence: evidence("replacedSession"))
+    print(registry.shouldOffer(first), registry.shouldOffer(first))
+    registry.markOffered(first)
+    print(registry.shouldOffer(first), registry.shouldOffer(sameSession),
+          registry.shouldOffer(second))
+    registry.clear()
+    print(registry.shouldOffer(first))
 default:
     exit(64)
 }
@@ -364,4 +420,105 @@ test('native outcomes distinguish refusal, cancel, Automation denial, and timeou
 test('one logout per account: a second request is refused until the first ends', () => {
     assert.deepEqual(run('registry').split('\n'),
                      ['true false true', 'true']);
+});
+
+// ---------------------------------------------------------------------------
+// Log Out & Reconnect
+
+test('a live off-console account offers Log Out & Reconnect', () => {
+    assert.equal(run('reconnect', 'signedInOffConsole', '0'), 'offer:200:true');
+    assert.equal(run('reconnect', 'signedInNoConsoleEntry', '0'), 'offer:200:true');
+});
+
+test('a signed-out or stale-proven-logged-out account needs no logout offer', () => {
+    assert.equal(run('reconnect', 'signedOut', '0'), 'notNeeded');
+    assert.equal(run('reconnect', 'staleTargetConsole', '0'), 'notNeeded');
+});
+
+test('the console account, another console owner, or contradictory evidence never offers', () => {
+    assert.match(run('reconnect', 'targetOnConsole', '0'), /^refuse:.*physical display/);
+    assert.match(run('reconnect', 'otherOnConsole', '0'), /^refuse:/);
+    assert.match(run('reconnect', 'missingSources', '0'), /^refuse:/);
+    // Stale console/who records without a live GUI domain or loginwindow
+    // process are not proof of a live session.
+    assert.match(run('reconnect', 'staleTargetConsoleNoLog', '0'), /^refuse:.*live session/);
+});
+
+test('an in-flight logout is never offered twice', () => {
+    assert.equal(run('reconnect', 'signedInOffConsole', '1'), 'alreadyInFlight');
+});
+
+test('reconnect happens only after a confirmed logout of the same session and settings', () => {
+    assert.equal(run('reconnectOutcome', 'signedInOffConsole', 'signedOut',
+                     'confirmed', '1', '1'), 'reconnect');
+    // Stale post-logout records are tolerated once the live sources agree.
+    assert.equal(run('reconnectOutcome', 'signedInOffConsole', 'staleTargetConsole',
+                     'confirmed', '1', '1'), 'reconnect');
+});
+
+test('a new login, another target, or another configuration cancels the reconnect', () => {
+    assert.match(run('reconnectOutcome', 'signedInOffConsole', 'signedInOffConsole',
+                     'confirmed', '1', '1'), /^cancel:.*signed in again/);
+    assert.match(run('reconnectOutcome', 'signedInOffConsole', 'replacedSession',
+                     'confirmed', '1', '1'), /^cancel:.*signed in again/);
+    assert.match(run('reconnectOutcome', 'signedInOffConsole', 'signedOut',
+                     'confirmed', '0', '1'), /^cancel:/);
+    assert.match(run('reconnectOutcome', 'signedInOffConsole', 'signedOut',
+                     'confirmed', '1', '0'), /^cancel:/);
+});
+
+test('an unconfirmed logout waits and never reconnects', () => {
+    assert.equal(run('reconnectOutcome', 'signedInOffConsole', 'signedOut',
+                     'stillSignedIn', '1', '1'), 'wait');
+    assert.equal(run('reconnectOutcome', 'signedInOffConsole', 'signedOut',
+                     'unknown', '1', '1'), 'wait');
+});
+
+test('a declined offer is remembered per session and never repeated', () => {
+    // The same session with changed stale who/console readings stays suppressed;
+    // a new loginwindow PID is a new session and may be offered again.
+    assert.deepEqual(run('offers').split('\n'),
+                     ['true true', 'false false true', 'true']);
+});
+
+// ---------------------------------------------------------------------------
+// Wiring: explicit confirmation, single reconnect, no force logout
+
+test('only the initial fixed-resolution refusal offers Log Out & Reconnect', () => {
+    const open = swiftFunction(source, 'private func openViewer(username: String)');
+    assert.match(open, /offerLogoutAndReconnect\(username: username, userID: userID,\s*configuration: requestedDisplays\)/);
+    const probe = swiftFunction(source, 'private func finishProbe(');
+    assert.doesNotMatch(probe, /offerLogoutAndReconnect/);
+
+    const offer = swiftFunction(source, 'private func offerLogoutAndReconnect(');
+    assert.match(offer, /NSAlert\(\)/);
+    assert.match(offer, /beginSheetModal/);
+    assert.match(offer, /open apps and unsaved work/);
+    assert.match(offer, /Log Out & Reconnect/);
+    assert.match(offer, /logoutReconnectOffers\.shouldOffer/);
+});
+
+test('the logout before a reconnect keeps every session guard and never forces it', () => {
+    const start = swiftFunction(source, 'private func startLogoutAndReconnect(');
+    assert.match(start, /fallbackMatches/);
+    assert.match(start, /startDecision\(optIn: true/);
+    assert.match(start, /requestNativeLogout/);
+    assert.doesNotMatch(start, /bootout|killall|pkill/);
+});
+
+test('the automatic reconnect is single, verified, and never repeats the offer', () => {
+    const reconnect = swiftFunction(source, 'private func continueLogoutReconnect(');
+    assert.match(reconnect, /reconnectOutcome/);
+    assert.match(reconnect, /openViewer\(username: plan\.username\)/);
+    assert.match(reconnect, /suppressLogoutReconnectOffer = true/);
+    assert.match(reconnect, /suppressLogoutReconnectOffer = false/);
+    assert.doesNotMatch(reconnect, /bootout|killall|pkill/);
+
+    const finish = swiftFunction(source, 'private func finishLogoutAttempt(');
+    assert.match(finish, /confirmed: Bool = false/);
+    assert.match(finish, /if confirmed, !isTerminating, let reconnect/);
+
+    const verify = swiftFunction(source, 'private func verifyLogoutCompletion(');
+    assert.match(verify, /confirmed: true/);
+    assert.match(verify, /expectedPID == nil && currentPID != nil/);
 });

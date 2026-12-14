@@ -1,0 +1,110 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFileSync, mkdtempSync, rmSync, mkdirSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+
+const main = readFileSync(new URL('../Sources/main.swift', import.meta.url), 'utf8');
+const viewer = readFileSync(new URL('../Sources/DesktopViewer.swift', import.meta.url), 'utf8');
+function between(source, start, end) {
+    const a = source.indexOf(start), b = source.indexOf(end, a);
+    assert.ok(a >= 0 && b > a, start);
+    return source.slice(a, b);
+}
+
+test('logout setup checks permissions separately from installation and isolates shell arguments', () => {
+    const dir = mkdtempSync(join(tmpdir(), "User's Mac & files-"));
+    try {
+        const bundle = join(dir, 'Sample.app');
+        const install = join(bundle, 'Contents/Resources/LogoutSetup/install-logout-helper.sh');
+        const agent = join(bundle, 'Contents/Helpers/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent');
+        for (const path of [install, agent]) {
+            mkdirSync(join(path, '..'), {recursive:true});
+            writeFileSync(path, '');
+        }
+        const harness = `
+import Foundation
+${between(main, 'struct LogoutGuard {', '    /// Runs the narrow helper')}
+}
+${between(main,'enum LogoutSetup {','// END logout-setup')}
+func state(_ installed:Bool, _ files:Bool, _ permission:String?) -> LogoutSetup {
+    LogoutSetup.classify(installed:installed, files:files, permission:permission)
+}
+precondition(state(false,true,"ready") == .install)
+precondition(state(true,false,"ready") == .repair)
+precondition(state(true,true,nil) == .permission)
+precondition(state(true,true,"unknown") == .permission)
+precondition(state(true,true,"denied") == .denied)
+precondition(state(true,true,"ready") == .ready)
+let accounts: [String:(uid_t, String)] = [
+    "owner": (501, "/Users/owner"), "macro": (504, "/Users/macro"),
+    "old": (505, "/Volumes/External/old"), "staff": (20, "/Users/staff"),
+    "another": (506, "/Users/another"), "service": (507, "/var/empty")
+]
+let candidates = LogoutSetup.accountChoices(recent:["old","removed","owner","old"],
+    homes:["macro","another","Shared","owner","staff","service","macro"], current:501) { accounts[$0] }
+precondition(candidates == ["old","another","macro"])
+precondition(LogoutSetup.accountChoices(recent:[], homes:["owner","Shared"], current:501) { accounts[$0] }.isEmpty)
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+for user in ["", "user;echo", "user name", "-n", "me"] {
+    precondition(LogoutSetup.arguments(bundle:url, target:user, invoker:"me") == nil)
+}
+precondition(LogoutSetup.arguments(bundle:url.deletingLastPathComponent(), target:"other", invoker:"me") == nil)
+let args = LogoutSetup.arguments(bundle:url, target:"other", invoker:"me")!
+print(String(data:try JSONSerialization.data(withJSONObject:args),encoding:.utf8)!)
+`;
+        const args = JSON.parse(execFileSync('swift', ['-',bundle], {input:harness, encoding:'utf8'}));
+        assert.deepEqual(args.slice(2), [install, 'other', join(agent,'../../..'), 'me']);
+        assert.ok(!args[1].includes(dir));
+        assert.equal(args[1].match(/quoted form/g)?.length,4);
+        // Parse the script without executing it or showing an admin prompt.
+        execFileSync('osacompile',['-o',join(dir,'syntax.scpt'),'-e',args[1]]);
+    } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('F1/F2 are keyboard-only and the viewer keeps the other titlebar actions', () => {
+    assert.doesNotMatch(viewer, /sendFunctionKey|functionKeys|labels: \["F1", "F2"\]/);
+    assert.match(viewer, /#selector\(disconnectFromTitlebar/);
+    assert.match(viewer, /#selector\(toggleManualVideoPause/);
+    assert.match(viewer, /#selector\(pasteClipboardToRemote/);
+});
+
+test('critical memory pressure tears down once per session and never requests logout', () => {
+    const handler = between(main,'private func handleMemoryPressure(', '@objc private func reconnectViewer');
+    const input = `
+import Foundation
+final class Harness {
+    var desktopViewers = [Int]()
+    var probe: Int?
+    var activeConnections = 0
+    var disconnects = 0
+    final class Label { var stringValue = "" }
+    let status = Label()
+    func disconnectViewers(loggingOut:Bool) {
+        precondition(!loggingOut)
+        disconnects += 1
+        desktopViewers.removeAll()
+        probe = nil
+        activeConnections = 0
+    }
+    ${handler}
+    func run() {
+        for i in 1...100 {
+            switch i % 3 {
+            case 0: desktopViewers = [504]
+            case 1: probe = 1
+            default: activeConnections = 1
+            }
+            handleMemoryPressure(.warning)
+            precondition(disconnects == i-1)
+            handleMemoryPressure([.warning,.critical])
+            handleMemoryPressure(.critical)
+            precondition(disconnects == i)
+        }
+    }
+}
+Harness().run()
+`;
+    execFileSync('swift',['-'],{input,encoding:'utf8'});
+});

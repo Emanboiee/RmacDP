@@ -2,8 +2,9 @@
 # Build "RmacDP Experimental.app" from a clean staging directory.
 #
 # This script never modifies or deletes the stable RmacDP.app and never touches
-# build-app.sh. The experimental bundle is staged, ad-hoc signed and strictly
-# verified before it is installed next to the stable app.
+# build-app.sh. The experimental bundle is staged, signed (ad-hoc unless a
+# signing identity is configured) and strictly verified before it is installed
+# next to the stable app.
 #
 # Stable baseline recorded 2026-12-12 (compare any time with --baseline):
 #   executable sha256          5ec44f8ff37e5200a12a1eb431dcd9bc6d66ec8e1e4913d93e886e658e04a424
@@ -11,6 +12,12 @@
 
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
+
+# shellcheck source=signing-identity.sh
+source ./signing-identity.sh
+
+swiftc=${RMACDP_SWIFTC:-/usr/bin/swiftc}
+codesign=${RMACDP_CODESIGN:-/usr/bin/codesign}
 
 readonly app_name="RmacDP Experimental"
 readonly app_path="$PWD/$app_name.app"
@@ -59,7 +66,8 @@ fi
 [[ "$app_path" == *" Experimental.app" ]] || die "unexpected install target: $app_path"
 
 for f in Sources/Info.plist Sources/DesktopViewer.swift Sources/main.swift \
-         Sources/remote-clicker.js Sources/viewer-relay.mjs; do
+         Sources/remote-clicker.js Sources/viewer-relay.mjs \
+         install-logout-helper.sh Sources/rmacdp-logout; do
   [[ -f "$f" ]] || die "missing source file: $f"
 done
 [[ -d Vendor/noVNC-ARD ]] || die "missing vendor directory: Vendor/noVNC-ARD"
@@ -92,17 +100,48 @@ ditto Vendor/noVNC-ARD "$stage_app/Contents/Resources/noVNC-ARD"
 cp Sources/remote-clicker.js "$stage_app/Contents/Resources/noVNC-ARD/remote-clicker.js"
 cp Sources/viewer-relay.mjs "$stage_app/Contents/Resources/viewer-relay.mjs"
 
+# --- bundled logout setup ----------------------------------------------------
+# Keep the installer next to the helper source it resolves relative to itself,
+# so setup still works after the app alone is copied somewhere else:
+#   sudo bash ".../Contents/Resources/LogoutSetup/install-logout-helper.sh"
+setup_dir="$stage_app/Contents/Resources/LogoutSetup"
+mkdir -p "$setup_dir/Sources"
+cp install-logout-helper.sh "$setup_dir/install-logout-helper.sh"
+cp Sources/rmacdp-logout "$setup_dir/Sources/rmacdp-logout"
+chmod 0755 "$setup_dir/install-logout-helper.sh" "$setup_dir/Sources/rmacdp-logout"
+
+# --- bundled logout agent ----------------------------------------------------
+# Package the standalone agent as-is. It is rebuilt only when it is missing:
+# an existing independent agent (and its signing identity) must survive viewer
+# rebuilds.
+logout_agent_app="$PWD/RmacDP Logout Agent.app"
+if [[ ! -d "$logout_agent_app" ]]; then
+  bash ./build-logout-agent.sh
+fi
+[[ -d "$logout_agent_app" ]] || die "missing logout agent: $logout_agent_app"
+if [[ Sources/LogoutAgent/main.swift -nt "$logout_agent_app/Contents/MacOS/RmacDP Logout Agent" ]]; then
+  die "the logout agent predates Sources/LogoutAgent/main.swift; run bash build-logout-agent.sh first"
+fi
+mkdir -p "$stage_app/Contents/Helpers"
+ditto "$logout_agent_app" "$stage_app/Contents/Helpers/RmacDP Logout Agent.app"
+
 # --- compile -----------------------------------------------------------------
-/usr/bin/swiftc -O -D RMACDP_EXPERIMENTAL \
+"$swiftc" -O -D RMACDP_EXPERIMENTAL \
   Sources/DesktopViewer.swift Sources/main.swift \
   -o "$stage_app/Contents/MacOS/$executable_name"
 
-# --- sign (optional RMACDP_SIGN_IDENTITY, default ad-hoc "-"), then verify ---
-sign_identity="${RMACDP_SIGN_IDENTITY:--}"
-/usr/bin/codesign --force --sign "$sign_identity" "$stage_app"
+# --- sign (explicit or saved identity; ad-hoc when unconfigured), then verify -
+sign_identity=$(rmacdp_resolve_signing_identity)
+if [[ "$sign_identity" == '-' ]]; then
+  sign_label='ad-hoc'
+else
+  sign_label=$sign_identity
+fi
+printf 'signing %s with: %s\n' "$app_name" "$sign_label"
+"$codesign" --force --sign "$sign_identity" "$stage_app"
 
-/usr/bin/codesign --verify --deep --strict --verbose=2 "$stage_app"
-signed_id=$(/usr/bin/codesign -dv --verbose=4 "$stage_app" 2>&1 \
+"$codesign" --verify --deep --strict --verbose=2 "$stage_app"
+signed_id=$("$codesign" -dv --verbose=4 "$stage_app" 2>&1 \
   | awk -F= '/^Identifier=/{print $2}')
 [[ "$signed_id" == "$bundle_id" ]] \
   || die "signed bundle identifier mismatch: $signed_id"
@@ -112,7 +151,7 @@ signed_id=$(/usr/bin/codesign -dv --verbose=4 "$stage_app" 2>&1 \
 # --- install -----------------------------------------------------------------
 rm -rf "$app_path"
 ditto "$stage_app" "$app_path"
-/usr/bin/codesign --verify --deep --strict "$app_path"
+"$codesign" --verify --deep --strict "$app_path"
 
 rm -rf "$stage_root"
 printf 'built %s\n' "$app_path"

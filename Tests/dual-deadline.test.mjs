@@ -298,6 +298,7 @@ final class ViewerHarness {
         handleDualDisplays(["valid": valid, "count": count] as [String: Any])
     }
 
+    private func refreshSessionProgress() {} // AppKit is covered by session-progress.test.mjs
     func openDialog() { apply(phase: .connected, dialog: true) }
     func closeDialog() { apply(phase: .connected, dialog: false) }
 

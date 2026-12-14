@@ -48,6 +48,10 @@ before(() => {
         plist: shellDriver('plist', 'rmacdp_launch_agent_plist "$1"'),
         fileName: shellDriver('file-name',
             'if rmacdp_is_plain_file_name "$1"; then printf "valid\\n"; else printf "invalid\\n"; fi'),
+        legacy: shellDriver('legacy',
+            'if rmacdp_is_legacy_agent_plist "$@"; then printf "legacy\\n"; else printf "current\\n"; fi'),
+        invoker: shellDriver('invoker',
+            'if value=$(rmacdp_invoker "$@"); then printf "%s\\n" "$value"; else printf "invalid\\n"; fi'),
     };
 });
 
@@ -70,9 +74,41 @@ test('the installer has an explicit agent mode', () => {
     assert.equal(runShell(drivers.mode), 'helper');
     assert.equal(runShell(drivers.mode, ['--agent', 'test', '/Applications/RmacDP Experimental.app']),
                  'agent');
+    assert.equal(runShell(drivers.mode,
+        ['--agent', 'test', '/Applications/RmacDP Logout Agent.app', '--invoker', 'kyson']), 'agent');
     assert.equal(runShell(drivers.mode, ['--agent']), 'usage');
     assert.equal(runShell(drivers.mode, ['--wrong', 'test', '/x']), 'usage');
     assert.equal(runShell(drivers.mode, ['a', 'b']), 'usage');
+    assert.equal(runShell(drivers.mode,
+        ['--agent', 'test', '/x', '--invoker']), 'usage');
+    assert.equal(runShell(drivers.mode,
+        ['--agent', 'test', '/x', '--wrong', 'kyson']), 'usage');
+});
+
+test('the invoker comes from sudo, or from --invoker only without sudo', () => {
+    assert.equal(runShell(drivers.invoker, ['kyson', '']), 'kyson');
+    assert.equal(runShell(drivers.invoker, ['kyson', 'kyson']), 'kyson');
+    assert.equal(runShell(drivers.invoker, ['kyson', 'test']), 'invalid');
+    assert.equal(runShell(drivers.invoker, ['', 'test']), 'test');
+    assert.equal(runShell(drivers.invoker, ['', '']), 'invalid');
+});
+
+test('only the exact obsolete viewer logout job is treated as legacy', () => {
+    const label = 'local.rmacdp.logout-agent';
+    assert.equal(runShell(drivers.legacy,
+        [label, '/Applications/RmacDP Experimental.app/Contents/MacOS/RmacDP Experimental',
+         '--logout-agent']), 'legacy');
+    assert.equal(runShell(drivers.legacy,
+        [label, '/Applications/RmacDP.app/Contents/MacOS/RmacDP', '--logout-agent']), 'legacy');
+    assert.equal(runShell(drivers.legacy,
+        [label, '/usr/local/libexec/rmacdp-logout-agent/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent',
+         '--logout-agent']), 'current');
+    assert.equal(runShell(drivers.legacy,
+        [label, '/Applications/RmacDP Experimental.app/Contents/MacOS/RmacDP Experimental',
+         '--resolution-agent']), 'current');
+    assert.equal(runShell(drivers.legacy,
+        ['local.other', '/Applications/RmacDP Experimental.app/Contents/MacOS/RmacDP Experimental',
+         '--logout-agent']), 'current');
 });
 
 test('the agent target cannot be root or the installing account', () => {
@@ -123,8 +159,12 @@ test('the LaunchAgent runs the stable agent copy in Aqua without forcing a start
 test('the installer stores root-owned requests outside the user-owned Shared directory', () => {
     assert.ok(installerSource.includes("request_dir='/Library/Application Support/RmacDP'"));
     assert.ok(installerSource.includes('ack_dir="$request_dir/acks"'));
-    assert.doesNotMatch(installerSource, /\/Users\/Shared/);
-    assert.deepEqual(installerSource.match(/.*\bchown\b.*/g)?.map(x => x.trim()), ['/usr/sbin/chown -Rh root:wheel "$staged"']);
+    assert.doesNotMatch(installerSource.replace(/^    old_viewer=.*$/m, ''), /\/Users\/Shared/);
+    assert.deepEqual(installerSource.match(/.*\bchown\b.*/g)?.map(x => x.trim()), [
+        '/usr/sbin/chown -Rh root:wheel "$staged"',
+        '/usr/sbin/chown root:wheel "$legacy_backup"',
+        '/usr/sbin/chown root:wheel "$temporary_marker"',
+    ]);
 });
 
 test('the installer copies the agent once to a stable root-owned location', () => {
@@ -147,10 +187,45 @@ test('the installer writes a target-owned LaunchAgent and never forces it to sta
     assert.ok(installerSource.includes('It was not started in the current session.'));
 });
 
-test('the installer verifies the Experimental bundle before copying anything', () => {
-    assert.match(installerSource, /local\.rmacdp\.experimental/);
+test('the installer verifies the dedicated agent bundle before copying anything', () => {
+    assert.match(installerSource, /local\.rmacdp\.logout-agent/);
     assert.match(installerSource, /CFBundleExecutable/);
+    assert.ok(installerSource.includes('Contents/MacOS/RmacDP Logout Agent'));
+    assert.ok(!installerSource.replace(/^    old_label=.*$/m, '').includes('local.rmacdp.experimental'));
     assert.match(installerSource, /codesign --verify --deep --strict/);
     assert.match(installerSource, /target_home=\$\(\/usr\/bin\/dscl/);
     assert.match(installerSource, /target_home.*owned by \$target_name|is not owned by \$target_name/);
+});
+
+test('the installer writes a root-owned installed marker after a successful agent install', () => {
+    assert.match(installerSource, /installed_marker="\$request_dir\/installed-\$target_uid"/);
+    assert.match(installerSource, /temporary_marker=\$\(mktemp "\$request_dir\/\.installed-marker\.XXXXXX"\)/);
+    assert.match(installerSource, /chown root:wheel "\$temporary_marker"/);
+    assert.match(installerSource, /mv -f "\$temporary_marker" "\$installed_marker"/);
+});
+
+test('the installer preserves an exact legacy agent plist before replacing it', () => {
+    assert.match(installerSource, /rmacdp_is_legacy_agent_plist/);
+    assert.match(installerSource, /backup_dir="\$request_dir\/backups"/);
+    assert.match(installerSource, /cp -p "\$plist_path" "\$legacy_backup"/);
+    assert.match(installerSource, /Preserved the legacy logout LaunchAgent/);
+});
+
+test('the installer keeps ordinary sudo authoritative over --invoker', () => {
+    assert.match(installerSource, /rmacdp_invoker "\$env_sudo_user" "\$invoker_arg"/);
+    assert.match(installerSource, /does not match SUDO_USER/);
+    assert.match(installerSource, /SUDO_UID/);
+    assert.match(installerSource, /\[ "\$sudo_user" != 'root' \]/);
+});
+
+
+test('only the exact duplicate Shared login job is moved, as its owner', () => {
+    const block = installerSource.slice(installerSource.indexOf('    old_label='), installerSource.indexOf('    installed_marker='));
+    assert.ok(block.includes('local.rmacdp.experimental.logout-agent'));
+    assert.ok(block.includes('/Users/Shared/RmacDP/RmacDP Experimental.app/Contents/MacOS/RmacDP Experimental'));
+    for (const field of ['Label', 'ProgramArguments:0', 'ProgramArguments:1', 'ProgramArguments:2', 'Program']) {
+        assert.ok(block.includes('old_field ' + field));
+    }
+    assert.ok(block.includes('/usr/bin/sudo -u "$target_name" /bin/mv "$old_job"'));
+    assert.ok(!block.includes('rm -'));
 });

@@ -169,7 +169,7 @@ rmacdp_logout_ack_message() {
     [ -n "$message" ] || message='System Events denied the logout request.'
     case "$message" in
         *-1743*|*'Not authorized to send Apple events'*|*'not allowed to send Apple events'*|*Automation*)
-            printf 'macOS did not allow the logout agent to control System Events for %s. Approve RmacDP Experimental in System Settings > Privacy & Security > Automation, then try again. (%s)\n' "$name" "$message"
+            printf 'macOS did not allow the logout agent to control System Events for %s. Approve RmacDP Logout Agent in System Settings > Privacy & Security > Automation, then try again. (%s)\n' "$name" "$message"
             ;;
         *-128*|*'User canceled'*|*'User cancelled'*)
             printf 'macOS canceled the logout request for %s. Try again and confirm the logout prompt. (%s)\n' "$name" "$message"

@@ -274,7 +274,7 @@ test('the slider, the menu and the quality list still offer the presets', () => 
 // Wiring in the real viewer
 
 test('the override is experimental-only and the stable base stays adaptive', () => {
-    const show = functionSlice(viewerSource, 'private func show(port: UInt16) -> Bool');
+    const show = functionSlice(viewerSource, 'private func show(port: UInt16) async -> Bool');
     const adaptive = show.indexOf('URLQueryItem(name: "ardQuality", value: "adaptive")');
     assert.notEqual(adaptive, -1, 'the adaptive base query is missing');
     const gate = show.indexOf('#if RMACDP_EXPERIMENTAL');
@@ -287,9 +287,9 @@ test('the override is experimental-only and the stable base stays adaptive', () 
 });
 
 test('the fixed-resolution recheck still runs after the query and before load', () => {
-    const show = functionSlice(viewerSource, 'private func show(port: UInt16) -> Bool');
+    const show = functionSlice(viewerSource, 'private func show(port: UInt16) async -> Bool');
     const override = show.indexOf('LaunchQualityDefault.queryItems');
-    const recheck = show.indexOf('if fixedMode, let problem = fixedResolutionProblem?()');
+    const recheck = show.indexOf('if let problem = await fixedResolutionProblem()');
     const load = show.indexOf('webView.load');
     assert.ok(override !== -1 && recheck !== -1 && load !== -1);
     assert.ok(override < recheck, 'the query must be built before the recheck');

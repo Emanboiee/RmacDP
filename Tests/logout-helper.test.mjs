@@ -157,7 +157,7 @@ test('the wait outlasts a delayed Automation denial but stays inside the request
     assert.ok(missingAgentWait > 0 && missingAgentWait < ackWait,
               `missing-agent wait ${missingAgentWait}s must be shorter than ${ackWait}s`);
 
-    const agentLifetime = mainSource.match(/guard age <= (\d+)/);
+    const agentLifetime = fs.readFileSync(new URL('../Sources/LogoutAgent/main.swift', import.meta.url), 'utf8').match(/guard age <= (\d+)/);
     assert.ok(agentLifetime, 'cannot find the logout agent request lifetime in main.swift');
     assert.equal(lifetime, Number(agentLifetime[1]),
                  'the helper request lifetime must track the in-session agent');

@@ -2,7 +2,7 @@
 
 Run a second macOS user account in a window on your Mac so your macro can run in the background while you use your main desktop normally.
 
-RmacDP connects to Apple's built-in Screen Sharing over `127.0.0.1` using a bundled `noVNC-ARD` viewer, and includes a HID input shield so macro keystrokes and clicks from the second account never leak onto your main desktop.
+RmacDP connects to Apple's built-in Screen Sharing over `127.0.0.1` using a bundled `noVNC-ARD` viewer, and uses an input shield to keep macro events from the second account off your main desktop.
 
 ## What you need
 
@@ -23,32 +23,43 @@ cd RmacDP
 bash build-experimental.sh
 open "RmacDP Experimental.app"
 ```
-> Tip: If you have a local code-signing cert in Keychain, run `RMACDP_SIGN_IDENTITY="Your Cert" bash build-experimental.sh` so rebuilding doesn't reset Accessibility permissions.
+If you have a code-signing identity for RmacDP, save its exact Keychain name **before building** with `bash signing-identity.sh save "Your Certificate Name"`. Both builds will reuse it. Run `bash signing-identity.sh show` to check the setting or `bash signing-identity.sh clear` to go back to ad hoc signing. Consistent signing reduces repeat permission prompts. With ad hoc signing, macOS may ask again after a rebuild.
 
 ### 3. Grant Accessibility
-1. Check the status pills at the top of the launcher (**Screen Sharing**, **Accessibility**, **Logout Helper**).
+1. Check the status pills at the top of the launcher (**Screen Sharing**, **Accessibility**, **Logout Setup**).
 2. Click **Grant Accessibility**, enable `RmacDP Experimental` in System Settings, then click **Relaunch**.
-3. Once it says **Shield On**, type the second account's short name and password, pick a resolution (default `1366x768`), and click **Connect**.
+3. Once it says **Shield On**, choose the second account from the dropdown or type its short name. Enter its password, pick a resolution (default `1366x768`), and click **Connect**.
 
 The input shield is always required before connecting so background macro inputs can't hijack your main cursor or keyboard.
 
 ## Using the viewer
 
+With **Settings → Forward system shortcuts** enabled, click inside the viewer. RmacDP forwards combinations of Command, Option, Control and Shift using the physical keys on a US ANSI keyboard. Plain typing stays with the viewer’s text input. Quit (⌘Q) and Disconnect Viewers (⌘⇧D) stay local.
+
+Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shift** to go backwards. Release the modifier to select an app. Use **Control-Tab** for tabs within apps that support it.
+
+- **F1–F12** go to the focused viewer with shortcut forwarding enabled. Brightness, playback and volume stay local. If your top row controls those features, hold **Fn** while pressing a function key.
+- **Connecting** shows the account and current step. Cancel stops the connection attempt. During sign-out, **Hide** returns to the launcher while RmacDP continues checking whether logout finished.
 - **Always-on control:** You can click and type in the viewer window as soon as it connects.
 - **Pause Video:** Stops video updates to save CPU/GPU while macro inputs keep running in the background. Pausing also switches the viewer to view-only so accidental clicks don't hit the remote screen; clicking **Resume Video** restores control.
 - **Saved password:** Your second account's password is saved locally in `~/Library/Application Support/RmacDP Experimental/passwords.json` (`0600`, no Keychain popups). Viewing or unlocking the password field requires Touch ID or your macOS login password.
-- **Disconnect Viewers** (`⌘⇧D`): Closes open viewers and logs the second account out cleanly.
+- **Disconnect Viewers** (`⌘⇧D`): Closes the viewers. With **Log the account out when the viewer closes** enabled, RmacDP requests a normal macOS logout and checks whether it finished. Unsaved work or a confirmation dialog can delay logout.
 
 ## Optional: Automatic logout helper
 
-By default, RmacDP sends a macOS logout shortcut when you disconnect. If you also want the fallback logout helper (so accounts log out cleanly even if an app swallows the shortcut):
+Use this if the shortcut alone doesn’t reliably sign the second account out. The helper can request a normal logout. It can’t force apps to quit.
+
+1. Select the second account in the launcher. If you see **Logout Off**, click it to turn on automatic logout. Click **Set Up Logout** and approve the macOS administrator prompt. This installs a system helper and a background agent for that account.
+2. Sign in directly to the second account. Click **Check Permission** and allow System Events. If you chose **Later**, click **Finish Setup** in the menu bar. If access was denied, choose **Open Automation** and enable System Events under **RmacDP Logout Agent**.
+3. Save your work, log out of the second account and return to the launcher. **Logout Ready** means the agent last reported permission. **Check Logout** means it hasn’t been verified. **Allow Logout** means access was denied.
+4. Use **Repair Setup** if files are missing. The viewer and agent have separate identities, so updating the viewer alone leaves the installed agent in place.
+
+For a manual install from the source folder, replace `SHORT_NAME` below with the second account’s short name and follow steps 2 and 3.
 
 ```bash
-sudo bash install-logout-helper.sh
-sudo bash install-logout-helper.sh --agent SHORT_NAME "/path/to/RmacDP Experimental.app"
+bash build-logout-agent.sh
+sudo bash install-logout-helper.sh --agent SHORT_NAME "$PWD/RmacDP Logout Agent.app"
 ```
-
-Replace `SHORT_NAME` with your second account's short name. The first time it triggers, approve the Automation prompt inside the second account.
 
 To uninstall the helper later:
 ```bash
@@ -60,7 +71,7 @@ sudo rm -f ~SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.plist
 ## Notes & current limits
 
 - **1 additional desktop for now:** RmacDP currently supports 1 extra macOS desktop at a time.
-- **Running Roblox on both accounts:** macOS's shared `/Applications/Roblox.app` blocks a second user from launching it at the same time — copy `Roblox.app` into the second user's own `~/Applications/Roblox.app` folder.
+- **Running Roblox on both accounts:** macOS's shared `/Applications/Roblox.app` blocks a second user from launching it at the same time. A separate copy in the second account also blocked simultaneous launches in testing.
 
 ## Safety & troubleshooting
 

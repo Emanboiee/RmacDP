@@ -628,6 +628,97 @@ struct FixedResolutionGuard: Equatable {
 }
 // END fixed-resolution-guard
 
+#if RMACDP_EXPERIMENTAL
+// BEGIN logout-setup
+enum LogoutSetup {
+    // Discover ordinary home folders only. Keep custom home locations usable by typing.
+    static func accountChoices(recent: [String], homes: [String], current: uid_t,
+                               lookup: (String) -> (uid_t, String)?) -> [String] {
+        var seen = Set<String>()
+        var choices = [String]()
+        for name in recent + homes.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
+            guard LogoutGuard.isPlainShortName(name), !seen.contains(name.lowercased()),
+                  let (uid, home) = lookup(name), uid >= 501, uid != current,
+                  recent.contains(name) || home == "/Users/" + name else { continue }
+            seen.insert(name.lowercased())
+            choices.append(name)
+        }
+        return choices
+    }
+
+    case invalid, install, repair, permission, denied, ready
+    static let agent = "/usr/local/libexec/rmacdp-logout-agent/RmacDP Logout Agent.app"
+    static let support = "/Library/Application Support/RmacDP"
+    var title: String {
+        switch self {
+        case .invalid: return "Logout Setup"
+        case .install: return "Set Up Logout"
+        case .repair: return "Repair Logout"
+        case .permission: return "Check Logout"
+        case .denied: return "Allow Logout"
+        case .ready: return "Logout Ready"
+        }
+    }
+    var help: String {
+        switch self {
+        case .invalid: return "Select a different local user account to set up automatic logout."
+        case .install: return "This account hasn’t been set up for automatic logout."
+        case .repair: return "The logout helper or its agent is missing. Run setup to repair it."
+        case .permission: return "Sign in directly to the second account. Choose Check Permission when prompted or click Finish Setup in the menu bar. Allow System Events, then save your work and log out from the Apple menu."
+        case .denied: return "In the second account, click Finish Setup in the menu bar. Choose Open Automation and enable System Events under RmacDP Logout Agent."
+        case .ready: return "The agent last verified System Events permission for this account. macOS may still ask apps to save changes during logout."
+        }
+    }
+    static func classify(installed: Bool, files: Bool, permission: String?) -> Self {
+        guard installed else { return .install }
+        guard files else { return .repair }
+        switch permission {
+        case "ready": return .ready
+        case "denied": return .denied
+        default: return .permission
+        }
+    }
+    static func regular(_ path: String, owner: uid_t) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && st.st_uid == owner && st.st_mode & S_IFMT == S_IFREG
+            && st.st_mode & 0o022 == 0
+    }
+    static func inspect(_ name: String) -> Self {
+        guard LogoutGuard.isPlainShortName(name), let uid = getpwnam(name)?.pointee.pw_uid,
+              uid >= 501, uid != getuid() else { return .invalid }
+        let marker = support + "/installed-\(uid)"
+        let record = support + "/acks/readiness-\(uid)"
+        let files = [LogoutGuard.helperPath, agent + "/Contents/MacOS/RmacDP Logout Agent"].allSatisfy {
+            regular($0, owner: 0) && FileManager.default.isExecutableFile(atPath: $0)
+        }
+        var permission: String?
+        var st = stat()
+        if regular(record, owner: uid), lstat(record, &st) == 0, st.st_size <= 32,
+           let installed = try? FileManager.default.attributesOfItem(atPath: marker)[.modificationDate] as? Date,
+           Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + 1) >= installed {
+            permission = try? String(contentsOfFile: record, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return classify(installed: regular(marker, owner: 0), files: files, permission: permission)
+    }
+
+    static func arguments(bundle: URL, target: String, invoker: String) -> [String]? {
+        let installer = bundle.appendingPathComponent("Contents/Resources/LogoutSetup/install-logout-helper.sh").path
+        let agentPath = bundle.appendingPathComponent("Contents/Helpers/RmacDP Logout Agent.app").path
+        guard target != invoker, LogoutGuard.isPlainShortName(target), LogoutGuard.isPlainShortName(invoker),
+              FileManager.default.fileExists(atPath: installer),
+              FileManager.default.fileExists(atPath: agentPath + "/Contents/MacOS/RmacDP Logout Agent") else { return nil }
+        // Pass all user-controlled paths as argv, never as AppleScript source.
+        return ["-e", """
+            on run argv
+                set cmd to "/bin/bash " & quoted form of (item 1 of argv) & " --agent " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " --invoker " & quoted form of (item 4 of argv)
+                do shell script cmd with administrator privileges with prompt "Install the RmacDP logout helper and background agent."
+            end run
+            """, installer, target, agentPath, invoker]
+    }
+}
+// END logout-setup
+#endif
+
 // BEGIN logout-guard-core
 /// What RmacDP may do about the account behind a closing viewer.
 enum LogoutDecision: Equatable {
@@ -967,6 +1058,10 @@ struct LogoutCoordinator {
             || text.localizedCaseInsensitiveContains("User cancelled") {
             return .canceled
         }
+        if text.localizedCaseInsensitiveContains("a password is required")
+            || text.localizedCaseInsensitiveContains("not allowed to execute") {
+            return .failed("Open Logout Setup and repair the helper for this account.")
+        }
         if text.contains("-1743")
             || text.localizedCaseInsensitiveContains("not authorized")
             || text.localizedCaseInsensitiveContains("Apple events")
@@ -1014,6 +1109,109 @@ struct LogoutCoordinator {
             currentSessionOnConsole: evidence.currentSessionOnConsole,
             currentSessionUserName: evidence.currentSessionUserName,
             loginwindowLogOutput: evidence.loginwindowLogOutput)
+    }
+}
+
+/// Whether an explicit Log Out & Reconnect may be offered after the fixed
+/// resolution guard refused. The offer never weakens a logout protection.
+enum LogoutReconnectDecision: Equatable {
+    case notNeeded
+    case offer(LogoutSessionFingerprint)
+    case refuse(String)
+    case alreadyInFlight
+}
+
+/// What may happen after a logout that was started from an offer.
+enum LogoutReconnectOutcome: Equatable {
+    case reconnect
+    case wait
+    case cancel(String)
+}
+
+/// Remembers the session an offer was shown for, so the same session is never
+/// prompted twice. Identity uses only stable fields: stale who/console readings
+/// may change while the session stays the same. A new login has a new PID or
+/// GUI domain and may be offered again.
+struct LogoutReconnectOfferRegistry: Equatable {
+    private var offeredUserID: uid_t?
+    private var offeredDomain: LaunchctlDomainState?
+    private var offeredPID: Int32?
+
+    func shouldOffer(_ fingerprint: LogoutSessionFingerprint) -> Bool {
+        offeredUserID != fingerprint.userID
+            || offeredDomain != fingerprint.guiDomain
+            || offeredPID != fingerprint.loginwindowPID
+    }
+
+    mutating func markOffered(_ fingerprint: LogoutSessionFingerprint) {
+        offeredUserID = fingerprint.userID
+        offeredDomain = fingerprint.guiDomain
+        offeredPID = fingerprint.loginwindowPID
+    }
+
+    mutating func clear() {
+        offeredUserID = nil
+        offeredDomain = nil
+        offeredPID = nil
+    }
+}
+
+extension LogoutSessionFingerprint {
+    /// A live GUI session needs a GUI domain or a loginwindow process. Stale
+    /// post-logout records (a `who` console line, an off-console SessionInfo
+    /// entry) can outlive a clean logout and are never treated as a login.
+    var hasLiveTargetSession: Bool {
+        guiDomain == .exists || loginwindowPID != nil
+    }
+}
+
+extension LogoutCoordinator {
+    /// Offers Log Out & Reconnect only for a live, readable, non-console
+    /// target session that passes every existing logout protection.
+    static func reconnectDecision(evidence: LogoutEvidence,
+                                  inFlight: Bool) -> LogoutReconnectDecision {
+        guard !inFlight else { return .alreadyInFlight }
+        switch LogoutGuard.precheck(targetUserID: evidence.targetUserID,
+                                    currentUserID: evidence.currentUserID,
+                                    consoleEntries: evidence.consoleEntries) {
+        case .refuse(let message):
+            return .refuse(message)
+        case .request:
+            break
+        }
+        switch accountState(evidence) {
+        case .loggedOut:
+            return .notNeeded
+        case .unknown:
+            return .refuse("RmacDP can’t confirm \(evidence.targetUserName)’s session, so it won’t offer to log the account out.")
+        case .loggedIn:
+            let fingerprint = LogoutSessionFingerprint(evidence: evidence)
+            guard fingerprint.hasLiveTargetSession else {
+                return .refuse("RmacDP can’t confirm \(evidence.targetUserName)’s live session, so it won’t offer to log the account out.")
+            }
+            return .offer(fingerprint)
+        }
+    }
+
+    /// After a verified logout, exactly one reconnect is allowed, and only for
+    /// the same target and display configuration. A live target session now is
+    /// a new login, never the session that was logged out.
+    static func reconnectOutcome(expected: LogoutSessionFingerprint,
+                                 current: LogoutSessionFingerprint,
+                                 completion: LogoutCompletionState,
+                                 sameTarget: Bool,
+                                 sameConfiguration: Bool) -> LogoutReconnectOutcome {
+        guard sameTarget, sameConfiguration else {
+            return .cancel("RmacDP didn’t reconnect: the account or display settings changed while logging out.")
+        }
+        guard expected.userID == current.userID else {
+            return .cancel("RmacDP didn’t reconnect: the account changed while logging out.")
+        }
+        guard !current.hasLiveTargetSession else {
+            return .cancel("RmacDP didn’t reconnect: the account signed in again while logging out.")
+        }
+        guard completion == .confirmed else { return .wait }
+        return .reconnect
     }
 }
 // END logout-coordinator-core
@@ -1340,6 +1538,12 @@ final class ForeignInputShield {
     private var drainScheduled = false
     private var focusedViewerUID: uid_t?
     private var interceptedLocalKeyCodes: Set<Int64> = []
+    // F1–F12 presses already forwarded to a viewer, so their release goes to the
+    // same account even if focus or the forwarding toggle changes first.
+    private var forwardedKeyPresses: [Int64: (uid: uid_t, keysym: UInt32)] = [:]
+
+    // Remember the physical modifier separately from the one held over RFB.
+    private var switcher: (uid: uid_t, trigger: CGEventFlags, remoteKey: UInt32)?
     private var shortcutsEnabled = true
 
     var forwardFocusedShortcuts: Bool {
@@ -1351,7 +1555,10 @@ final class ForeignInputShield {
         set {
             stateLock.lock()
             shortcutsEnabled = newValue
-            if !newValue { interceptedLocalKeyCodes.removeAll() }
+            if !newValue {
+                releaseSwitcherLocked()
+                releaseFunctionKeysLocked()
+            }
             stateLock.unlock()
         }
     }
@@ -1364,9 +1571,32 @@ final class ForeignInputShield {
 
     func setFocusedViewerUID(_ uid: uid_t?) {
         stateLock.lock()
+        if uid != focusedViewerUID {
+            releaseSwitcherLocked()
+            releaseFunctionKeysLocked()
+            interceptedLocalKeyCodes.removeAll()
+        }
         focusedViewerUID = uid
-        if uid == nil { interceptedLocalKeyCodes.removeAll() }
         stateLock.unlock()
+    }
+
+    // Don’t rely on a physical key-up arriving after a focus change or pause.
+    private var releasedFunctionKeys = Set<Int64>()
+    private func releaseFunctionKeysLocked() {
+        for (id, press) in forwardedKeyPresses {
+            releasedFunctionKeys.insert(id)
+            sendRemoteFunctionKey(uid: press.uid, keysym: press.keysym,
+                                  down: false, requireActive: false)
+        }
+        forwardedKeyPresses.removeAll()
+    }
+
+    private func releaseSwitcherLocked() {
+        guard let held = switcher else { return }
+        switcher = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.onForwardBatch?(held.uid, "[{\"kind\":\"key\",\"keysym\":\(held.remoteKey),\"down\":false}]")
+        }
     }
 
     var isActive: Bool {
@@ -1454,6 +1684,7 @@ final class ForeignInputShield {
             let srcUID = event.getIntegerValueField(.eventSourceUserID)
             if ForeignInputShield.shouldDrop(sourcePID: srcPID, sourceUID: srcUID,
                                              currentUID: shield.currentUID) {
+
                 shield.enqueueForeignEvent(type: type, event: event, uid: uid_t(srcUID))
                 return nil
             }
@@ -1540,7 +1771,15 @@ final class ForeignInputShield {
         }
     }
 
-    private func handleFocusedViewerShortcut(type: CGEventType, event: CGEvent) -> Bool {
+    func handleFocusedViewerShortcut(type: CGEventType, event: CGEvent) -> Bool {
+        if type == .flagsChanged {
+            let flags = event.flags
+            stateLock.lock()
+            if let held = switcher, !flags.contains(held.trigger) { releaseSwitcherLocked() }
+            stateLock.unlock()
+            return false
+        }
+
         guard type == .keyDown || type == .keyUp else { return false }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         stateLock.lock()
@@ -1548,6 +1787,14 @@ final class ForeignInputShield {
         let targetUID = focusedViewerUID
         let wasIntercepted = interceptedLocalKeyCodes.contains(keyCode)
         stateLock.unlock()
+
+        // Only real F1–F12 key events. Media controls stay local, and the
+        // viewer's normal keyboard path retains the physical modifier state.
+        if let keysym = ForeignInputTranslator.keysym(forKeyCode: keyCode),
+           (0xFFBE...0xFFC9).contains(keysym) {
+            return forwardFunctionKey(id: keyCode, keysym: keysym, down: type == .keyDown,
+                                      repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+        }
 
         if type == .keyUp {
             guard wasIntercepted else { return false }
@@ -1579,53 +1826,123 @@ final class ForeignInputShield {
             return true
         }
 
-        // Alt+Tab or Cmd+Tab -> remote Cmd+Tab (with Shift if held).
-        if (hasOpt || hasCmd) && !hasCtrl && keyCode == 0x30 {
+        // Keep the remote switcher open between Tab presses, including reverse steps.
+        // Control-Tab cycles tabs inside apps that support it.
+        if keyCode == 0x30 && [hasOpt, hasCmd, hasCtrl].filter({ $0 }).count == 1 {
+            let trigger: CGEventFlags = hasCtrl ? .maskControl : (hasCmd ? .maskCommand : .maskAlternate)
+            let remoteKey: UInt32 = hasCtrl ? 0xFFE3 : 0xFFEB
             stateLock.lock()
+            defer { stateLock.unlock() }
+            guard shortcutsEnabled, focusedViewerUID == uid else { return false }
             interceptedLocalKeyCodes.insert(keyCode)
-            stateLock.unlock()
-            sendRemoteShortcut(uid: uid, keysym: 0xFF09, shift: hasShift)
+            if switcher?.trigger != trigger { releaseSwitcherLocked() }
+            let firstTap = switcher == nil
+            switcher = (uid, trigger, remoteKey)
+            // Queue before unlocking so a fast release cannot overtake the press.
+            sendRemoteAppSwitcherStep(uid: uid, firstTap: firstTap, remoteKey: remoteKey,
+                                      releaseAltFirst: hasOpt || hasCmd, shift: hasShift)
             return true
         }
 
-        // Common macOS Cmd shortcuts forwarded straight to the remote desktop.
-        let cmdMap: [Int64: UInt32] = [
-            0x31: 0x0020, // Space (Spotlight)
-            0x08: 0x0063, // C
-            0x07: 0x0078, // X
-            0x00: 0x0061, // A
-            0x06: 0x007A, // Z
-            0x0D: 0x0077, // W
-            0x11: 0x0074, // T
-            0x2D: 0x006E, // N
-            0x0F: 0x0072, // R
-            0x25: 0x006C, // L
-            0x03: 0x0066, // F
-            0x04: 0x0068, // H
-            0x2E: 0x006D, // M
-            0x32: 0x0060, // ` (switch windows)
-        ]
-        if hasCmd && !hasOpt && !hasCtrl, let keysym = cmdMap[keyCode] {
-            stateLock.lock()
-            interceptedLocalKeyCodes.insert(keyCode)
-            stateLock.unlock()
-            sendRemoteShortcut(uid: uid, keysym: keysym, shift: hasShift)
-            return true
-        }
-        return false
+        // Translate the physical key once. Shift belongs in the modifier
+        // sequence, so e.g. Shift+/ sends Shift and slash rather than '?'.
+        guard hasCmd || hasOpt || hasCtrl,
+              let keysym = ForeignInputTranslator.keysym(forKeyCode: keyCode) else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard shortcutsEnabled, focusedViewerUID == uid else { return false }
+        releaseSwitcherLocked()
+        interceptedLocalKeyCodes.insert(keyCode)
+        sendRemoteShortcut(uid: uid, keysym: keysym, flags: flags)
+        return true
     }
 
-    private func sendRemoteShortcut(uid: uid_t, keysym: UInt32, shift: Bool) {
+    private func forwardFunctionKey(id: Int64, keysym: UInt32, down: Bool,
+                                    repeating: Bool) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if !down {
+            if releasedFunctionKeys.remove(id) != nil { return true }
+            guard let press = forwardedKeyPresses.removeValue(forKey: id) else { return false }
+            sendRemoteFunctionKey(uid: press.uid, keysym: press.keysym,
+                                  down: false, requireActive: false)
+            return true
+        }
+        // Holding a macro toggle must not fire it repeatedly or start a second
+        // macro after switching windows.
+        if forwardedKeyPresses[id] != nil { return true }
+        if repeating { return releasedFunctionKeys.contains(id) }
+        releasedFunctionKeys.remove(id)
+        guard shortcutsEnabled, let uid = focusedViewerUID else { return false }
+        forwardedKeyPresses[id] = (uid, keysym)
+        sendRemoteFunctionKey(uid: uid, keysym: keysym, down: true, requireActive: true)
+        return true
+    }
+
+    /// Sends one plain key event. Releases skip the active check so a press
+    /// that was forwarded can always be balanced even after focus changes.
+    private func sendRemoteFunctionKey(uid: uid_t, keysym: UInt32, down: Bool, requireActive: Bool) {
+        let payload = "[{\"kind\":\"key\",\"keysym\":\(keysym),\"down\":\(down)}]"
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if requireActive && !self.shortcutTargetIsActive(uid) { return }
+            self.onForwardBatch?(uid, payload)
+        }
+    }
+
+    private func shortcutTargetIsActive(_ uid: uid_t) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return shortcutsEnabled && focusedViewerUID == uid
+    }
+
+    private func sendRemoteAppSwitcherStep(uid: uid_t, firstTap: Bool, remoteKey: UInt32, releaseAltFirst: Bool, shift: Bool) {
+        var downEvents: [String] = []
+        if firstTap {
+            // noVNC on macOS maps physical Command/Option to Alt or Mode_switch.
+            // Clear those before sending the native remote Command chord.
+            if releaseAltFirst {
+                for key in [0xFFE9, 0xFFEA, 0xFF7E, 0xFE03] {
+                    downEvents.append("{\"kind\":\"key\",\"keysym\":\(key),\"down\":false}")
+                }
+            }
+            downEvents.append("{\"kind\":\"key\",\"keysym\":\(remoteKey),\"down\":true}")
+        }
+        if shift { downEvents.append("{\"kind\":\"key\",\"keysym\":65505,\"down\":true}") }
+        downEvents.append("{\"kind\":\"key\",\"keysym\":65289,\"down\":true}")
+        var upEvents: [String] = []
+        upEvents.append("{\"kind\":\"key\",\"keysym\":65289,\"down\":false}")
+        if shift { upEvents.append("{\"kind\":\"key\",\"keysym\":65505,\"down\":false}") }
+        let payload = "[" + (downEvents + upEvents).joined(separator: ",") + "]"
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.shortcutTargetIsActive(uid) else { return }
+            self.onForwardBatch?(uid, payload)
+        }
+    }
+
+    private func sendRemoteShortcut(uid: uid_t, keysym: UInt32, flags: CGEventFlags) {
+        var keys: [UInt32] = []
+        if flags.contains(.maskCommand) { keys.append(0xFFEB) }
+        if flags.contains(.maskControl) { keys.append(0xFFE3) }
+        if flags.contains(.maskAlternate) { keys.append(0xFFE9) }
+        if flags.contains(.maskShift) { keys.append(0xFFE1) }
+        keys.append(keysym)
+
+        // WebKit can miss key-up while Command is down. Send one balanced
+        // batch, including releases for noVNC's remapped Mac modifiers.
+        func event(_ key: UInt32, down: Bool) -> String {
+            #"{"kind":"key","keysym":\#(key),"down":\#(down)}"#
+        }
         var events: [String] = []
-        events.append("{\"kind\":\"key\",\"keysym\":65515,\"down\":true}")
-        if shift { events.append("{\"kind\":\"key\",\"keysym\":65505,\"down\":true}") }
-        events.append("{\"kind\":\"key\",\"keysym\":\(keysym),\"down\":true}")
-        events.append("{\"kind\":\"key\",\"keysym\":\(keysym),\"down\":false}")
-        if shift { events.append("{\"kind\":\"key\",\"keysym\":65505,\"down\":false}") }
-        events.append("{\"kind\":\"key\",\"keysym\":65515,\"down\":false}")
+        if flags.contains(.maskCommand) || flags.contains(.maskAlternate) {
+            events = [0xFFE9, 0xFFEA, 0xFF7E, 0xFE03].map { event($0, down: false) }
+        }
+        events += keys.map { event($0, down: true) }
+        events += keys.reversed().map { event($0, down: false) }
         let payload = "[" + events.joined(separator: ",") + "]"
         DispatchQueue.main.async { [weak self] in
-            self?.onForwardBatch?(uid, payload)
+            guard let self, self.shortcutTargetIsActive(uid) else { return }
+            self.onForwardBatch?(uid, payload)
         }
     }
 
@@ -1710,6 +2027,7 @@ final class ForeignInputShield {
     }
 
     func stop() {
+        setFocusedViewerUID(nil)
         stateLock.lock()
         let releases = translator.drainAllReleaseEvents()
         pendingByUID.removeAll()
@@ -1868,7 +2186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var connectTabStack: NSStackView?
     private var settingsTabStack: NSStackView?
     private lazy var forwardShortcutsBox = NSButton(
-        checkboxWithTitle: "Forward system shortcuts in viewer (⌘Tab, ⌥Tab, ⌘Space, ⌘C/V/W…)",
+        checkboxWithTitle: "Forward system shortcuts in viewer (F1–F12, ⌘Tab, ⌥Tab, ⌃Tab…)",
         target: self, action: #selector(updateLaunchOptions)
     )
     private lazy var autoSyncClipboardBox = NSButton(
@@ -1881,6 +2199,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private lazy var disconnect = NSButton(title: "Disconnect Viewers", target: self, action: #selector(disconnectViewer))
     private var activeConnections = 0
     private var openingViewer = false
+#if RMACDP_EXPERIMENTAL
+    private let sessionProgress = SessionProgressView()
+    private var connectionTicket = UUID()
+    private var connectingUID: uid_t?
+    private func connecting(_ userID: uid_t, _ name: String, _ detail: String) {
+        connectingUID = userID
+        window.makeFirstResponder(nil)
+        guard let parent = window.contentView else { return }
+        sessionProgress.show(in: parent, title: "Connecting · \(name)", message: detail,
+                             buttonTitle: "Cancel") { [weak self] in
+            guard let self, self.connectingUID == userID else { return }
+            self.connectionTicket = UUID()
+            let pending = self.probe
+            self.probe = nil
+            pending?.cancel()
+            self.stopViewer(for: userID)
+            self.endConnecting()
+            self.status.stringValue = "Connection cancelled."
+        }
+    }
+
+    private func endConnecting() {
+        connectingUID = nil
+        openingViewer = false
+        sessionProgress.hide()
+        updateConnectButton()
+        refreshSignOut()
+    }
+
+    private var showingSignOut = false
+    private var hiddenSignOut = false
+    private func refreshSignOut() {
+        guard connectingUID == nil, let parent = window.contentView else { return }
+        guard let attempt = logoutAttempts.values.first else {
+            if showingSignOut { sessionProgress.hide() }
+            showingSignOut = false
+            hiddenSignOut = false
+            return
+        }
+        guard !hiddenSignOut else { return }
+        if !showingSignOut && !isTerminating {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        }
+        showingSignOut = true
+        let detail: String
+        if attempt.watching {
+            detail = "Waiting for macOS to finish. This can take a minute if apps need to close."
+        } else if attempt.fingerprint == nil {
+            detail = "Checking which account is using the remote desktop…"
+        } else {
+            detail = "Requesting a normal macOS logout…"
+        }
+        sessionProgress.show(in: parent, title: "Signing out · \(attempt.username)", message: detail,
+                             signingOut: true, buttonTitle: "Hide") { [weak self] in
+            self?.hiddenSignOut = true
+            self?.sessionProgress.hide()
+        }
+    }
+#endif
     private var lastAccount: String?
     private let connect = NSButton()
     private let status = NSTextField(wrappingLabelWithString: "Keep RmacDP open while viewing the second desktop.")
@@ -1892,6 +2270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                                               target: self, action: #selector(updateLaunchOptions))
 #if RMACDP_EXPERIMENTAL
     private let inputShield = ForeignInputShield()
+    private var viewerKeyMonitor: Any?
 #endif
     private var sleepActivity: NSObjectProtocol?
     private var relay: Relay?
@@ -1958,13 +2337,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return button
     }()
     private var screenSharingProbe: NWConnection?
+    /// One explicit Log Out & Reconnect, captured so a later reconnect can
+    /// never target a different account, display configuration, or session.
+    private struct LogoutReconnectPlan: Equatable {
+        let userID: uid_t
+        let username: String
+        let configuration: [String]
+        let fingerprint: LogoutSessionFingerprint
+    }
     /// One logout per account, with the session identity captured before the
     /// first request. Keyed by UID so two viewers can never share an attempt.
     private struct LogoutAttemptState {
+        let id = UUID()
+        var watching = false
+        var checking = false
         let username: String
-        var fingerprint: LogoutSessionFingerprint
+        var fingerprint: LogoutSessionFingerprint?
         var tracker = LogoutCompletionTracker()
         var nativeStarted = false
+        var reconnect: LogoutReconnectPlan? = nil
     }
     private enum LogoutStartResult {
         case started
@@ -1974,6 +2365,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
     private var logoutAttempts: [uid_t: LogoutAttemptState] = [:]
     private var logoutRequests = LogoutAttemptRegistry()
+    /// One offer per session: a declined Log Out & Reconnect is never shown
+    /// again for the same session, but a new login may offer again.
+    private var logoutReconnectOffers = LogoutReconnectOfferRegistry()
+    /// The single automatic reconnect never offers another logout, even if a
+    /// new login appears in the race.
+    private var suppressLogoutReconnectOffer = false
     /// One bounded completion poll per account. A logout keeps being watched
     /// after its viewer closes, and a reopened viewer cancels the old watch.
     private var logoutCompletionTimers: [uid_t: Timer] = [:]
@@ -2050,7 +2447,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #else
         let label = NSTextField(labelWithString: "Account short name")
 #endif
+#if RMACDP_EXPERIMENTAL
+        account.placeholderString = "Choose an account or type its short name"
+#else
         account.placeholderString = "e.g. macro-user"
+#endif
         lastAccount = UserDefaults.standard.string(forKey: "account")
         updateRecentAccounts()
         account.stringValue = launchAccount ?? lastAccount ?? ""
@@ -2096,11 +2497,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         minimizeLauncher.state = defaults.bool(forKey: "minimizeLauncher") ? .on : .off
         logOutOnClose.state = logsOutOnClose ? .on : .off
 #if RMACDP_EXPERIMENTAL
+        forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
+        autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? true) ? .on : .off
         inputShield.onForwardBatch = { [weak self] userID, jsonArrayPayload in
             self?.desktopViewers[userID]?.forwardForeignInputBatch(jsonArrayPayload)
         }
         inputShield.onPasteShortcut = { [weak self] userID in
-            self?.desktopViewers[userID]?.pasteClipboardToRemote()
+            guard let viewer = self?.desktopViewers[userID], viewer.acceptsViewerShortcuts else { return }
+            viewer.pasteClipboardToRemote()
+        }
+        // The event tap consumes system shortcuts before AppKit. Events sent
+        // directly to our window can bypass that tap, so handle those here.
+        viewerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self, let keyWindow = NSApp.keyWindow,
+                  event.window == nil || event.window === keyWindow,
+                  let uid = self.desktopViewers.first(where: { $0.value.acceptsViewerShortcuts })?.key,
+                  let cg = event.cgEvent else { return event }
+            self.inputShield.setFocusedViewerUID(uid)
+            return self.inputShield.handleFocusedViewerShortcut(type: cg.type, event: cg) ? nil : event
         }
 #endif
         updateLaunchOptions()
@@ -2155,9 +2569,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         passwordLocked = defaults.bool(forKey: "passwordLocked")
         loadSavedPassword(for: account.stringValue)
         updatePasswordControls()
-        forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
-        autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? true) ? .on : .off
-        inputShield.forwardFocusedShortcuts = forwardShortcutsBox.state == .on
 
         let actionSpacer = NSView()
         actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -2182,12 +2593,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let kbHeading = NSTextField(labelWithString: "Keyboard & Clipboard")
         kbHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         kbHeading.textColor = .systemBlue
-        let kbCard = makeTintedCard(views: [kbHeading, forwardShortcutsBox, autoSyncClipboardBox], tint: .systemBlue)
+        let kbHint = NSTextField(wrappingLabelWithString: "Quit (⌘Q) and Disconnect All (⌘⇧D) always stay local to RmacDP.")
+        kbHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        kbHint.textColor = .secondaryLabelColor
+        let kbCard = makeTintedCard(views: [kbHeading, forwardShortcutsBox, autoSyncClipboardBox, kbHint], tint: .systemBlue)
 
         let sessionHeading = NSTextField(labelWithString: "Session & Power")
         sessionHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         sessionHeading.textColor = .systemTeal
-        let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose], tint: .systemTeal)
+        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically and apply immediately.")
+        sessionHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        sessionHint.textColor = .secondaryLabelColor
+        let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose, sessionHint], tint: .systemTeal)
 
         let settingsStack = NSStackView(views: [kbCard, sessionCard])
         settingsStack.orientation = .vertical
@@ -2364,6 +2781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        inputShield.setFocusedViewerUID(desktopViewers.first(where: { $0.value.acceptsViewerShortcuts })?.key)
         if !inputShield.isActive {
             if inputShield.start(promptForAccessibility: false) {
                 status.stringValue = "Macro input shield is active. Ready to connect."
@@ -2406,15 +2824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 : "Click to open the Accessibility permission prompt."
         )
 
-        let helperInstalled = FileManager.default.isExecutableFile(atPath: "/usr/local/libexec/rmacdp-logout")
-        styleSetupPill(
-            logoutHelperPill,
-            title: helperInstalled ? "Logout Helper" : "Install Logout Helper",
-            ok: helperInstalled,
-            hint: helperInstalled
-                ? "Auto-logout helper is installed."
-                : "Click for the one-line install command."
-        )
+        refreshLogoutSetup()
 
         let hasNode = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].contains {
             FileManager.default.isExecutableFile(atPath: $0)
@@ -2486,12 +2896,125 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         refreshSetupStatus()
     }
 
+    private var installingLogoutFor: String?
+
+    private func refreshLogoutSetup() {
+        let state = LogoutSetup.inspect(username)
+        let disabled = !logsOutOnClose && state != .invalid
+        let hint = disabled ? "Automatic logout is off. Click to turn it on." : state.help
+        styleSetupPill(logoutHelperPill, title: installingLogoutFor != nil ? "Installing…" :
+                       (disabled ? "Logout Off" : state.title),
+                       ok: state == .ready && !disabled, hint: hint)
+        logoutHelperPill.isEnabled = installingLogoutFor == nil
+    }
+
     @objc private func showLogoutHelperHint() {
-        if FileManager.default.isExecutableFile(atPath: "/usr/local/libexec/rmacdp-logout") {
-            status.stringValue = "Auto-logout helper is installed at /usr/local/libexec/rmacdp-logout."
-        } else {
-            status.stringValue = "Run: sudo bash install-logout-helper.sh <account> to enable automatic logout."
+        let target = username
+        let state = LogoutSetup.inspect(target)
+        refreshLogoutSetup()
+        guard state != .invalid, installingLogoutFor == nil else {
+            status.stringValue = state.help
+            if state == .invalid {
+                window.makeFirstResponder(account)
+                account.selectText(nil)
+            }
+            return
         }
+        if !logsOutOnClose {
+            let prompt = NSAlert()
+            prompt.messageText = "Turn on automatic logout?"
+            prompt.informativeText = "Closing a viewer or disconnecting will request a normal logout for its remote account. This applies to all viewers and may close apps with unsaved work."
+            prompt.addButton(withTitle: "Turn On")
+            prompt.addButton(withTitle: "Cancel")
+            guard prompt.runModal() == .alertFirstButtonReturn else { return }
+            logOutOnClose.state = .on
+            UserDefaults.standard.set(true, forKey: "logOutOnClose")
+            refreshLogoutSetup()
+            if state == .ready { return }
+        }
+        let alert = NSAlert()
+        alert.messageText = "Automatic logout for \(target)"
+        alert.informativeText = state.help + "\n\nSetup installs a helper that lets \(NSUserName()) request a normal logout without another administrator prompt. It adds a background agent to \(target)’s login items. Setup won’t log anyone out."
+        let install = state == .install || state == .repair
+        if state == .ready { alert.informativeText = state.help }
+        if install { alert.informativeText += "\n\nAt the next direct sign-in, the agent offers a one-time permission check." }
+        if state == .permission || state == .denied {
+            alert.informativeText = state.help + "\n\nIf Finish Setup is missing, use Copy Agent Path and open it with ⇧⌘G in Finder in that account."
+        }
+        alert.addButton(withTitle: install ? "Set Up Logout" : "Done")
+        let offersPath = state == .permission || state == .denied
+        if offersPath { alert.addButton(withTitle: "Copy Agent Path") }
+        alert.addButton(withTitle: install ? "Cancel" : "Repair Setup")
+        let action = alert.runModal()
+        if offersPath && action == .alertSecondButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(LogoutSetup.agent, forType: .string)
+            return
+        }
+        let setupAction: NSApplication.ModalResponse = install ? .alertFirstButtonReturn :
+            (offersPath ? .alertThirdButtonReturn : .alertSecondButtonReturn)
+        guard action == setupAction,
+              username == target, LogoutSetup.inspect(target) != .invalid else { return }
+        if !install {
+            let repair = NSAlert()
+            repair.messageText = "Repair logout for \(target)?"
+            repair.informativeText = "This reinstalls the system helper and the login agent for \(target). It authorizes \(NSUserName()) to request a normal logout without an administrator prompt."
+            repair.addButton(withTitle: "Repair Setup")
+            repair.addButton(withTitle: "Cancel")
+            guard repair.runModal() == .alertFirstButtonReturn else { return }
+        }
+        guard let command = LogoutSetup.arguments(bundle: Bundle.main.bundleURL, target: target,
+                                                   invoker: NSUserName()) else {
+            status.stringValue = "Setup files are missing. Open a complete RmacDP Experimental build."
+            return
+        }
+        installingLogoutFor = target
+        refreshLogoutSetup()
+        status.stringValue = "Waiting for administrator approval to set up logout for \(target)…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            task.arguments = command
+            task.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            task.standardError = errors
+            let message: String
+            let completed: Bool
+            do {
+                try task.run()
+                let data = errors.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                completed = task.terminationStatus == 0
+                if completed {
+                    message = "Installed for \(target). Sign in directly and choose Check Permission."
+                } else if detail.contains("(-128)") {
+                    message = "Logout setup cancelled."
+                } else {
+                    message = "Logout setup failed. " + String(detail.prefix(220))
+                }
+            } catch {
+                completed = false
+                message = "Couldn’t start logout setup. " + error.localizedDescription
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.installingLogoutFor = nil
+                self.refreshLogoutSetup()
+                self.status.stringValue = message
+                if completed, LogoutSetup.inspect(target) == .permission {
+                    self.showAgentInstructions(target)
+                }
+            }
+        }
+    }
+
+    private func showAgentInstructions(_ target: String) {
+        let alert = NSAlert()
+        alert.messageText = "Finish setup in \(target)"
+        alert.informativeText = LogoutSetup.permission.help
+        alert.addButton(withTitle: "Done")
+        alert.runModal()
     }
 
     @objc private func showRuntimeHint() {
@@ -2687,6 +3210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         updateConnectButton()
 #if RMACDP_EXPERIMENTAL
         loadSavedPassword(for: username)
+        refreshLogoutSetup()
 #endif
     }
 
@@ -2695,6 +3219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             self.updateConnectButton()
 #if RMACDP_EXPERIMENTAL
             self.loadSavedPassword(for: self.username)
+            self.refreshLogoutSetup()
 #endif
         }
     }
@@ -2705,6 +3230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         UserDefaults.standard.set(minimizeLauncher.state == .on, forKey: "minimizeLauncher")
         UserDefaults.standard.set(logOutOnClose.state == .on, forKey: "logOutOnClose")
 #if RMACDP_EXPERIMENTAL
+        refreshLogoutSetup()
         let forwardShortcuts = forwardShortcutsBox.state == .on
         let autoClipboard = autoSyncClipboardBox.state == .on
         UserDefaults.standard.set(forwardShortcuts, forKey: "forwardSystemShortcuts")
@@ -2796,14 +3322,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         recent = Array(recent.prefix(8))
         defaults.set(recent, forKey: "recentAccounts")
         account.removeAllItems()
+#if RMACDP_EXPERIMENTAL
+        let homes = (try? FileManager.default.contentsOfDirectory(atPath: "/Users")) ?? []
+        let choices = LogoutSetup.accountChoices(recent: recent, homes: homes, current: getuid()) { name in
+            guard let entry = getpwnam(name)?.pointee, let directory = entry.pw_dir else { return nil }
+            return (entry.pw_uid, String(cString: directory))
+        }
+        account.addItems(withObjectValues: choices)
+#else
         account.addItems(withObjectValues: recent)
+#endif
     }
 
     private func updateConnectionStatus() {
         guard let port else { return }
+#if RMACDP_EXPERIMENTAL
+        let viewerCount = max(desktopViewers.count, activeConnections)
+        let label = viewerCount == 1 ? "1 viewer" : "\(viewerCount) viewers"
+        connectionStatus.stringValue = "Relay \(port.rawValue)  ·  \(label)"
+        disconnect.title = desktopViewers.count > 1 ? "Disconnect All" : "Disconnect"
+        disconnect.isEnabled = activeConnections > 0 || !desktopViewers.isEmpty
+#else
         let tunnels = activeConnections == 1 ? "1 open tunnel" : "\(activeConnections) open tunnels"
         connectionStatus.stringValue = "127.0.0.1:\(port.rawValue)  ·  \(tunnels)"
         disconnect.isEnabled = activeConnections > 0 || !desktopViewers.isEmpty
+#endif
     }
 
     private var username: String {
@@ -2829,6 +3372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         experimentalCountPicker.isEnabled = pickersEnabled
         experimentalFirstPicker.isEnabled = pickersEnabled
         experimentalSecondPicker.isEnabled = pickersEnabled
+        relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
 #else
         connect.isEnabled = ready && differentAccount
         reconnect.isEnabled = ready && lastAccount != nil
@@ -2892,6 +3436,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         builtInDisplayGuard = BuiltInDisplayGuard()
         openingViewer = false
 #if RMACDP_EXPERIMENTAL
+        connectionTicket = UUID()
+        if connectingUID != nil { endConnecting() }
         let closing = Array(desktopViewers.keys)
         if !loggingOut || !logsOutOnClose {
             // Opt-out and safety paths close the viewers and keep every login.
@@ -3023,7 +3569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
     /// Reads every live source once. Read-only commands only; a failure stays
     /// nil and refuses downstream.
-    private func logoutEvidence(for userID: uid_t, username: String) -> LogoutEvidence {
+    nonisolated private func logoutEvidence(for userID: uid_t, username: String) async -> LogoutEvidence {
         let who = readOnlyCommand("/usr/bin/who", [])
         let domain = readOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
         let processTable = readOnlyCommand("/bin/ps", ["-axo", "uid=,pid=,comm="])
@@ -3066,53 +3612,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     @discardableResult
     private func beginLogout(for viewer: DesktopViewer, userID: uid_t,
                              username: String) -> LogoutStartResult {
+        guard logsOutOnClose else { return .skipped }
         guard logoutRequests.begin(userID) else { return .alreadyInFlight }
-        let evidence = logoutEvidence(for: userID, username: username)
-        switch LogoutCoordinator.startDecision(optIn: logsOutOnClose, evidence: evidence) {
-        case .optOut:
-            logoutRequests.end(userID)
-            return .skipped
-        case .alreadySignedOut:
-            logoutRequests.end(userID)
-            status.stringValue = "\(username) is already signed out. Closing the viewer."
-            return .skipped
-        case .refuse(let message):
-            logoutRequests.end(userID)
-            status.stringValue = "Kept \(username) signed in. \(message)"
-            return .refused
-        case .request(let fingerprint):
-            logoutAttempts[userID] = LogoutAttemptState(
-                username: username, fingerprint: fingerprint)
-            status.stringValue = "Logging \(username) out…"
-            viewer.requestLogoutShortcut { [weak self, weak viewer] delivered in
-                guard let self, let viewer,
-                      let attempt = self.logoutAttempts[userID],
-                      !attempt.nativeStarted else { return }
-                if delivered {
-                    self.watchLogoutCompletion(for: userID, username: username,
-                                               fingerprint: fingerprint)
-                    self.scheduleViewerStop(viewer, userID: userID)
-                } else {
-                    // The shortcut never left the viewer. Verify the same
-                    // session again before the native fallback.
+        let pending = LogoutAttemptState(username: username, fingerprint: nil)
+        logoutAttempts[userID] = pending
+        refreshSignOut()
+        Task { @MainActor in
+            let evidence = await logoutEvidence(for: userID, username: username)
+            guard logoutAttempts[userID]?.id == pending.id else { return }
+            guard desktopViewers[userID] === viewer else {
+                finishLogoutAttempt(userID, message: "The viewer closed before logout could be requested.")
+                return
+            }
+            switch LogoutCoordinator.startDecision(optIn: logsOutOnClose, evidence: evidence) {
+            case .optOut:
+                stopViewer(for: userID)
+                finishLogoutAttempt(userID, message: "Viewer for \(username) closed.")
+            case .alreadySignedOut:
+                stopViewer(for: userID)
+                finishLogoutAttempt(userID, message: "\(username) is already signed out.", confirmed: true)
+            case .refuse(let message):
+                stopViewer(for: userID)
+                finishLogoutAttempt(userID, message: "Kept \(username) signed in. \(message)")
+            case .request(let fingerprint):
+                logoutAttempts[userID]?.fingerprint = fingerprint
+                status.stringValue = "Logging \(username) out…"
+                refreshSignOut()
+                viewer.requestLogoutShortcut { [weak self, weak viewer] delivered in
+                    guard let self, let viewer,
+                          let attempt = self.logoutAttempts[userID],
+                          attempt.id == pending.id, !attempt.nativeStarted else { return }
+                    if delivered {
+                        self.watchLogoutCompletion(for: userID, username: username,
+                                                   fingerprint: fingerprint)
+                        self.scheduleViewerStop(viewer, userID: userID)
+                    } else {
+                        // The shortcut never left the viewer. Verify the same
+                        // session again before the native fallback.
+                        self.stopViewer(for: userID)
+                        self.requestNativeLogout(userID, username: username,
+                                                 expected: fingerprint,
+                                                 optIn: self.logsOutOnClose)
+                    }
+                }
+                // The viewer promises a completion, but a viewer torn down mid
+                // delivery must not strand the attempt. Fall back after 3s only if
+                // nothing was delivered or started.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, let attempt = self.logoutAttempts[userID],
+                          attempt.id == pending.id, !attempt.nativeStarted,
+                          self.logoutCompletionTimers[userID] == nil else { return }
                     self.stopViewer(for: userID)
                     self.requestNativeLogout(userID, username: username,
-                                             expected: fingerprint)
+                                             expected: fingerprint,
+                                             optIn: self.logsOutOnClose)
                 }
             }
-            // The viewer promises a completion, but a viewer torn down mid
-            // delivery must not strand the attempt. Fall back after 3s only if
-            // nothing was delivered or started.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let self, let attempt = self.logoutAttempts[userID],
-                      !attempt.nativeStarted,
-                      self.logoutCompletionTimers[userID] == nil else { return }
-                self.stopViewer(for: userID)
-                self.requestNativeLogout(userID, username: username,
-                                         expected: fingerprint)
-            }
-            return .started
         }
+        return .started
     }
 
     /// The close button asks main first; main owns the logout decision and
@@ -3146,6 +3703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         logoutCompletionTimers.removeValue(forKey: userID)?.invalidate()
         logoutAttempts.removeValue(forKey: userID)
         logoutRequests.end(userID)
+        refreshSignOut()
     }
 
     /// Watches one account after a shortcut or a native request. Bounded by
@@ -3157,7 +3715,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // Re-anchor on the session this request belongs to.
         attempt.fingerprint = fingerprint
         attempt.tracker = LogoutCompletionTracker()
+        attempt.watching = true
         logoutAttempts[userID] = attempt
+        refreshSignOut()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
@@ -3175,136 +3735,267 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             logoutCompletionTimers.removeValue(forKey: userID)
             return
         }
-        let evidence = logoutEvidence(for: userID, username: attempt.username)
-        let state = LogoutCoordinator.completion(evidence: evidence)
-        let outcome = attempt.tracker.observe(state)
+        guard !attempt.checking else { return }
+        attempt.checking = true
         logoutAttempts[userID] = attempt
-        switch outcome {
-        case .pending:
-            // Keep the status honest while the watch runs: the live trial
-            // needed 66.5s because macOS counts down 60s before it logs out.
-            status.stringValue = "Waiting for \(attempt.username) to finish logging out…"
-            // A new loginwindow means a new session. Stop watching instead of
-            // ever claiming (or logging out) the wrong one.
-            let current = LogoutSessionFingerprint(evidence: evidence)
-            if let expectedPID = attempt.fingerprint.loginwindowPID,
-               let currentPID = current.loginwindowPID,
-               expectedPID != currentPID {
-                timer.invalidate()
-                finishLogoutAttempt(userID, message: "\(attempt.username)’s session changed. RmacDP stopped watching it.")
-            }
-        case .confirmed:
-            timer.invalidate()
-            finishLogoutAttempt(userID, message: "\(attempt.username) logged out cleanly.")
-        case .unconfirmed:
-            timer.invalidate()
-            var reason = ""
-            switch state {
-            case .stillSignedIn(let text), .unknown(let text):
-                reason = text
+        let name = attempt.username
+        let id = attempt.id
+        Task { @MainActor in
+            let evidence = await logoutEvidence(for: userID, username: name)
+            guard timer.isValid, logoutCompletionTimers[userID] === timer,
+                  var attempt = logoutAttempts[userID], attempt.id == id else { return }
+            attempt.checking = false
+            let state = LogoutCoordinator.completion(evidence: evidence)
+            let outcome = attempt.tracker.observe(state)
+            logoutAttempts[userID] = attempt
+            switch outcome {
+            case .pending:
+                // Keep the status honest while the watch runs: the live trial
+                // needed 66.5s because macOS counts down 60s before it logs out.
+                status.stringValue = "Waiting for \(attempt.username) to finish logging out…"
+                // A new loginwindow means a new session. Stop watching instead of
+                // ever claiming (or logging out) the wrong one. A process that
+                // appears where the attempt could not read one is also a new login.
+                let current = LogoutSessionFingerprint(evidence: evidence)
+                let expectedPID = attempt.fingerprint?.loginwindowPID
+                let currentPID = current.loginwindowPID
+                let replaced: Bool
+                if let expectedPID, let currentPID {
+                    replaced = expectedPID != currentPID
+                } else {
+                    replaced = expectedPID == nil && currentPID != nil
+                }
+                if replaced {
+                    timer.invalidate()
+                    finishLogoutAttempt(userID, message: "\(attempt.username)’s session changed. RmacDP stopped watching it.")
+                }
             case .confirmed:
-                break
+                timer.invalidate()
+                finishLogoutAttempt(userID, message: "\(attempt.username) logged out cleanly.",
+                                    confirmed: true)
+            case .unconfirmed:
+                timer.invalidate()
+                var reason = ""
+                switch state {
+                case .stillSignedIn(let text), .unknown(let text):
+                    reason = text
+                case .confirmed:
+                    break
+                }
+                finishLogoutAttempt(userID, message: "Couldn’t confirm \(attempt.username) signed out. \(reason)")
             }
-            finishLogoutAttempt(userID, message: "Couldn’t confirm \(attempt.username) signed out. \(reason)")
         }
     }
 
-    private func finishLogoutAttempt(_ userID: uid_t, message: String) {
+    private func finishLogoutAttempt(_ userID: uid_t, message: String,
+                                     confirmed: Bool = false) {
+        let reconnect = logoutAttempts[userID]?.reconnect
         logoutCompletionTimers.removeValue(forKey: userID)?.invalidate()
         logoutAttempts.removeValue(forKey: userID)
         logoutRequests.end(userID)
+        refreshSignOut()
         status.stringValue = message
+        if confirmed, !isTerminating, let reconnect {
+            continueLogoutReconnect(reconnect)
+        }
         maybeFinishTermination()
     }
 
     /// Native fallback. It refuses unless the exact session captured before
     /// the shortcut is still the same signed-in, non-console session.
     private func requestNativeLogout(_ userID: uid_t, username: String,
-                                     expected: LogoutSessionFingerprint) {
+                                     expected: LogoutSessionFingerprint,
+                                     optIn: Bool) {
         guard var attempt = logoutAttempts[userID], !attempt.nativeStarted else { return }
-        let evidence = logoutEvidence(for: userID, username: username)
-        if LogoutCoordinator.completion(evidence: evidence) == .confirmed {
-            finishLogoutAttempt(userID, message: "\(username) is already signed out.")
-            return
-        }
-        let current = LogoutSessionFingerprint(evidence: evidence)
-        guard LogoutCoordinator.fallbackMatches(expected, current) else {
-            finishLogoutAttempt(userID, message: "Kept \(username) signed in: the session changed before the fallback.")
-            return
-        }
-        switch LogoutCoordinator.startDecision(optIn: logsOutOnClose, evidence: evidence) {
-        case .request:
-            break
-        case .optOut:
-            finishLogoutAttempt(userID, message: "Viewer for \(username) closed.")
-            return
-        case .alreadySignedOut:
-            finishLogoutAttempt(userID, message: "\(username) is already signed out.")
-            return
-        case .refuse(let message):
-            finishLogoutAttempt(userID, message: "Kept \(username) signed in. \(message)")
-            return
-        }
-        guard !username.isEmpty else {
-            finishLogoutAttempt(userID, message: "Kept the account signed in: its name is unknown.")
-            return
-        }
-        guard let command = LogoutGuard.adminPromptCommand(
-            userName: username, userID: userID, invokerUserID: getuid()) else {
-            finishLogoutAttempt(userID, message: "Kept \(username) signed in: account name is invalid.")
-            return
-        }
         attempt.nativeStarted = true
         logoutAttempts[userID] = attempt
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command[0])
-        process.arguments = Array(command.dropFirst())
-        process.standardOutput = FileHandle.nullDevice
-        let errors = Pipe()
-        process.standardError = errors
-        process.terminationHandler = { [weak self] process in
-            let data = errors.fileHandleForReading.readDataToEndOfFile()
-            let detail = String(decoding: data, as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.pendingLogoutRequests.removeAll { $0 === process }
-                // A reopen or a safety disconnect may have cancelled this
-                // account’s attempt; never report on the newer session.
-                guard self.logoutRequests.contains(userID) else { return }
-                let outcome = LogoutCoordinator.nativeOutcome(
-                    status: process.terminationStatus, detail: detail)
-                switch outcome {
-                case .requested:
-                    self.status.stringValue = LogoutCoordinator.nativeMessage(
-                        outcome, username: username)
-                    self.watchLogoutCompletion(for: userID, username: username,
-                                               fingerprint: expected)
-                default:
-                    self.finishLogoutAttempt(userID, message:
-                        LogoutCoordinator.nativeMessage(outcome, username: username))
+        let id = attempt.id
+        Task { @MainActor in
+            let evidence = await logoutEvidence(for: userID, username: username)
+            guard logoutAttempts[userID]?.id == id else { return }
+            if LogoutCoordinator.completion(evidence: evidence) == .confirmed {
+                finishLogoutAttempt(userID, message: "\(username) is already signed out.")
+                return
+            }
+            let current = LogoutSessionFingerprint(evidence: evidence)
+            guard LogoutCoordinator.fallbackMatches(expected, current) else {
+                finishLogoutAttempt(userID, message: "Kept \(username) signed in: the session changed before the fallback.")
+                return
+            }
+            switch LogoutCoordinator.startDecision(optIn: optIn, evidence: evidence) {
+            case .request:
+                break
+            case .optOut:
+                finishLogoutAttempt(userID, message: "Viewer for \(username) closed.")
+                return
+            case .alreadySignedOut:
+                finishLogoutAttempt(userID, message: "\(username) is already signed out.")
+                return
+            case .refuse(let message):
+                finishLogoutAttempt(userID, message: "Kept \(username) signed in. \(message)")
+                return
+            }
+            guard !username.isEmpty else {
+                finishLogoutAttempt(userID, message: "Kept the account signed in: its name is unknown.")
+                return
+            }
+            guard let promptCommand = LogoutGuard.adminPromptCommand(
+                userName: username, userID: userID, invokerUserID: getuid()) else {
+                finishLogoutAttempt(userID, message: "Kept \(username) signed in: account name is invalid.")
+                return
+            }
+            // The setup installer authorizes this exact helper. Avoid another
+            // admin prompt and never retry a potentially delivered request.
+            let installed = LogoutSetup.regular(LogoutSetup.support + "/installed-\(userID)", owner: 0)
+            let command = installed ? LogoutGuard.helperCommand(userName: username, userID: userID) : promptCommand
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: command[0])
+            process.arguments = Array(command.dropFirst())
+            process.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            process.standardError = errors
+            process.terminationHandler = { [weak self] process in
+                let data = errors.fileHandleForReading.readDataToEndOfFile()
+                let detail = String(decoding: data, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.pendingLogoutRequests.removeAll { $0 === process }
+                    // A reopen or a safety disconnect may have cancelled this
+                    // account’s attempt; never report on the newer session.
+                    guard self.logoutRequests.contains(userID), self.logoutAttempts[userID]?.id == id else { return }
+                    let outcome = LogoutCoordinator.nativeOutcome(
+                        status: process.terminationStatus, detail: detail)
+                    switch outcome {
+                    case .requested:
+                        self.status.stringValue = LogoutCoordinator.nativeMessage(
+                            outcome, username: username)
+                        self.watchLogoutCompletion(for: userID, username: username,
+                                                   fingerprint: expected)
+                    default:
+                        self.finishLogoutAttempt(userID, message:
+                            LogoutCoordinator.nativeMessage(outcome, username: username))
+                    }
                 }
             }
-        }
-        pendingLogoutRequests.append(process)
-        // Bound the prompt itself: an unanswered administrator prompt must not
-        // pin the attempt forever. Only RmacDP’s own osascript is stopped.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
-            guard let self, process.isRunning,
-                  self.logoutRequests.contains(userID) else { return }
-            process.terminate()
-            self.finishLogoutAttempt(userID, message: "Closed \(username)’s desktop. The logout request didn’t finish in time.")
-        }
-        do {
-            try process.run()
-        } catch {
-            pendingLogoutRequests.removeAll { $0 === process }
-            finishLogoutAttempt(userID, message: "Closed \(username)’s desktop. Could not request a logout: \(error.localizedDescription)")
+            pendingLogoutRequests.append(process)
+            // Bound the prompt itself: an unanswered administrator prompt must not
+            // pin the attempt forever. Only RmacDP’s own osascript is stopped.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
+                guard let self, process.isRunning,
+                      self.logoutRequests.contains(userID), self.logoutAttempts[userID]?.id == id else { return }
+                process.terminate()
+                self.finishLogoutAttempt(userID, message: "Closed \(username)’s desktop. The logout request didn’t finish in time.")
+            }
+            do {
+                try process.run()
+            } catch {
+                pendingLogoutRequests.removeAll { $0 === process }
+                finishLogoutAttempt(userID, message: "Closed \(username)’s desktop. Could not request a logout: \(error.localizedDescription)")
+            }
         }
     }
 
-    /// Quitting follows the same per-account lifecycle, bounded so the app can
-    /// never hang on a prompt or a session that never finishes logging out.
+    /// Offers the one explicit recovery when a single fixed resolution cannot
+    /// connect because the selected account is live. Only the initial guard
+    /// offers; the final pre-viewer recheck never does.
+    private func offerLogoutAndReconnect(username: String, userID: uid_t,
+                                         configuration: [String]) {
+        guard !suppressLogoutReconnectOffer else { return }
+        let ticket = connectionTicket
+        Task { @MainActor in
+            let evidence = await logoutEvidence(for: userID, username: username)
+            guard connectionTicket == ticket, !isTerminating, desktopViewers[userID] == nil,
+                  self.username == username, experimentalViewerResolutions == configuration else { return }
+            let decision = LogoutCoordinator.reconnectDecision(
+                evidence: evidence, inFlight: logoutRequests.contains(userID))
+            guard case .offer(let fingerprint) = decision,
+                  logoutReconnectOffers.shouldOffer(fingerprint) else { return }
+            logoutReconnectOffers.markOffered(fingerprint)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Log Out \(username) & Reconnect?"
+            alert.informativeText = "\(username) is signed in on this Mac, so a fixed resolution cannot connect. Logging out closes \(username)’s open apps and unsaved work. RmacDP verifies the logout, then reconnects once with the same account and display settings."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Log Out & Reconnect")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self, response == .alertSecondButtonReturn else { return }
+                self.startLogoutAndReconnect(username: username, userID: userID,
+                                             configuration: configuration,
+                                             fingerprint: fingerprint)
+            }
+        }
+    }
+
+    private func startLogoutAndReconnect(username: String, userID: uid_t,
+                                         configuration: [String],
+                                         fingerprint: LogoutSessionFingerprint) {
+        guard logoutRequests.begin(userID) else {
+            status.stringValue = "Already logging \(username) out."
+            return
+        }
+        let pending = LogoutAttemptState(username: username, fingerprint: fingerprint)
+        logoutAttempts[userID] = pending
+        refreshSignOut()
+        Task { @MainActor in
+            let evidence = await logoutEvidence(for: userID, username: username)
+            guard logoutAttempts[userID]?.id == pending.id else { return }
+            let current = LogoutSessionFingerprint(evidence: evidence)
+            // The confirmation names one session. Never log out a different one.
+            guard LogoutCoordinator.fallbackMatches(fingerprint, current) else {
+                finishLogoutAttempt(userID, message: "Kept \(username) signed in: the session changed before the logout.")
+                return
+            }
+            switch LogoutCoordinator.startDecision(optIn: true, evidence: evidence) {
+            case .request:
+                break
+            case .optOut:
+                finishLogoutAttempt(userID, message: "Logout cancelled.")
+                return
+            case .alreadySignedOut:
+                finishLogoutAttempt(userID, message: "\(username) is already signed out. Click Connect again.")
+                return
+            case .refuse(let message):
+                finishLogoutAttempt(userID, message: "Kept \(username) signed in. \(message)")
+                return
+            }
+            logoutAttempts[userID] = LogoutAttemptState(
+                username: username, fingerprint: fingerprint,
+                reconnect: LogoutReconnectPlan(userID: userID, username: username,
+                                               configuration: configuration,
+                                               fingerprint: fingerprint))
+            status.stringValue = "Logging \(username) out before reconnecting…"
+            refreshSignOut()
+            requestNativeLogout(userID, username: username, expected: fingerprint,
+                                optIn: true)
+        }
+    }
+
+    private func continueLogoutReconnect(_ plan: LogoutReconnectPlan) {
+        guard !isTerminating else { return }
+        let ticket = connectionTicket
+        Task { @MainActor in
+            let evidence = await logoutEvidence(for: plan.userID, username: plan.username)
+            guard ticket == connectionTicket, !isTerminating, !logoutRequests.contains(plan.userID) else { return }
+            let current = LogoutSessionFingerprint(evidence: evidence)
+            let outcome = LogoutCoordinator.reconnectOutcome(
+                expected: plan.fingerprint, current: current,
+                completion: LogoutCoordinator.completion(evidence: evidence),
+                sameTarget: username.caseInsensitiveCompare(plan.username) == .orderedSame,
+                sameConfiguration: experimentalViewerResolutions == plan.configuration)
+            switch outcome {
+            case .reconnect:
+                status.stringValue = "\(plan.username) logged out. Reconnecting with the same display settings…"
+                suppressLogoutReconnectOffer = true
+                openViewer(username: plan.username)
+                suppressLogoutReconnectOffer = false
+            case .wait:
+                status.stringValue = "\(plan.username) signed out, but RmacDP can’t confirm the session yet. Not reconnecting."
+            case .cancel(let reason):
+                status.stringValue = reason
+            }
+        }
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminationReplied { return .terminateNow }
         if isTerminating { return .terminateLater }
@@ -3525,7 +4216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
     /// Runs a read-only diagnostic command and returns its combined output.
     /// Nothing here changes a setting or a session.
-    private func readOnlyCommand(_ path: String,
+    nonisolated private func readOnlyCommand(_ path: String,
                                  _ arguments: [String]) -> (status: Int32, output: String)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
@@ -3545,7 +4236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     /// Reads SCDynamicStore's console user session list. Only the fields the
     /// guard compares are kept; anything missing stays nil and refuses there.
-    private func consoleSessionEntries() -> [ConsoleSessionEntry]? {
+    nonisolated private func consoleSessionEntries() -> [ConsoleSessionEntry]? {
         guard let store = SCDynamicStoreCreate(nil, "RmacDP" as CFString, nil, nil),
               let value = SCDynamicStoreCopyValue(
                 store, "State:/Users/ConsoleUser" as CFString) as? [String: Any],
@@ -3559,19 +4250,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     /// Owner of /dev/console: the account the physical console belongs to.
-    private func consoleDeviceOwnerUID() -> uid_t? {
+    nonisolated private func consoleDeviceOwnerUID() -> uid_t? {
         var info = stat()
         guard stat("/dev/console", &info) == 0 else { return nil }
         return info.st_uid
     }
 
     /// Bounded log windows: older sessions refuse instead of being guessed.
-    private static let fixedResolutionLogWindow = "6h"
-    private static let logoutLogWindow = "15m"
+    nonisolated private static let fixedResolutionLogWindow = "6h"
+    nonisolated private static let logoutLogWindow = "15m"
 
     /// Reads loginwindow's own session and logout records. Read-only and
     /// narrowly filtered; a failed or unreadable read stays nil and refuses.
-    private func loginwindowLogOutput(since window: String) -> String? {
+    nonisolated private func loginwindowLogOutput(since window: String) -> String? {
         let log = readOnlyCommand("/usr/bin/log", [
             "show", "--last", window, "--style", "syslog", "--predicate",
             "process == \"loginwindow\" AND (eventMessage CONTAINS \"LogoutComplete\" OR eventMessage CONTAINS \"final sessionDictionary\")",
@@ -3583,7 +4274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// Full guard for a single fixed resolution. Called before the probe and
     /// again immediately before the viewer loads. Returns a user-facing
     /// refusal, or nil when every check has positive evidence.
-    private func fixedResolutionProblem(username: String, userID: uid_t) -> String? {
+    nonisolated private func fixedResolutionProblem(username: String, userID: uid_t) async -> String? {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         let loginDone = (session?[kCGSessionLoginDoneKey as String] as? Bool) ?? false
         let onConsole = session?[kCGSessionOnConsoleKey as String] as? Bool
@@ -3663,43 +4354,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
 
 #if RMACDP_EXPERIMENTAL
-        // A fresh viewer is a fresh session: an old logout watch must never
-        // report on it or block its own attempt.
+        guard logoutAttempts[userID] == nil else {
+            hiddenSignOut = false
+            refreshSignOut()
+            return
+        }
         cancelLogoutTracking(for: userID)
         // A single fixed size is the only request that can re-mode the console
         // panel without a second display to explain it. Guard it before any
         // connection is attempted; unknown evidence refuses.
         let requestedDisplays = experimentalViewerResolutions
-        if requestedDisplays.count == 1,
-           let problem = fixedResolutionProblem(username: username, userID: userID) {
-            status.stringValue = problem
-            return
+        let ticket = UUID()
+        connectionTicket = ticket
+        let suppressOffer = suppressLogoutReconnectOffer
+        openingViewer = true
+        updateConnectButton()
+        connecting(userID, username, "Checking the account and display settings…")
+        Task { @MainActor in
+            let problem = requestedDisplays.count == 1
+                ? await fixedResolutionProblem(username: username, userID: userID) : nil
+            guard ticket == connectionTicket else { return }
+            if let problem {
+                endConnecting()
+                status.stringValue = problem
+                guard !suppressOffer else { return }
+                offerLogoutAndReconnect(username: username, userID: userID,
+                                        configuration: requestedDisplays)
+                return
+            }
+            pendingDisplayConfiguration = requestedDisplays
+            connecting(userID, username, "Checking Screen Sharing…")
+            startProbe()
         }
-        pendingDisplayConfiguration = requestedDisplays
+#else
+        startProbe()
 #endif
 
-        let connection = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
-        probe = connection
-        updateConnectButton()
-        status.stringValue = "Checking Screen Sharing…"
-        connection.stateUpdateHandler = { [weak self, weak connection] state in
-            guard let self, let connection else { return }
-            switch state {
-            case .ready:
-                connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { data, _, _, _ in
-                    self.finishProbe(connection, available: data?.starts(with: Data("RFB ".utf8)) == true,
-                                     username: username, userID: userID, port: port)
+        func startProbe() {
+            let connection = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
+            probe = connection
+            updateConnectButton()
+            status.stringValue = "Checking Screen Sharing…"
+            connection.stateUpdateHandler = { [weak self, weak connection] state in
+                guard let self, let connection else { return }
+                switch state {
+                case .ready:
+                    connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { data, _, _, _ in
+                        self.finishProbe(connection, available: data?.starts(with: Data("RFB ".utf8)) == true,
+                                         username: username, userID: userID, port: port)
+                    }
+                case .failed:
+                    self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+                default:
+                    break
                 }
-            case .failed:
-                self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
-            default:
-                break
             }
-        }
-        connection.start(queue: .main)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak connection] in
-            if let connection {
-                self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+            connection.start(queue: .main)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak connection] in
+                if let connection {
+                    self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+                }
             }
         }
     }
@@ -3717,6 +4431,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         pendingDisplayConfiguration = []
 #endif
         guard available else {
+#if RMACDP_EXPERIMENTAL
+            endConnecting()
+#endif
             status.stringValue = "Screen Sharing did not answer. Check that it’s enabled in System Settings."
             return
         }
@@ -3724,180 +4441,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // Final recheck immediately before the viewer loads: the probe can
         // take seconds, so the console owner or the target's login may have
         // changed. A refusal opens nothing and never logs anyone out.
-        if displayConfiguration.count == 1,
-           let problem = fixedResolutionProblem(username: username, userID: userID) {
-            status.stringValue = problem
-            return
+        let ticket = connectionTicket
+        connecting(userID, username, "Screen Sharing answered. Preparing the desktop…")
+        Task { @MainActor in
+            let problem = displayConfiguration.count == 1
+                ? await fixedResolutionProblem(username: username, userID: userID) : nil
+            guard ticket == connectionTicket else { return }
+            if let problem {
+                endConnecting()
+                status.stringValue = problem
+                return
+            }
+            startViewer()
         }
-#endif
-
-        openingViewer = true
-        updateConnectButton()
-        status.stringValue = "Opening the embedded viewer…"
-#if RMACDP_EXPERIMENTAL
-        let enteredPassword = currentPassword
-        if !enteredPassword.isEmpty {
-            savePassword(enteredPassword, for: username)
-        }
-        let viewer = DesktopViewer(username: username, password: enteredPassword.isEmpty ? nil : enteredPassword)
-        viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
 #else
-        let viewer = DesktopViewer(username: username)
+        startViewer()
 #endif
-        viewer.targetAccount = username
-#if RMACDP_EXPERIMENTAL
-        viewer.onFocusChanged = { [weak self] focused in
-            self?.inputShield.setFocusedViewerUID(focused ? userID : nil)
-        }
-#endif
-        desktopViewers[userID] = viewer
-#if RMACDP_EXPERIMENTAL
-        viewerDisplayConfigurations[userID] = displayConfiguration
-        viewer.experimentalResolutions = displayConfiguration
-        viewer.fixedResolutionProblem = { [weak self] in
-            guard let self else { return "RmacDP closed before the viewer loaded." }
-            return self.fixedResolutionProblem(username: username, userID: userID)
-        }
-#endif
-        monitorBuiltInDisplay()
-#if RMACDP_EXPERIMENTAL
-        // The viewer asks main before it closes; main decides whether to log
-        // the account out and stops the viewer when that attempt is over.
-        viewer.onRequestClose = { [weak self, weak viewer] in
-            guard let self, let viewer else { return }
-            self.closeViewer(viewer, userID: userID, username: username)
-        }
-#endif
-        viewer.onClose = { [weak self, weak viewer] in
-            // Cleanup only. A close that should log out went through
-            // onRequestClose first, so this must never send a second request.
-            guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
-            self.stopViewer(for: userID)
-            self.status.stringValue = "Viewer for \(username) closed."
-        }
-        viewer.onFailure = { [weak self, weak viewer] message in
-            // Ignore a late failure from a viewer that was already replaced or
-            // disconnected; only stop the viewer this failure belongs to.
-            guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
-            self.stopViewer(for: userID)
-            self.status.stringValue = message
-            // A startup or safety failure is unverified: never log out.
-        }
-        do {
-            try viewer.start(relayPort: port.rawValue) { [weak self] result in
-                guard let self else { return }
-                self.openingViewer = false
-                switch result {
-                case .success:
-                    let accountText = self.account.stringValue
-                    self.lastAccount = username
-                    UserDefaults.standard.set(username, forKey: "account")
-                    self.updateRecentAccounts()
-                    self.account.stringValue = accountText
-                    self.status.stringValue = "Sign in in the viewer to open the separate desktop."
-                    if self.minimizeLauncher.state == .on { self.window.miniaturize(nil) }
-                case .failure(let error):
-                    self.stopViewer(for: userID)
-                    self.status.stringValue = error.localizedDescription
-                }
-                self.updateConnectButton()
-                self.updateConnectionStatus()
-            }
-        } catch {
-            openingViewer = false
-            stopViewer(for: userID)
+
+        func startViewer() {
+            openingViewer = true
             updateConnectButton()
-            status.stringValue = error.localizedDescription
-        }
-    }
-}
-
+            status.stringValue = "Opening the embedded viewer…"
 #if RMACDP_EXPERIMENTAL
-if CommandLine.arguments.dropFirst().first == "--logout-agent" {
-    // Runs inside the secondary macOS user's Aqua session. Watches for a
-    // root-owned logout request written by /usr/local/libexec/rmacdp-logout
-    // and issues System Events "log out" from this user's own GUI context.
-    final class RemoteLogoutAgent {
-        private let uid = getuid()
-        private let requestPath: String
-        private let ackPath: String
-        private var lastNonce: String?
-
-        init() {
-            requestPath = "/Library/Application Support/RmacDP/logout-request-\(uid)"
-            ackPath = "/Library/Application Support/RmacDP/acks/logout-ack-\(uid)"
-        }
-
-        private var isOffConsole: Bool {
-            guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-            return (session["kCGSSessionOnConsoleKey"] as? Bool) == false
-        }
-
-        @discardableResult
-        private func writeAck(_ text: String) -> Bool {
+            let enteredPassword = self.username == username ? currentPassword : ""
+            if !enteredPassword.isEmpty {
+                savePassword(enteredPassword, for: username)
+            }
+            let viewer = DesktopViewer(username: username, password: enteredPassword.isEmpty ? nil : enteredPassword)
+            viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
+#else
+            let viewer = DesktopViewer(username: username)
+#endif
+            viewer.targetAccount = username
+#if RMACDP_EXPERIMENTAL
+            viewer.onFocusChanged = { [weak self] focused in
+                self?.inputShield.setFocusedViewerUID(focused ? userID : nil)
+            }
+#endif
+            desktopViewers[userID] = viewer
+#if RMACDP_EXPERIMENTAL
+            viewerDisplayConfigurations[userID] = displayConfiguration
+            viewer.experimentalResolutions = displayConfiguration
+            viewer.fixedResolutionProblem = { [weak self] in
+                guard let self else { return "RmacDP closed before the viewer loaded." }
+                return await self.fixedResolutionProblem(username: username, userID: userID)
+            }
+            viewer.onFirstPicture = { [weak self, weak viewer] in
+                guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
+                self.status.stringValue = "Desktop connected · \(username)"
+            }
+#endif
+            monitorBuiltInDisplay()
+#if RMACDP_EXPERIMENTAL
+            // The viewer asks main before it closes; main decides whether to log
+            // the account out and stops the viewer when that attempt is over.
+            viewer.onRequestClose = { [weak self, weak viewer] in
+                guard let self, let viewer else { return }
+                self.closeViewer(viewer, userID: userID, username: username)
+            }
+#endif
+            viewer.onClose = { [weak self, weak viewer] in
+                // Cleanup only. A close that should log out went through
+                // onRequestClose first, so this must never send a second request.
+                guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
+                self.stopViewer(for: userID)
+                self.status.stringValue = "Viewer for \(username) closed."
+            }
+            viewer.onFailure = { [weak self, weak viewer] message in
+                // Ignore a late failure from a viewer that was already replaced or
+                // disconnected; only stop the viewer this failure belongs to.
+                guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
+                self.stopViewer(for: userID)
+                self.status.stringValue = message
+                // A startup or safety failure is unverified: never log out.
+            }
             do {
-                try (text + "\n").write(toFile: ackPath, atomically: true, encoding: .utf8)
-                return true
+                try viewer.start(relayPort: port.rawValue) { [weak self] result in
+                    guard let self else { return }
+#if RMACDP_EXPERIMENTAL
+                    guard ticket == self.connectionTicket else { return }
+                    self.endConnecting()
+#endif
+                    self.openingViewer = false
+                    switch result {
+                    case .success:
+                        let accountText = self.account.stringValue
+                        self.lastAccount = username
+                        UserDefaults.standard.set(username, forKey: "account")
+                        self.updateRecentAccounts()
+                        self.account.stringValue = accountText
+                        self.status.stringValue = "Signing in to \(username)…"
+                        if self.minimizeLauncher.state == .on { self.window.miniaturize(nil) }
+                    case .failure(let error):
+                        self.stopViewer(for: userID)
+                        self.status.stringValue = error.localizedDescription
+                    }
+                    self.updateConnectButton()
+                    self.updateConnectionStatus()
+                }
             } catch {
-                NSLog("RmacDP logout acknowledgement failed (code %ld)", (error as NSError).code)
-                return false
-            }
-        }
-
-        func poll() {
-            guard uid != 0 else { return }
-            var st = stat()
-            guard lstat(requestPath, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFREG,
-                  st.st_uid == 0 else { return }
-            guard let raw = try? String(contentsOfFile: requestPath, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-            let parts = raw.split(separator: ":", maxSplits: 1)
-            guard parts.count == 2,
-                  let epoch = TimeInterval(parts[1]) else { return }
-            let nonce = String(parts[0])
-            guard nonce != lastNonce else { return }
-            let age = Date().timeIntervalSince1970 - epoch
-            guard age <= 30, age >= 0 else { return }
-            lastNonce = nonce
-
-            guard isOffConsole else {
-                writeAck("\(nonce):err:Refused: this session is on the physical display.")
-                return
-            }
-
-            guard writeAck("\(nonce):accepted") else { return }
-            // Never act on a request withdrawn or replaced during acknowledgement.
-            guard isOffConsole,
-                  let current = try? String(contentsOfFile: requestPath, encoding: .utf8),
-                  current.trimmingCharacters(in: .whitespacesAndNewlines) == raw else {
-                writeAck("\(nonce):err:Session or request changed before logout.")
-                return
-            }
-            var errorDict: NSDictionary?
-            let script = NSAppleScript(source: """
-                with timeout of 25 seconds
-                    tell application "System Events" to log out
-                end timeout
-                """)
-            if script?.executeAndReturnError(&errorDict) != nil {
-                writeAck("\(nonce):ok")
-            } else {
-                let msg = (errorDict?[NSAppleScript.errorMessage] as? String)
-                    ?? "System Events denied the logout request."
-                writeAck("\(nonce):err:\(msg)")
+                openingViewer = false
+#if RMACDP_EXPERIMENTAL
+                endConnecting()
+#endif
+                stopViewer(for: userID)
+                updateConnectButton()
+                status.stringValue = error.localizedDescription
             }
         }
     }
-
-    let agent = RemoteLogoutAgent()
-    let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in agent.poll() }
-    timer.tolerance = 0.1
-    agent.poll()
-    RunLoop.main.run()
-    exit(0)
 }
-#endif
+
+// Old LaunchAgents must never open a viewer or compete with the dedicated agent.
+if CommandLine.arguments.dropFirst().first == "--logout-agent" { exit(0) }
+
 
 if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     // Legacy launch agent. The virtual-display feature is gone; idle quietly so an

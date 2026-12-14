@@ -6,7 +6,12 @@
 #
 # To also install the in-session logout agent for the account RmacDP logs out:
 #   sudo bash install-logout-helper.sh --agent SHORT_NAME \
-#       "/Applications/RmacDP Experimental.app"
+#       "/Applications/RmacDP Logout Agent.app"
+#
+# When macOS runs this as administrator (osascript "do shell script ... with
+# administrator privileges") there is no SUDO_USER. Name the account that
+# authorized the prompt explicitly:
+#   install-logout-helper.sh --agent SHORT_NAME APP_PATH --invoker INVOKER
 #
 # This does not touch the older /etc/sudoers.d/rmacdp rule used by stable
 # RmacDP. Stable still bootstraps the GUI domain out; Experimental does not.
@@ -22,6 +27,7 @@ helper_source=$repo_dir/Sources/rmacdp-logout
 
 request_dir='/Library/Application Support/RmacDP'
 ack_dir="$request_dir/acks"
+backup_dir="$request_dir/backups"
 
 # BEGIN logout-installer-core
 # rmacdp_is_plain_short_name NAME
@@ -54,7 +60,8 @@ rmacdp_sudoers_rule() {
 
 # rmacdp_install_mode ARGS...
 #
-# Pure argument parser. Prints helper, agent, or usage.
+# Pure argument parser. Prints helper, agent, or usage. The agent form may
+# carry a trailing --invoker SHORT_NAME for the administrator-prompt path.
 rmacdp_install_mode() {
     case "$#" in
         0) printf '%s\n' 'helper' ;;
@@ -65,8 +72,34 @@ rmacdp_install_mode() {
                 printf '%s\n' 'usage'
             fi
             ;;
+        5)
+            if [ "$1" = '--agent' ] && [ "$4" = '--invoker' ]; then
+                printf '%s\n' 'agent'
+            else
+                printf '%s\n' 'usage'
+            fi
+            ;;
         *) printf '%s\n' 'usage' ;;
     esac
+}
+
+# rmacdp_invoker SUDO_USER INVOKER_ARG
+#
+# Pure. Prints the account the installer acts for. Ordinary sudo keeps
+# SUDO_USER authoritative; --invoker is only consulted when sudo is absent
+# (macOS's administrator prompt), and it may never contradict SUDO_USER.
+rmacdp_invoker() {
+    sudo_user=$1
+    invoker_arg=$2
+    if [ -n "$sudo_user" ]; then
+        if [ -n "$invoker_arg" ] && [ "$invoker_arg" != "$sudo_user" ]; then
+            return 1
+        fi
+        printf '%s\n' "$sudo_user"
+    else
+        [ -n "$invoker_arg" ] || return 1
+        printf '%s\n' "$invoker_arg"
+    fi
 }
 
 # rmacdp_agent_target_allowed TARGET INVOKER
@@ -85,12 +118,26 @@ rmacdp_agent_target_allowed() {
 rmacdp_launch_agent_label=local.rmacdp.logout-agent
 rmacdp_launch_agent_name=$rmacdp_launch_agent_label.plist
 rmacdp_agent_dir=/usr/local/libexec/rmacdp-logout-agent
-rmacdp_agent_bundle="$rmacdp_agent_dir/RmacDP Experimental.app"
-rmacdp_agent_path="$rmacdp_agent_bundle/Contents/MacOS/RmacDP Experimental"
+rmacdp_agent_bundle="$rmacdp_agent_dir/RmacDP Logout Agent.app"
+rmacdp_agent_path="$rmacdp_agent_bundle/Contents/MacOS/RmacDP Logout Agent"
 
 # rmacdp_launch_agent_path HOME
 rmacdp_launch_agent_path() {
     printf '%s/Library/LaunchAgents/%s\n' "$1" "$rmacdp_launch_agent_name"
+}
+
+# rmacdp_is_legacy_agent_plist LABEL PROGRAM ARGUMENT
+#
+# True only for the exact obsolete job written before the dedicated agent
+# existed: the same label, exactly two program arguments, and a viewer bundle
+# asked to act as the logout agent. Any other plist is left alone.
+rmacdp_is_legacy_agent_plist() {
+    [ "$1" = "$rmacdp_launch_agent_label" ] || return 1
+    [ "$3" = '--logout-agent' ] || return 1
+    case "$2" in
+        */Contents/MacOS/RmacDP|*/Contents/MacOS/RmacDP\ Experimental) return 0 ;;
+    esac
+    return 1
 }
 
 # rmacdp_launch_agent_plist AGENT_PATH
@@ -127,7 +174,7 @@ PLIST
 # END logout-installer-core
 
 usage() {
-    printf '%s\n' 'usage: sudo bash install-logout-helper.sh [--agent SHORT_NAME APP_PATH]' >&2
+    printf '%s\n' 'usage: sudo bash install-logout-helper.sh [--agent SHORT_NAME APP_PATH [--invoker SHORT_NAME]]' >&2
     exit 64
 }
 
@@ -139,16 +186,9 @@ die() {
 mode=$(rmacdp_install_mode "$@")
 [ "$mode" != usage ] || usage
 
-[ "$(id -u)" -eq 0 ] || die 'Run this with sudo: sudo bash install-logout-helper.sh'
-sudo_user=${SUDO_USER:-}
-[ -n "$sudo_user" ] || die 'SUDO_USER is empty; run this through sudo as the RmacDP account.'
-rmacdp_is_plain_short_name "$sudo_user" || die "SUDO_USER is not a plain account name: $sudo_user"
-sudo_uid=${SUDO_UID:-}
-resolved_sudo_uid=$(id -u "$sudo_user" 2>/dev/null) || die "SUDO_USER does not name a local account: $sudo_user"
-if [ -n "$sudo_uid" ] && [ "$resolved_sudo_uid" != "$sudo_uid" ]; then
-    die "SUDO_USER ($sudo_user) does not match SUDO_UID ($sudo_uid); refusing."
-fi
+[ "$(id -u)" -eq 0 ] || die 'Run this with sudo, or from macOS: do shell script ... with administrator privileges'
 
+invoker_arg=
 target_name=
 target_home=
 app_path=
@@ -156,15 +196,35 @@ app_executable=
 if [ "$mode" = 'agent' ]; then
     target_name=$2
     app_path=$3
+    if [ "$#" -eq 5 ]; then
+        invoker_arg=$5
+    fi
+fi
+
+env_sudo_user=${SUDO_USER:-}
+sudo_user=$(rmacdp_invoker "$env_sudo_user" "$invoker_arg") || {
+    if [ -n "$env_sudo_user" ]; then
+        die "--invoker $invoker_arg does not match SUDO_USER $env_sudo_user; refusing."
+    fi
+    die 'SUDO_USER is empty; run this through sudo or pass --invoker SHORT_NAME from the administrator prompt.'
+}
+rmacdp_is_plain_short_name "$sudo_user" || die "The invoking account is not a plain account name: $sudo_user"
+[ "$sudo_user" != 'root' ] || die 'The invoking account must not be root.'
+resolved_sudo_uid=$(id -u "$sudo_user" 2>/dev/null) || die "The invoking account does not name a local account: $sudo_user"
+if [ -n "$env_sudo_user" ] && [ -n "${SUDO_UID:-}" ] && [ "$resolved_sudo_uid" != "$SUDO_UID" ]; then
+    die "SUDO_USER ($sudo_user) does not match SUDO_UID ($SUDO_UID); refusing."
+fi
+
+if [ "$mode" = 'agent' ]; then
     rmacdp_is_plain_short_name "$target_name" || die "Target is not a plain account name: $target_name"
     rmacdp_agent_target_allowed "$target_name" "$sudo_user" || die "Refusing to install the logout agent for $target_name; choose a non-root account other than $sudo_user."
     case "$app_path" in
         /*) ;;
-        *) die 'The Experimental app path must be absolute.' ;;
+        *) die 'The logout agent app path must be absolute.' ;;
     esac
     case "$app_path" in
         *'
-'*) die 'The Experimental app path must be one line.' ;;
+'*) die 'The logout agent app path must be one line.' ;;
     esac
 fi
 
@@ -179,10 +239,12 @@ grep -Eq '^[#@]includedir[[:space:]]+.*sudoers\.d([[:space:]]|$)' /etc/sudoers |
 temporary_rule=
 temporary_agent=
 temporary_plist=
+temporary_marker=
 cleanup() {
     [ -z "$temporary_rule" ] || rm -f "$temporary_rule"
     [ -z "$temporary_agent" ] || rm -rf "$temporary_agent"
     [ -z "$temporary_plist" ] || rm -f "$temporary_plist"
+    [ -z "$temporary_marker" ] || rm -f "$temporary_marker"
 }
 trap cleanup EXIT
 
@@ -244,12 +306,13 @@ if [ "$mode" = 'agent' ]; then
     app_info=$app_path/Contents/Info.plist
     [ -f "$app_info" ] && [ ! -L "$app_info" ] || die "Missing Info.plist: $app_info"
     bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_info" 2>/dev/null) || die "Cannot read CFBundleIdentifier from $app_info."
-    [ "$bundle_id" = 'local.rmacdp.experimental' ] || die "Not RmacDP Experimental: $app_path has bundle id $bundle_id."
+    [ "$bundle_id" = 'local.rmacdp.logout-agent' ] || die "Not RmacDP Logout Agent: $app_path has bundle id $bundle_id."
     executable_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_info" 2>/dev/null) || die "Cannot read CFBundleExecutable from $app_info."
     rmacdp_is_plain_file_name "$executable_name" || die "Unsafe CFBundleExecutable: $executable_name"
+    [ "$executable_name" = 'RmacDP Logout Agent' ] || die 'Unexpected agent executable.'
     app_executable=$app_path/Contents/MacOS/$executable_name
     [ -f "$app_executable" ] && [ ! -L "$app_executable" ] && [ -x "$app_executable" ] || die "Missing executable: $app_executable"
-    /usr/bin/codesign --verify --deep --strict "$app_path" >/dev/null 2>&1 || die "The Experimental app signature did not verify: $app_path"
+    /usr/bin/codesign --verify --deep --strict "$app_path" >/dev/null 2>&1 || die "The logout agent app signature did not verify: $app_path"
 
     if [ -e "$request_dir" ] || [ -L "$request_dir" ]; then
         [ -d "$request_dir" ] && [ ! -L "$request_dir" ] || die "$request_dir is not a safe directory."
@@ -287,7 +350,7 @@ if [ "$mode" = 'agent' ]; then
         printf 'Kept %s (already current)\n' "$rmacdp_agent_path"
     else
         temporary_agent=$(mktemp -d "$rmacdp_agent_dir/.rmacdp-logout-agent.XXXXXX")
-        staged="$temporary_agent/RmacDP Experimental.app"
+        staged="$temporary_agent/RmacDP Logout Agent.app"
         /usr/bin/ditto --noacl "$app_path" "$staged"
         /usr/sbin/chown -Rh root:wheel "$staged"
         chmod -R go-w "$staged"
@@ -321,6 +384,26 @@ if [ "$mode" = 'agent' ]; then
         [ -f "$plist_path" ] || die "$plist_path is not a regular file."
         plist_owner=$(stat -f '%u' "$plist_path" 2>/dev/null) || die "Cannot read the owner of $plist_path."
         [ "$plist_owner" = "$target_uid" ] || die "$plist_path is not owned by $target_name."
+
+        legacy_label=$(/usr/libexec/PlistBuddy -c 'Print :Label' "$plist_path" 2>/dev/null || true)
+        legacy_program=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist_path" 2>/dev/null || true)
+        legacy_argument=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$plist_path" 2>/dev/null || true)
+        legacy_extra=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$plist_path" 2>/dev/null || true)
+        if [ -z "$legacy_extra" ] &&
+            rmacdp_is_legacy_agent_plist "$legacy_label" "$legacy_program" "$legacy_argument"; then
+            if [ -e "$backup_dir" ] || [ -L "$backup_dir" ]; then
+                [ -d "$backup_dir" ] && [ ! -L "$backup_dir" ] || die "$backup_dir is not a safe directory."
+                backup_owner=$(stat -f '%u' "$backup_dir" 2>/dev/null) || die "Cannot read the owner of $backup_dir."
+                [ "$backup_owner" = 0 ] || die "$backup_dir must be owned by root (found uid $backup_owner)."
+            else
+                install -d -o root -g wheel -m 0700 "$backup_dir"
+            fi
+            legacy_backup=$(mktemp "$backup_dir/$rmacdp_launch_agent_name.XXXXXXXX")
+            cp -p "$plist_path" "$legacy_backup"
+            /usr/sbin/chown root:wheel "$legacy_backup"
+            chmod 0400 "$legacy_backup"
+            printf 'Preserved the legacy logout LaunchAgent at %s\n' "$legacy_backup"
+        fi
     fi
     temporary_plist=$(mktemp "$request_dir/.rmacdp-launch-agent.XXXXXX")
     rmacdp_launch_agent_plist "$rmacdp_agent_path" >"$temporary_plist"
@@ -332,5 +415,36 @@ if [ "$mode" = 'agent' ]; then
         /usr/bin/sudo -u "$target_name" /usr/bin/install -m 0644 "$temporary_plist" "$plist_path"
         printf 'Installed %s for %s\n' "$plist_path" "$target_name"
     fi
+
+    # Older Shared builds used a second job label. Move only this exact
+    # obsolete job out of LaunchAgents, as its owner, after the new job exists.
+    old_label=local.rmacdp.experimental.logout-agent
+    old_job="$launch_agents_dir/$old_label.plist"
+    old_viewer='/Users/Shared/RmacDP/RmacDP Experimental.app/Contents/MacOS/RmacDP Experimental'
+    if [ -f "$old_job" ] && [ ! -L "$old_job" ] &&
+       [ "$(stat -f '%u' "$old_job")" = "$target_uid" ]; then
+        old_field() { /usr/bin/sudo -u "$target_name" /usr/libexec/PlistBuddy -c "Print :$1" "$old_job" 2>/dev/null; }
+        if [ "$(old_field Label)" = "$old_label" ] &&
+           [ "$(old_field ProgramArguments:0)" = "$old_viewer" ] &&
+           [ "$(old_field ProgramArguments:1)" = '--logout-agent' ] &&
+           ! old_field ProgramArguments:2 >/dev/null &&
+           ! old_field Program >/dev/null; then
+            saved=$(/usr/bin/sudo -u "$target_name" /usr/bin/mktemp -d "$library_dir/RmacDP-Backup.XXXXXXXX")
+            /usr/bin/sudo -u "$target_name" /bin/mv "$old_job" "$saved/$old_label.plist"
+            printf 'Moved the obsolete duplicate login item to %s\n' "$saved"
+        fi
+    fi
+
+    installed_marker="$request_dir/installed-$target_uid"
+    [ ! -L "$installed_marker" ] || die "$installed_marker is a symlink; remove it and run the installer again."
+    [ ! -d "$installed_marker" ] || die "$installed_marker is a directory; remove it and run the installer again."
+    temporary_marker=$(mktemp "$request_dir/.installed-marker.XXXXXX")
+    printf '%s\n' "$target_uid" >"$temporary_marker"
+    /usr/sbin/chown root:wheel "$temporary_marker"
+    chmod 0644 "$temporary_marker"
+    mv -f "$temporary_marker" "$installed_marker"
+    temporary_marker=
+    printf 'Installed %s\n' "$installed_marker"
+
     printf '%s\n' "The agent starts at $target_name's next sign-in. It was not started in the current session."
 fi

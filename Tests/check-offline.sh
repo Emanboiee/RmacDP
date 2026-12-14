@@ -31,6 +31,13 @@ else
     fail 'Swift typecheck'
 fi
 
+section 'Experimental launcher and independent logout agent'
+/usr/bin/swiftc -typecheck -D RMACDP_EXPERIMENTAL Sources/DesktopViewer.swift Sources/main.swift || fail 'Experimental Swift typecheck'
+/usr/bin/swiftc -typecheck Sources/LogoutAgent/main.swift || fail 'Logout agent Swift typecheck'
+for script in build-experimental.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh Sources/rmacdp-logout; do
+    /bin/bash -n "$script" || fail "$script syntax"
+done
+
 # 2. Display-guard state transitions. The script extracts the pure guard core
 #    from Sources/main.swift, compiles it with Tests/display-guard-transitions.swift
 #    and runs the result. No display APIs or app launches are involved.

@@ -6,12 +6,12 @@ import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 
 test('agent acknowledges once and rechecks the console before sending', () => {
-    const src = readFileSync(new URL('../Sources/main.swift', import.meta.url), 'utf8');
+    const src = readFileSync(new URL('../Sources/LogoutAgent/main.swift', import.meta.url), 'utf8');
     const dir = mkdtempSync(join(tmpdir(), 'logout-poll-'));
     const agent = src.slice(src.indexOf('final class RemoteLogoutAgent'), src.indexOf('let agent = RemoteLogoutAgent()'))
         .replaceAll('/Library/Application Support/RmacDP/', './')
         .replace('st.st_uid == 0', 'st.st_uid == getuid()')
-        .replace(/private var isOffConsole: Bool \{[^]*?\n        \}/, 'private var isOffConsole: Bool { checks.removeFirst() }')
+        .replace(/private var isOffConsole: Bool \{[^]*?\n    \}/, 'private var isOffConsole: Bool { checks.removeFirst() }')
         .replaceAll('NSAppleScript', 'FakeScript');
     assert.ok(agent.includes('FakeScript(source:'));
     assert.ok(!agent.includes('/Library/') && !agent.includes('NSAppleScript'));
@@ -21,6 +21,11 @@ import Foundation
 var checks = [true, false, true, true]
 var calls = 0
 let ack = "acks/logout-ack-\(getuid())"
+enum AutomationReadiness: String { case ready, denied, unknown }
+enum ReadinessReporter {
+    static func current() -> AutomationReadiness { .ready }
+    @discardableResult static func publish(_ readiness: AutomationReadiness) -> Bool { true }
+}
 struct FakeScript {
     static let errorMessage = "error"
     init?(source: String) { precondition(source.contains("timeout of 25 seconds")) }

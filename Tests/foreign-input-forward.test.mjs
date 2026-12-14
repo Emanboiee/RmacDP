@@ -301,6 +301,18 @@ function makeRfbHarness(overrides = {}) {
 }
 
 describe('JS RFB.prototype.ardForwardForeignInput', () => {
+    it('delivers F1 through F12 in order with balanced key releases', () => {
+        const { rfb, sent } = makeRfbHarness({ _ardServerControlMode: 1, _ardEncryptionEnabled: true });
+        const expected = [];
+        for (let keysym = 0xffbe; keysym <= 0xffc9; keysym++) {
+            for (const down of [true, false]) {
+                assert.equal(rfb.ardForwardForeignInput({ kind: 'key', keysym, down }), true);
+                expected.push(['keyEvent', keysym, Number(down)]);
+            }
+        }
+        assert.deepEqual(sent, expected);
+        assert.equal(rfb._ardForeignKeys.size, 0);
+    });
     it('auto-promotes server mode to Control (1) once while keeping local viewOnly true', () => {
         const { rfb, sent } = makeRfbHarness();
         assert.equal(rfb.ardForwardForeignInput({ kind: 'mouse', x: 400, y: 300, mask: 1 }), true);

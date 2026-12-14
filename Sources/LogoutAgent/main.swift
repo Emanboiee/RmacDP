@@ -1,0 +1,321 @@
+import AppKit
+import Carbon
+import Darwin
+
+// This agent is independent of the viewer: it never opens or launches it.
+
+// MARK: - Automation readiness
+
+/// Whether this agent may control System Events. The raw value is exactly the
+/// content of the readiness file.
+enum AutomationReadiness: String {
+    case ready
+    case denied
+    case unknown
+}
+
+/// Publishes the Automation readiness of this account.
+///
+/// The check never prompts: an undecided permission reports `unknown` instead
+/// of showing a dialog. The report is a user-owned file in the sticky
+/// acknowledgement directory created by the installer, so the app can tell
+/// "not allowed yet" from "agent not installed" without asking for a password.
+enum ReadinessReporter {
+    static let directory = "/Library/Application Support/RmacDP/acks"
+    private static let systemEventsBundleID = "com.apple.systemevents"
+
+    static func path(for uid: uid_t = getuid()) -> String {
+        "\(directory)/readiness-\(uid)"
+    }
+
+    /// Nonprompting Automation check: noErr is ready, -1743 is denied, and
+    /// everything else (undecided -1744, System Events not running, unknown
+    /// errors) stays unknown.
+    static func current() -> AutomationReadiness {
+        var address = AEAddressDesc()
+        let bundleID = Array(systemEventsBundleID.utf8)
+        let created = bundleID.withUnsafeBytes { bytes in
+            AECreateDesc(DescType(typeApplicationBundleID), bytes.baseAddress,
+                         bytes.count, &address)
+        }
+        guard created == noErr else { return .unknown }
+        defer { AEDisposeDesc(&address) }
+        let status = AEDeterminePermissionToAutomateTarget(
+            &address, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)
+        if status == noErr { return .ready }
+        if status == OSStatus(errAEEventNotPermitted) { return .denied }
+        return .unknown
+    }
+
+    /// Writes exactly the readiness word. A private temp file plus rename keeps
+    /// readers from seeing a partial file; the sticky directory stops another
+    /// account's file from being replaced.
+    @discardableResult
+    static func publish(_ readiness: AutomationReadiness,
+                        for uid: uid_t = getuid()) -> Bool {
+        let destination = path(for: uid)
+        let temporary = "\(directory)/.readiness-\(uid)-\(getpid())-\(UInt32.random(in: 0...UInt32.max))"
+        let bytes = Array(readiness.rawValue.utf8)
+        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard descriptor >= 0 else {
+            NSLog("RmacDP readiness: cannot create %@ (errno %d)", temporary, errno)
+            return false
+        }
+        defer { close(descriptor) }
+        let written = bytes.withUnsafeBytes {
+            Darwin.write(descriptor, $0.baseAddress, bytes.count)
+        }
+        guard written == bytes.count else {
+            unlink(temporary)
+            NSLog("RmacDP readiness: short write (errno %d)", errno)
+            return false
+        }
+        fsync(descriptor)
+        guard rename(temporary, destination) == 0 else {
+            unlink(temporary)
+            NSLog("RmacDP readiness: cannot publish %@ (errno %d)", destination, errno)
+            return false
+        }
+        return true
+    }
+}
+
+// MARK: - Consent
+
+enum SetupInvitation {
+    static func showRetry(currentInstall: Bool, onConsole: Bool, loginDone: Bool,
+                          readiness: AutomationReadiness) -> Bool {
+        currentInstall && onConsole && loginDone && readiness != .ready
+    }
+
+    static func shouldOffer(installation: String?, seen: String?, onConsole: Bool,
+                            loginDone: Bool, readiness: AutomationReadiness) -> Bool {
+        guard let installation, !installation.isEmpty, installation != seen else { return false }
+        return showRetry(currentInstall: true, onConsole: onConsole, loginDone: loginDone, readiness: readiness)
+    }
+
+    static func installationID() -> String? {
+        let path = "/Library/Application Support/RmacDP/installed-\(getuid())"
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_uid == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o022 == 0 else { return nil }
+        return "\(info.st_ino)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)"
+    }
+}
+
+// Double-clicking the agent can request consent, but never triggers logout.
+final class ConsentDelegate: NSObject, NSApplicationDelegate {
+    private let invitationKey = "lastLogoutSetupInvitation"
+    private var showing = false
+
+    private let installation = SetupInvitation.installationID()
+    private var nextCheck = Date().addingTimeInterval(4)
+    private var retryItem: NSStatusItem?
+
+    private func setRetryVisible(_ visible: Bool) {
+        if !visible, let item = retryItem {
+            NSStatusBar.system.removeStatusItem(item)
+            retryItem = nil
+        } else if visible && retryItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.button?.title = "Finish Setup"
+            item.button?.toolTip = "Check RmacDP logout permission"
+            item.button?.setAccessibilityLabel("Finish RmacDP logout setup")
+            item.button?.target = self
+            item.button?.action = #selector(checkPermission)
+            retryItem = item
+        }
+    }
+
+    func offerSetup(readiness: AutomationReadiness) {
+        guard !showing, Date() >= nextCheck, let installation else { return }
+        nextCheck = Date().addingTimeInterval(10)
+        let seen = UserDefaults.standard.string(forKey: invitationKey)
+        guard SetupInvitation.installationID() == installation else {
+            setRetryVisible(false)
+            nextCheck = .distantFuture
+            return
+        }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let onConsole = session?[kCGSessionOnConsoleKey as String] as? Bool == true
+        let loginDone = session?[kCGSessionLoginDoneKey as String] as? Bool == true
+        setRetryVisible(SetupInvitation.showRetry(currentInstall: true, onConsole: onConsole,
+                                                 loginDone: loginDone, readiness: readiness))
+        guard onConsole && loginDone && seen != installation else { return }
+        guard SetupInvitation.shouldOffer(installation: installation, seen: seen,
+            onConsole: onConsole, loginDone: loginDone, readiness: readiness) else {
+            if readiness == .ready { UserDefaults.standard.set(installation, forKey: invitationKey) }
+            return
+        }
+        showing = true
+        let alert = NSAlert()
+        alert.messageText = "Finish RmacDP logout setup for \(NSUserName())"
+        alert.informativeText = "RmacDP uses System Events to log out this account when you disconnect. Checking permission won’t log you out." +
+            (readiness == .denied ? "\n\nEnable System Events for RmacDP Logout Agent in System Settings → Privacy & Security → Automation, then check again." : "")
+        alert.addButton(withTitle: "Check Permission")
+        alert.addButton(withTitle: "Later")
+        alert.informativeText += "\n\nYou can come back using Finish Setup in the menu bar."
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        showing = false
+        UserDefaults.standard.set(installation, forKey: invitationKey)
+        if response == .alertFirstButtonReturn { checkPermission() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        checkPermission()
+        return false
+    }
+
+    @objc func checkPermission() {
+        guard !showing, let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session[kCGSessionLoginDoneKey as String] as? Bool == true else { return }
+        showing = true
+        defer { showing = false }
+        NSApp.activate(ignoringOtherApps: true)
+        var error: NSDictionary?
+        let probe = NSAppleScript(source: "tell application \"System Events\" to count processes")
+        let allowed = probe?.executeAndReturnError(&error) != nil
+        let readiness: AutomationReadiness
+        if allowed {
+            readiness = .ready
+        } else if (error?[NSAppleScript.errorNumber] as? Int) == -1743 {
+            readiness = .denied
+        } else {
+            readiness = .unknown
+        }
+        let reported = ReadinessReporter.publish(readiness)
+        if allowed && reported { setRetryVisible(false) }
+        let alert = NSAlert()
+        alert.messageText = allowed ? "Logout permission is ready" : "Logout permission is missing"
+        alert.informativeText = allowed ? "Save your work, then log out of this account from the Apple menu. Return to your main account to connect." :
+            "In System Settings → Privacy & Security → Automation, allow RmacDP Logout Agent to control System Events."
+        if allowed && !reported {
+            alert.messageText = "Permission granted, but setup couldn’t save the result"
+            alert.informativeText = "Return to the launcher and choose Repair Setup for this account."
+        }
+        if readiness == .denied {
+            alert.addButton(withTitle: "Open Automation")
+            alert.addButton(withTitle: "Later")
+        }
+        if alert.runModal() == .alertFirstButtonReturn, readiness == .denied,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let consent = ConsentDelegate()
+app.delegate = consent
+guard CommandLine.arguments.dropFirst().first == "--logout-agent" else {
+    consent.checkPermission()
+    exit(0)
+}
+
+// Runs inside the secondary macOS user's Aqua session. Watches for a
+// root-owned logout request written by /usr/local/libexec/rmacdp-logout
+// and issues System Events "log out" from this user's own GUI context.
+final class RemoteLogoutAgent {
+    private let uid = getuid()
+    private let requestPath: String
+    private let ackPath: String
+    private var lastNonce: String?
+    private(set) var lastReadiness: AutomationReadiness?
+    private var lastReadinessCheck = Date.distantPast
+    private let readinessInterval: TimeInterval = 10
+
+    init() {
+        requestPath = "/Library/Application Support/RmacDP/logout-request-\(uid)"
+        ackPath = "/Library/Application Support/RmacDP/acks/logout-ack-\(uid)"
+    }
+
+    private var isOffConsole: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (session["kCGSSessionOnConsoleKey"] as? Bool) == false
+    }
+
+    /// Rechecks Automation permission without prompting. The value is written
+    /// only when it changes, so granting access in System Settings while this
+    /// agent runs is reflected without churn.
+    func refreshReadiness(force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastReadinessCheck) >= readinessInterval else { return }
+        lastReadinessCheck = now
+        let readiness = ReadinessReporter.current()
+        guard readiness != lastReadiness else { return }
+        if ReadinessReporter.publish(readiness) {
+            lastReadiness = readiness
+        }
+    }
+
+    @discardableResult
+    private func writeAck(_ text: String) -> Bool {
+        do {
+            try (text + "\n").write(toFile: ackPath, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            NSLog("RmacDP logout acknowledgement failed (code %ld)", (error as NSError).code)
+            return false
+        }
+    }
+
+    func poll() {
+        guard uid != 0 else { return }
+        refreshReadiness()
+        var st = stat()
+        guard lstat(requestPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == 0 else { return }
+        guard let raw = try? String(contentsOfFile: requestPath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let parts = raw.split(separator: ":", maxSplits: 1)
+        guard parts.count == 2,
+              let epoch = TimeInterval(parts[1]) else { return }
+        let nonce = String(parts[0])
+        guard nonce != lastNonce else { return }
+        let age = Date().timeIntervalSince1970 - epoch
+        guard age <= 30, age >= 0 else { return }
+        lastNonce = nonce
+
+        guard isOffConsole else {
+            writeAck("\(nonce):err:Refused: this session is on the physical display.")
+            return
+        }
+
+        guard writeAck("\(nonce):accepted") else { return }
+        // Never act on a request withdrawn or replaced during acknowledgement.
+        guard isOffConsole,
+              let current = try? String(contentsOfFile: requestPath, encoding: .utf8),
+              current.trimmingCharacters(in: .whitespacesAndNewlines) == raw else {
+            writeAck("\(nonce):err:Session or request changed before logout.")
+            return
+        }
+        var errorDict: NSDictionary?
+        let script = NSAppleScript(source: """
+            with timeout of 25 seconds
+                tell application "System Events" to log out
+            end timeout
+            """)
+        if script?.executeAndReturnError(&errorDict) != nil {
+            writeAck("\(nonce):ok")
+        } else {
+            let msg = (errorDict?[NSAppleScript.errorMessage] as? String)
+                ?? "System Events denied the logout request."
+            writeAck("\(nonce):err:\(msg)")
+        }
+    }
+}
+
+let agent = RemoteLogoutAgent()
+agent.refreshReadiness(force: true)
+// Reuse the existing poll. A virtual login may become a direct login later.
+let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+    agent.poll()
+    consent.offerSetup(readiness: agent.lastReadiness ?? .unknown)
+}
+timer.tolerance = 0.1
+agent.poll()
+app.run()

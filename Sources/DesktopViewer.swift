@@ -334,25 +334,106 @@ private final class FixedResolutionReporter: NSObject, WKScriptMessageHandler {
 }
 #endif
 
+#if RMACDP_EXPERIMENTAL
+// MARK: - Session progress
+final class SessionProgressView: NSView {
+    private let heading = NSTextField(labelWithString: "")
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private let spinner = NSProgressIndicator()
+    private let symbol = NSImageView()
+    private let button = NSButton(title: "", target: nil, action: nil)
+    private var action: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        isHidden = true
+        heading.font = .systemFont(ofSize: 23, weight: .semibold)
+        heading.lineBreakMode = .byTruncatingMiddle
+        heading.alignment = .center
+        detail.font = .systemFont(ofSize: 14)
+        detail.textColor = .secondaryLabelColor
+        detail.alignment = .center
+        symbol.contentTintColor = .controlAccentColor
+        symbol.symbolConfiguration = .init(pointSize: 38, weight: .medium)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        button.target = self
+        button.action = #selector(performAction)
+        // Anchor the text itself to the icon's axis regardless of account length.
+        let row = NSView()
+        for view in [spinner, heading] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(view)
+        }
+        let stack = NSStackView(views: [symbol, row, detail, button])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 13
+        stack.setCustomSpacing(22, after: detail)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40),
+            detail.widthAnchor.constraint(equalToConstant: 350),
+            row.widthAnchor.constraint(equalTo: detail.widthAnchor),
+            heading.centerXAnchor.constraint(equalTo: row.centerXAnchor),
+            heading.topAnchor.constraint(equalTo: row.topAnchor),
+            heading.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            spinner.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
+            spinner.trailingAnchor.constraint(equalTo: heading.leadingAnchor, constant: -10),
+            spinner.leadingAnchor.constraint(greaterThanOrEqualTo: row.leadingAnchor),
+            spinner.widthAnchor.constraint(equalToConstant: 16)
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
+    }
+    @objc private func performAction() { action?() }
+    func show(in parent: NSView, title: String, message: String, signingOut: Bool = false,
+              buttonTitle: String? = nil, action: (() -> Void)? = nil) {
+        if superview !== parent {
+            frame = parent.bounds
+            autoresizingMask = [.width, .height]
+            parent.addSubview(self)
+        }
+        symbol.image = NSImage(systemSymbolName: signingOut ? "rectangle.portrait.and.arrow.right" : "desktopcomputer",
+                               accessibilityDescription: nil)
+        heading.stringValue = title
+        detail.stringValue = message
+        button.title = buttonTitle ?? ""
+        button.isHidden = buttonTitle == nil
+        self.action = action
+        isHidden = false
+        spinner.startAnimation(nil)
+    }
+    func hide() {
+        isHidden = true
+        spinner.stopAnimation(nil)
+        action = nil
+    }
+}
+#endif
+
 /// Embeds the noVNC/ARD client for one remote account.
-///
-/// Threading: every member is owned by the main thread. Pipe and process
-/// callbacks hop to the main queue before touching any state.
-///
-/// Failure contract: `start` reports relay/startup problems through its
-/// completion handler. Once startup succeeds, any later problem (relay exit,
-/// web content crash, navigation failure, or a connected session that never
-/// draws a frame) is reported exactly once through `onFailure`, on the main
-/// thread, with a message that is safe to show. Nothing retries automatically.
+/// All viewer state belongs to the main thread. A startup failure goes to the
+/// completion handler. Later failures go to onFailure once, without a retry.
 final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     enum StartupError: LocalizedError {
-        case missingRuntime, missingResources, failed
+        case missingRuntime, missingResources, failed, relayTimeout, relayStopped, invalidPort, checkTimeout
 
         var errorDescription: String? {
             switch self {
             case .missingRuntime: return "The embedded viewer requires Node.js."
             case .missingResources: return "The embedded viewer files are missing. Rebuild RmacDP."
             case .failed: return "The embedded viewer could not start."
+            case .relayTimeout: return "The local viewer relay didn’t start within 5 seconds. Try connecting again."
+            case .relayStopped: return "The local viewer relay stopped before the desktop opened."
+            case .invalidPort: return "The local viewer relay returned an invalid port."
+            case .checkTimeout: return "The account and display checks didn’t finish within 45 seconds. No desktop was opened."
             }
         }
     }
@@ -370,6 +451,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private static let messageName = "framebuffer"
     /// Longest wait for the relay to publish its port.
     private static let startupTimeout: TimeInterval = 5
+    private static let startupCheckTimeout: TimeInterval = 45
     /// Longest wait for the first frame after noVNC reports a live session.
     /// It starts only when the remote desktop connects, so time spent signing
     /// in or at the credentials prompt is never counted against the viewer.
@@ -418,6 +500,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var startupCompletion: ((Result<Void, Error>) -> Void)?
     private var startupSettled = false
     private var startupDeadline: DispatchWorkItem?
+    private var relayReady = false
     private var firstFrameDeadline: DispatchWorkItem?
     private var firstFrameRecheck: DispatchWorkItem?
     private var connectingDeadline: DispatchWorkItem?
@@ -425,8 +508,30 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private enum ConnectionPhase: String {
         case connecting, connected, disconnecting, disconnected, reconnecting
     }
-    private var connectionPhase: ConnectionPhase = .disconnected
-    private var waitingForUser = false
+    private var connectionPhase: ConnectionPhase = .disconnected {
+        didSet { refreshSessionProgress() }
+    }
+    private var waitingForUser = false {
+        didSet { refreshSessionProgress() }
+    }
+    private func refreshSessionProgress() {
+#if RMACDP_EXPERIMENTAL
+        guard !stopped, let parent = window.contentView else { return }
+        if waitingForUser || connectionPhase == .disconnected || connectionPhase == .disconnecting ||
+            (connectionPhase == .connected && frameSeen) {
+            sessionProgress.hide()
+            return
+        }
+        let title = connectionPhase == .connected ? "Opening desktop" :
+            (connectionPhase == .reconnecting ? "Reconnecting" : "Signing in")
+        sessionProgress.show(in: parent, title: "\(title) · \(targetAccount)",
+            message: connectionPhase == .connected ? "Connected. Waiting for the first picture…" :
+                "Starting the Screen Sharing session…")
+#endif
+    }
+#if RMACDP_EXPERIMENTAL
+    private let sessionProgress = SessionProgressView()
+#endif
     /// Bumped whenever the phase or a waiting dialog changes. Deadlines capture
     /// it, so one armed for an earlier connection can never fire against a
     /// later one.
@@ -447,7 +552,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         didSet {
 #if RMACDP_EXPERIMENTAL
             // The first frame is one of the proofs Pause waits for.
-            if frameSeen != oldValue { updatePauseVideoButton() }
+            if frameSeen != oldValue {
+                updatePauseVideoButton()
+                refreshSessionProgress()
+                if frameSeen { onFirstPicture?() }
+            }
 #endif
         }
     }
@@ -479,7 +588,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var fixedReporter: FixedResolutionReporter?
     /// A non-nil string refuses the launch; checked in show() immediately
     /// before the page loads.
-    var fixedResolutionProblem: (() -> String?)?
+    var fixedResolutionProblem: (() async -> String?)?
+    var onFirstPicture: (() -> Void)?
     private var startupFailure: Error?
 #endif
     var onClose: (() -> Void)?
@@ -511,6 +621,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var manualVideoPaused = false
     private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
+
     private var disconnectTitlebarButton: NSButton?
     private var lastSyncedPasteboardCount = -1
     var autoSyncClipboard = true
@@ -647,7 +758,15 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 #endif
         window.title = "RmacDP — \(username)"
         window.isReleasedWhenClosed = false
+#if RMACDP_EXPERIMENTAL
+        let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.width, .height]
+        container.addSubview(webView)
+        window.contentView = container
+#else
         window.contentView = webView
+#endif
         window.delegate = self
 #if RMACDP_EXPERIMENTAL
         if !window.setFrameUsingName("RmacDPExperimentalViewer") {
@@ -814,7 +933,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             DispatchQueue.main.async {
-                guard let self, !self.stopped, !self.startupSettled else { return }
+                guard let self, !self.stopped, !self.startupSettled, !self.relayReady else { return }
                 self.response.append(data)
                 if data.isEmpty || self.response.count > Self.maxResponseBytes {
                     self.output.fileHandleForReading.readabilityHandler = nil
@@ -825,12 +944,21 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 guard self.response.contains(10) else { return }
                 self.output.fileHandleForReading.readabilityHandler = nil
                 let text = String(decoding: self.response, as: UTF8.self)
-                guard let port = UInt16(text.trimmingCharacters(in: .whitespacesAndNewlines)),
-                      port > 0, self.show(port: port) else {
+                guard let port = UInt16(text.trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else {
                     self.abort("relay-bad-port", message: StartupError.failed.localizedDescription)
                     return
                 }
-                self.finishStartup(.success(()))
+                self.relayReady = true
+                self.startupDeadline?.cancel()
+                self.startupDeadline = nil
+                Task { @MainActor in
+                    guard !self.stopped, !self.startupSettled else { return }
+                    if await self.show(port: port) {
+                        self.finishStartup(.success(()))
+                    } else if !self.stopped {
+                        self.abort("viewer-start", message: StartupError.failed.localizedDescription)
+                    }
+                }
             }
         }
         // Drain stderr so a dying relay can never block on a full pipe, but
@@ -853,7 +981,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             }
         }
         let deadline = DispatchWorkItem { [weak self] in
-            guard let self, !self.stopped, !self.startupSettled else { return }
+            guard let self, !self.stopped, !self.startupSettled, !self.relayReady else { return }
             self.abort("startup-timeout", message: StartupError.failed.localizedDescription)
         }
         startupDeadline = deadline
@@ -879,7 +1007,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         return (session["kCGSSessionOnConsoleKey"] as? Bool) ?? false
     }
 
-    private func show(port: UInt16) -> Bool {
+    private func show(port: UInt16) async -> Bool {
         var address = URLComponents()
         address.scheme = "http"
         address.host = "127.0.0.1"
@@ -918,9 +1046,25 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         // Last-moment recheck, immediately before the page loads. The probe
         // and relay startup can take seconds; if the console owner or the
         // target's login changed, refuse instead of loading.
-        if fixedMode, let problem = fixedResolutionProblem?() {
-            startupFailure = FixedResolutionError(message: problem)
-            return false
+        if fixedMode {
+            guard let fixedResolutionProblem else { return false }
+            // A valid port ends the relay handshake. Session evidence can take
+            // longer than that handshake, particularly after launchctl exit 125.
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self, !self.stopped, !self.startupSettled else { return }
+                self.abort("startup-check-timeout", message: StartupError.checkTimeout.localizedDescription)
+            }
+            startupDeadline = deadline
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupCheckTimeout, execute: deadline)
+            if let problem = await fixedResolutionProblem() {
+                startupFailure = FixedResolutionError(message: problem)
+                return false
+            }
+        }
+        guard !stopped, !startupSettled else { return false }
+        if let parent = window.contentView {
+            sessionProgress.show(in: parent, title: "Connecting · \(targetAccount)",
+                                 message: "Starting Screen Sharing…")
         }
 #endif
         expectedURL = url
@@ -946,12 +1090,21 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         guard !stopped else { return }
         note(diagnostic)
         if !startupSettled {
+            logger.error("Viewer startup failed at \(diagnostic, privacy: .public)")
+            let reason: StartupError
+            switch diagnostic {
+            case "startup-timeout": reason = .relayTimeout
+            case "startup-check-timeout": reason = .checkTimeout
+            case "relay-closed", "relay-exit": reason = .relayStopped
+            case "relay-handshake", "relay-bad-port": reason = .invalidPort
+            default: reason = .failed
+            }
 #if RMACDP_EXPERIMENTAL
-            let failure = startupFailure ?? StartupError.failed
+            let failure = startupFailure ?? reason
             startupFailure = nil
             finishStartup(.failure(failure))
 #else
-            finishStartup(.failure(StartupError.failed))
+            finishStartup(.failure(reason))
 #endif
             stop()
             return
@@ -1011,7 +1164,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// are left alone so sign-in and manual retries can take as long as they
     /// need.
     private func apply(phase: ConnectionPhase, dialog: Bool) {
-        guard phase != connectionPhase || dialog != waitingForUser else { return }
+        guard phase != connectionPhase || dialog != waitingForUser else {
+            // A page that starts disconnected can already be showing an
+            // error or a manual Connect prompt behind the initial overlay.
+            if phase == .disconnected { refreshSessionProgress() }
+            return
+        }
         connectionPhase = phase
         waitingForUser = dialog
         connectionEpoch += 1
@@ -1335,7 +1493,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         button.imagePosition = .imageLeading
         button.isEnabled = false
-        button.toolTip = "Stop or resume the remote picture. Keyboard and mouse input stay active."
+        button.toolTip = "Pause or resume the remote picture. Background macro input stays active."
         button.setAccessibilityIdentifier("rmacdp.pauseVideo")
         button.setAccessibilityHelp("Pauses or resumes server video updates without disconnecting. Available while connected.")
         // Measure both titles with their symbols before fixing the container
@@ -1357,6 +1515,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         pauseVideoButton = button
         updatePauseVideoButton()
 
+
+
         let pasteBtn = NSButton(title: "Paste", target: self, action: #selector(pasteClipboardToRemote))
         pasteBtn.bezelStyle = .texturedRounded
         pasteBtn.controlSize = .small
@@ -1365,9 +1525,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         pasteBtn.imagePosition = .imageLeading
         pasteBtn.isEnabled = false
         pasteBtn.toolTip = "Send your Mac's clipboard to the remote desktop and press ⌘V."
-        let pasteContainer = NSView(frame: NSRect(x: 0, y: 0, width: 78, height: PauseVideoTitlebar.height))
-        pasteBtn.frame = NSRect(x: 4, y: 2, width: 70, height: PauseVideoTitlebar.height - 4)
-        pasteContainer.addSubview(pasteBtn)
+        pasteBtn.setAccessibilityIdentifier("rmacdp.pasteClipboard")
+        let pasteContainer = NSView(frame: NSRect(
+            x: 0, y: 0,
+            width: PauseVideoTitlebar.containerWidth(buttonWidths: [pasteBtn.intrinsicContentSize.width]),
+            height: PauseVideoTitlebar.height))
+        PauseVideoTitlebar.install(button: pasteBtn, in: pasteContainer)
         let pasteAccessory = NSTitlebarAccessoryViewController()
         pasteAccessory.view = pasteContainer
         pasteAccessory.layoutAttribute = .trailing
@@ -1382,9 +1545,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         disconnectBtn.imagePosition = .imageLeading
         disconnectBtn.contentTintColor = .systemRed
         disconnectBtn.toolTip = "Disconnect this viewer and log the remote account out."
-        let disconnectContainer = NSView(frame: NSRect(x: 0, y: 0, width: 102, height: PauseVideoTitlebar.height))
-        disconnectBtn.frame = NSRect(x: 4, y: 2, width: 94, height: PauseVideoTitlebar.height - 4)
-        disconnectContainer.addSubview(disconnectBtn)
+        disconnectBtn.setAccessibilityIdentifier("rmacdp.disconnectViewer")
+        let disconnectContainer = NSView(frame: NSRect(
+            x: 0, y: 0,
+            width: PauseVideoTitlebar.containerWidth(buttonWidths: [disconnectBtn.intrinsicContentSize.width]),
+            height: PauseVideoTitlebar.height))
+        PauseVideoTitlebar.install(button: disconnectBtn, in: disconnectContainer)
         let disconnectAccessory = NSTitlebarAccessoryViewController()
         disconnectAccessory.view = disconnectContainer
         disconnectAccessory.layoutAttribute = .trailing
@@ -1392,15 +1558,22 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         disconnectTitlebarButton = disconnectBtn
     }
 
+
+
     @objc private func disconnectFromTitlebar() {
         window.performClose(nil)
+    }
+
+    var acceptsViewerShortcuts: Bool {
+        NSApp.isActive && window.isKeyWindow && connectionUp && !manualVideoPaused && !stopped
+            && frameSeen && !waitingForUser
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         if autoSyncClipboard {
             syncLocalClipboardToRemote()
         }
-        onFocusChanged?(connectionUp && !manualVideoPaused && !stopped)
+        onFocusChanged?(acceptsViewerShortcuts)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -1445,7 +1618,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             guard let self, !self.stopped, self.connectionUp else { return }
             // Brief delay so ARD delivers the clipboard packet before Cmd+V.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, !self.stopped, self.connectionUp else { return }
+                guard let self, self.acceptsViewerShortcuts else { return }
                 let cmdV = "[{\"kind\":\"key\",\"keysym\":65515,\"down\":true},{\"kind\":\"key\",\"keysym\":118,\"down\":true},{\"kind\":\"key\",\"keysym\":118,\"down\":false},{\"kind\":\"key\",\"keysym\":65515,\"down\":false}]"
                 self.forwardForeignInputBatch(cmdV)
             }
@@ -1471,9 +1644,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             frameSeen: frameSeen, dualMode: dualMode, dualVerified: dualVerified,
             fixedMode: fixedMode, fixedVerified: fixedVerified)
         applyPauseVideoButtonContent(button, paused: manualVideoPaused)
+
         pasteClipboardButton?.isEnabled = !stopped && connectionUp && !manualVideoPaused
+        disconnectTitlebarButton?.isEnabled = !stopped
         if window.isKeyWindow {
-            onFocusChanged?(!stopped && connectionUp && !manualVideoPaused)
+            onFocusChanged?(acceptsViewerShortcuts)
         }
     }
 
@@ -1738,6 +1913,10 @@ enum LogoutDelivery {
     func stop() {
         guard !stopped else { return }
         stopped = true
+#if RMACDP_EXPERIMENTAL
+        sessionProgress.hide()
+        onFirstPicture = nil
+#endif
         // The close policy and any pending logout cannot outlive the page:
         // release the handler and settle the request once, as a failure,
         // before the web view is torn down.
