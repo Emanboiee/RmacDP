@@ -7,6 +7,7 @@
  */
 
 import { inflateInit, inflate, inflateReset } from "../vendor/pako/lib/zlib/inflate.js";
+import NativeInflate from "./native-inflate.js";
 import ZStream from "../vendor/pako/lib/zlib/zstream.js";
 
 export default class Inflate {
@@ -59,7 +60,37 @@ export default class Inflate {
         return new Uint8Array(this.strm.output.buffer, 0, this.strm.next_out);
     }
 
+    // Choose once per stream. Replaying a later rectangle through a fresh
+    // inflater would discard the dictionary accumulated by earlier updates.
+    inflateRect(data, expected, preferNative, paint) {
+        if (this._native === undefined) {
+            this._native = null;
+            if (preferNative && typeof DecompressionStream !== 'undefined') {
+                try {
+                    this._native = new NativeInflate();
+                } catch {
+                    // Older WebKit versions may lack the deflate format.
+                }
+            }
+        }
+        if (this._native) {
+            return this._native.inflate(data, expected).then(pixels => () => paint(pixels));
+        }
+        this.setInput(data);
+        try {
+            return paint(this.inflate(expected));
+        } finally {
+            this.setInput(null);
+        }
+    }
+
+    dispose() {
+        this._native?.dispose();
+        this._native = undefined;
+    }
+
     reset() {
+        this.dispose();
         inflateReset(this.strm);
     }
 }

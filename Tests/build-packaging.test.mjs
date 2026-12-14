@@ -61,6 +61,7 @@ function resetLogs() {
 }
 
 function run(script, arguments_ = [], extraEnvironment = {}) {
+    if (script === 'build-experimental.sh') arguments_ = ['--system-node', ...arguments_];
     const environment = {
         ...process.env,
         HOME: home,
@@ -91,7 +92,7 @@ before(() => {
     fs.mkdirSync(copy, { recursive: true });
     fs.mkdirSync(home, { recursive: true });
 
-    for (const file of ['build-experimental.sh', 'build-logout-agent.sh', 'signing-identity.sh']) {
+    for (const file of ['build-app.sh', 'build-experimental.sh', 'build-logout-agent.sh', 'signing-identity.sh']) {
         fs.copyFileSync(path.join(repository, file), path.join(copy, file));
         fs.chmodSync(path.join(copy, file), 0o755);
     }
@@ -164,7 +165,7 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
     const result = run('build-experimental.sh');
     assert.equal(result.status, 0, result.stderr);
 
-    const built = path.join(copy, 'RmacDP Experimental.app');
+    const built = path.join(copy, 'dist', 'RmacDP.app');
     for (const icon of ['RmacDPDark.icns', 'RmacDPLight.icns']) {
         assert.equal(sha256(path.join(built, 'Contents', 'Resources', icon)),
                      sha256(path.join(repository, 'Sources', 'Icons', icon)));
@@ -199,7 +200,7 @@ test('a missing agent is built once and bundled', () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(readLog(swiftcLog), /LogoutAgent\/main\.swift/);
     assert.ok(fs.existsSync(agentExecutable()));
-    assert.ok(fs.existsSync(agentExecutable(path.join(copy, 'RmacDP Experimental.app', 'Contents', 'Helpers'))));
+    assert.ok(fs.existsSync(agentExecutable(path.join(copy, 'dist', 'RmacDP.app', 'Contents', 'Helpers'))));
 });
 
 test('a stale agent stops the viewer build instead of being rebuilt', () => {
@@ -249,7 +250,7 @@ test('a saved identity is used when the environment is silent', () => {
 
 test('an invalid identity stops the build before the app is replaced', () => {
     resetLogs();
-    const built = path.join(copy, 'RmacDP Experimental.app');
+    const built = path.join(copy, 'dist', 'RmacDP.app');
     const marker = path.join(built, 'Contents', 'Resources', 'marker.txt');
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     fs.writeFileSync(marker, 'previous build\n');

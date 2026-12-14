@@ -15,7 +15,7 @@ export default class ZlibDecoder {
         this._length = 0;
     }
 
-    decodeRect(x, y, width, height, sock, display, depth) {
+    decodeRect(x, y, width, height, sock, display, depth, native = false) {
         if ((width === 0) || (height === 0)) {
             return true;
         }
@@ -32,12 +32,18 @@ export default class ZlibDecoder {
             return false;
         }
 
-        let data = new Uint8Array(sock.rQshiftBytes(this._length, false));
+        const data = sock.rQshiftBytes(this._length, false);
         this._length = 0;
 
-        this._zlib.setInput(data);
-        data = this._zlib.inflate(width * height * 4);
-        this._zlib.setInput(null);
+        return this._zlib.inflateRect(data, width * height * 4, native,
+            pixels => this._paint(x, y, width, height, display, pixels));
+    }
+
+    dispose() {
+        this._zlib.dispose();
+    }
+
+    _paint(x, y, width, height, display, data) {
 
         // Max sure the image is fully opaque
         for (let i = 0; i < width * height; i++) {

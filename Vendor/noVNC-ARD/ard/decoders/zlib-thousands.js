@@ -45,7 +45,7 @@ export default class ArdThousandsDecoder {
         return this._pixels;
     }
 
-    decodeRect(x, y, width, height, sock, display, depth) {
+    decodeRect(x, y, width, height, sock, display, depth, native = false) {
         if ((width === 0) || (height === 0)) {
             return true;
         }
@@ -65,9 +65,15 @@ export default class ArdThousandsDecoder {
         const data = sock.rQshiftBytes(this._length, false);
         this._length = 0;
 
-        this._zlib.setInput(data);
-        const rgb555 = this._zlib.inflate(width * height * 2);
-        this._zlib.setInput(null);
+        return this._zlib.inflateRect(data, width * height * 2, native,
+            pixels => this._paint(x, y, width, height, display, pixels));
+    }
+
+    dispose() {
+        this._zlib.dispose();
+    }
+
+    _paint(x, y, width, height, display, rgb555) {
 
         // Convert RGB555 (big-endian) to RGBA with one table lookup per
         // pixel. Bit 15 is not part of any 5-bit field, so it is masked off

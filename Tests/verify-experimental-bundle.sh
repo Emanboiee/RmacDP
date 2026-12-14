@@ -2,11 +2,11 @@
 # Verify the exact bundle about to be deployed, without running it or the installer.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-app=${1:-"$PWD/RmacDP Experimental.app"}
+app=${1:-"$PWD/dist/RmacDP.app"}
 contents="$app/Contents"
 agent="$contents/Helpers/RmacDP Logout Agent.app"
 setup="$contents/Resources/LogoutSetup"
-executable="$contents/MacOS/RmacDP Experimental"
+executable="$contents/MacOS/RmacDP"
 for bundle in "$app" "$agent"; do
     /usr/bin/codesign --verify --deep --strict "$bundle"
 done
@@ -14,6 +14,9 @@ test "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = local.
 test "$(plutil -extract CFBundleIdentifier raw "$agent/Contents/Info.plist")" = local.rmacdp.logout-agent
 test -x "$agent/Contents/MacOS/RmacDP Logout Agent"
 test -x "$executable"
+test -x "$contents/MacOS/node"
+test -s "$contents/Resources/Node-LICENSE"
+test "$(plutil -extract CFBundleName raw "$contents/Info.plist")" = RmacDP
 cmp install-logout-helper.sh "$setup/install-logout-helper.sh"
 cmp Sources/rmacdp-logout "$setup/Sources/rmacdp-logout"
 cmp Sources/viewer-relay.mjs "$contents/Resources/viewer-relay.mjs"
