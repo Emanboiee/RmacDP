@@ -624,7 +624,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     private var disconnectTitlebarButton: NSButton?
     private var lastSyncedPasteboardCount = -1
-    var autoSyncClipboard = true
+    var autoSyncClipboard = false
     var onFocusChanged: ((Bool) -> Void)?
     /// Bumped by every pause request, reset, and disconnect. An asynchronous
     /// page answer only applies when it belongs to the newest request.
@@ -900,6 +900,37 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             """, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
     }
 
+    static func findNodeExecutable() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var candidates = [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "/opt/local/bin/node",
+            "\(home)/.volta/bin/node",
+            "\(home)/.fnm/current/bin/node",
+            "\(home)/.asdf/shims/node",
+        ]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(String(dir) + "/node")
+            }
+        }
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return found
+        }
+        let nvmRoot = "\(home)/.nvm/versions/node"
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmRoot) {
+            for version in versions.sorted().reversed() {
+                let path = "\(nvmRoot)/\(version)/bin/node"
+                if fm.isExecutableFile(atPath: path) {
+                    return path
+                }
+            }
+        }
+        return nil
+    }
+
     func start(relayPort: UInt16,
                completion: @escaping (Result<Void, Error>) -> Void) throws {
         guard !stopped else { throw StartupError.failed }
@@ -915,9 +946,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
 #endif
         startupCompletion = completion
-        guard let node = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].first(where: {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }) else {
+        guard let node = Self.findNodeExecutable() else {
             stop()
             throw StartupError.missingRuntime
         }

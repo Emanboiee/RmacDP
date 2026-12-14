@@ -2526,7 +2526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         logOutOnClose.state = logsOutOnClose ? .on : .off
 #if RMACDP_EXPERIMENTAL
         forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
-        autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? true) ? .on : .off
+        autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? false) ? .on : .off
         inputShield.onForwardBatch = { [weak self] userID, jsonArrayPayload in
             self?.desktopViewers[userID]?.forwardForeignInputBatch(jsonArrayPayload)
         }
@@ -2854,9 +2854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
         refreshLogoutSetup()
 
-        let hasNode = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].contains {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
+        let hasNode = DesktopViewer.findNodeExecutable() != nil
         let hasNoVNC = Bundle.main.url(forResource: "ard", withExtension: "html", subdirectory: "noVNC-ARD") != nil
         let runtimeOK = hasNode && hasNoVNC
         runtimePill.isHidden = runtimeOK
@@ -3046,9 +3044,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     @objc private func showRuntimeHint() {
-        let hasNode = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].contains {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
+        let hasNode = DesktopViewer.findNodeExecutable() != nil
         if !hasNode {
             status.stringValue = "Node.js is required for the embedded viewer. Install with: brew install node"
         } else {

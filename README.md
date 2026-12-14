@@ -27,7 +27,7 @@ open "RmacDP Experimental.app"
 If you have a code-signing identity for RmacDP, save its exact Keychain name **before building** with `bash signing-identity.sh save "Your Certificate Name"`. Both builds will reuse it. Run `bash signing-identity.sh show` to check the setting or `bash signing-identity.sh clear` to go back to ad hoc signing. Consistent signing reduces repeat permission prompts. With ad hoc signing, macOS may ask again after a rebuild.
 
 ### 3. Grant Accessibility
-1. Check the status pills at the top of the launcher (**Screen Sharing**, **Accessibility**, **Logout Setup**).
+1. Check the status pills at the top of the launcher (**Screen Sharing**, **Accessibility**, **Logout Helper** / **Set Up Logout**, and **Relaunch**).
 2. Click **Grant Accessibility**, enable `RmacDP Experimental` in System Settings, then click **Relaunch**.
 3. Once it says **Shield On**, choose the second account from the dropdown or type its short name. Enter its password, pick a resolution (default `1366x768`), and click **Connect**.
 
@@ -62,11 +62,11 @@ bash build-logout-agent.sh
 sudo bash install-logout-helper.sh --agent SHORT_NAME "$PWD/RmacDP Logout Agent.app"
 ```
 
-To uninstall the helper later:
+To uninstall the helper later (replace `SHORT_NAME` with the second account's short name):
 ```bash
 sudo rm -f /usr/local/libexec/rmacdp-logout /etc/sudoers.d/rmacdp-logout
-sudo rm -rf /usr/local/libexec/rmacdp-logout-agent
-sudo rm -f ~SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.plist
+sudo rm -rf /usr/local/libexec/rmacdp-logout-agent "/Library/Application Support/RmacDP"
+sudo rm -f "/Users/SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.plist"
 ```
 
 ## Notes & current limits
