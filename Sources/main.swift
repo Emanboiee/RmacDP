@@ -2261,7 +2261,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #endif
     private var lastAccount: String?
     private let connect = NSButton()
+#if RMACDP_EXPERIMENTAL
+    private final class StatusBannerLabel: NSTextField {
+        override var stringValue: String {
+            didSet { applySeverityColor() }
+        }
+
+        private func applySeverityColor() {
+            let lower = stringValue.lowercased()
+            if lower.contains("couldn’t") || lower.contains("couldn't") || lower.contains("could not")
+                || lower.contains("failed") || lower.contains("refused") || lower.contains("already signed in")
+                || lower.contains("unavailable") || lower.contains("critical") || lower.contains("did not answer")
+                || lower.contains("not allow") || lower.contains("denied") {
+                textColor = .systemRed
+            } else if lower.contains("grant ") || lower.contains("enable ") || lower.contains("approve ")
+                || lower.contains("still signing out") || lower.contains("run:") || lower.contains("missing") {
+                textColor = .systemOrange
+            } else if lower.contains("ready to connect") || lower.contains("is active")
+                || lower.contains("logged out.") || lower.contains("is installed") {
+                textColor = .systemGreen
+            } else {
+                textColor = .secondaryLabelColor
+            }
+        }
+    }
+
+    private let status = StatusBannerLabel(wrappingLabelWithString: "Keep RmacDP open while viewing the second desktop.")
+#else
     private let status = NSTextField(wrappingLabelWithString: "Keep RmacDP open while viewing the second desktop.")
+#endif
     private lazy var keepAwake = NSButton(checkboxWithTitle: "Prevent idle sleep while RmacDP is open",
                                           target: self, action: #selector(updateLaunchOptions))
     private lazy var minimizeLauncher = NSButton(checkboxWithTitle: "Minimize RmacDP after opening the viewer",
@@ -4578,7 +4606,15 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     app.setActivationPolicy(.regular)
     let menu = NSMenu()
     let appItem = NSMenuItem()
+#if RMACDP_EXPERIMENTAL
+    let appMenu = NSMenu(title: "RmacDP Experimental")
+    appMenu.addItem(withTitle: "About RmacDP Experimental",
+                    action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+                    keyEquivalent: "")
+    appMenu.addItem(.separator())
+#else
     let appMenu = NSMenu()
+#endif
     let disconnectAll = appMenu.addItem(withTitle: "Disconnect All Viewers",
                                         action: #selector(AppDelegate.disconnectAllViewers),
                                         keyEquivalent: "d")
@@ -4586,10 +4622,6 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     disconnectAll.target = delegate
     appMenu.addItem(.separator())
 #if RMACDP_EXPERIMENTAL
-    appMenu.addItem(withTitle: "About RmacDP Experimental",
-                    action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-                    keyEquivalent: "")
-    appMenu.addItem(.separator())
     appMenu.addItem(withTitle: "Quit RmacDP Experimental",
                     action: #selector(NSApplication.terminate(_:)),
                     keyEquivalent: "q")

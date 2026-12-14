@@ -20,6 +20,7 @@ RmacDP connects to Apple's built-in Screen Sharing over `127.0.0.1` using a bund
 ```bash
 git clone https://github.com/Emanboiee/RmacDP.git
 cd RmacDP
+bash build-logout-agent.sh
 bash build-experimental.sh
 open "RmacDP Experimental.app"
 ```
