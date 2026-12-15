@@ -63,6 +63,77 @@ print(String(data:try JSONSerialization.data(withJSONObject:args),encoding:.utf8
     } finally { rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('proven logout readiness is per installation and a changed marker resets it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rmacdp-proven-'));
+    try {
+        const setup = between(main, 'enum LogoutSetup {', '    static func inspect(')
+            .replace('static let support = "/Library/Application Support/RmacDP"',
+                     `static let support = ${JSON.stringify(dir)}`)
+            // The marker is normally root-owned; the test process can only
+            // create files as itself, so the fixture owns the marker.
+            .replace('st.st_uid == 0', 'st.st_uid == getuid()');
+        assert.ok(setup.includes(dir), 'support directory was not replaced');
+        const upgrade = between(main,
+            'if (permission == nil || permission == "unknown"), hasProvenLogout(uid: uid) {',
+            'return classify(');
+        const harness = `
+import Foundation
+final class UserDefaults {
+    static let standard = UserDefaults()
+    var values: [String: Any] = [:]
+    func dictionary(forKey key: String) -> [String: Any]? { values[key] as? [String: Any] }
+    func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+${between(main, 'struct LogoutGuard {', '    /// Runs the narrow helper')}
+}
+${setup}
+}
+func upgraded(_ initial: String?, proven: Bool) -> String? {
+    var permission = initial
+    let uid: uid_t = 501
+    func hasProvenLogout(uid: uid_t) -> Bool { return proven }
+    ${upgrade}
+    return permission
+}
+let uid: uid_t = 501
+let marker = LogoutSetup.support + "/installed-\\(uid)"
+precondition(!LogoutSetup.hasProvenLogout(uid: uid))
+LogoutSetup.recordProvenLogout(uid: uid)
+precondition(UserDefaults.standard.values.isEmpty, "a missing marker must record nothing")
+
+try! Data("one".utf8).write(to: URL(fileURLWithPath: marker))
+let first = LogoutSetup.installationID(for: uid)
+precondition(first != nil)
+LogoutSetup.recordProvenLogout(uid: uid)
+precondition(LogoutSetup.hasProvenLogout(uid: uid))
+let saved = UserDefaults.standard.dictionary(forKey: "provenLogoutInstallations") as? [String: String]
+precondition(saved == ["501": first!])
+
+precondition(upgraded(nil, proven: true) == "ready")
+precondition(upgraded("unknown", proven: true) == "ready")
+precondition(upgraded("denied", proven: true) == "denied", "denied must never be overridden")
+precondition(upgraded("ready", proven: true) == "ready")
+precondition(upgraded(nil, proven: false) == nil)
+precondition(upgraded("unknown", proven: false) == "unknown")
+precondition(LogoutSetup.classify(installed: true, files: true,
+    permission: upgraded("unknown", proven: false)) == .permission)
+precondition(LogoutSetup.classify(installed: true, files: true,
+    permission: upgraded("denied", proven: true)) == .denied)
+precondition(LogoutSetup.classify(installed: true, files: true,
+    permission: upgraded("unknown", proven: true)) == .ready)
+
+// Replacing the marker changes inode and mtime: the old proof no longer applies.
+try! FileManager.default.removeItem(atPath: marker)
+try! Data("two".utf8).write(to: URL(fileURLWithPath: marker))
+precondition(LogoutSetup.installationID(for: uid) != first)
+precondition(!LogoutSetup.hasProvenLogout(uid: uid), "a changed marker must reset the proof")
+print("ok")
+`;
+        const result = execFileSync('swift', ['-'], {input: harness, encoding: 'utf8'});
+        assert.equal(result.trim(), 'ok');
+    } finally { rmSync(dir, {recursive: true, force: true}); }
+});
+
 test('F1/F2 are keyboard-only and the viewer keeps the other titlebar actions', () => {
     assert.doesNotMatch(viewer, /sendFunctionKey|functionKeys|labels: \["F1", "F2"\]/);
     assert.match(viewer, /#selector\(disconnectFromTitlebar/);

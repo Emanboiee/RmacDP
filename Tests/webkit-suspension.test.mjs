@@ -302,6 +302,21 @@ test('Pause Video keeps its own path and generation guard', () => {
     }
 });
 
+test('Pause/Resume Video changes only the local viewOnly gate', () => {
+    const toggle = between(viewerSource, '@objc private func toggleManualVideoPause',
+                           '/// Invokes a private single-BOOL WebKit setter');
+    const confirmed = toggle.indexOf('PauseVideoTitlebar.confirmation(');
+    const local = toggle.indexOf('__rmacdpSetLocalViewOnly');
+    assert.notEqual(local, -1, 'the confirmed pause must toggle the local viewOnly gate');
+    assert.ok(confirmed !== -1 && local > confirmed,
+              'viewOnly may only change after the page confirms the pause');
+    assert.match(toggle, /window\.__rmacdpSetLocalViewOnly && window\.__rmacdpSetLocalViewOnly/);
+    assert.match(toggle, /let flag = wantPaused \? "true" : "false"/);
+    assert.doesNotMatch(toggle, /noVNC_setting_shared/);
+    assert.doesNotMatch(toggle, /dispatchEvent/);
+    assert.doesNotMatch(toggle, /ardSetMode/);
+});
+
 test('foreground input forwarding is untouched and still connection-gated', () => {
     const single = between(viewerSource, 'func forwardForeignInput(_ jsonPayload: String)',
                            'func forwardForeignInputBatch');

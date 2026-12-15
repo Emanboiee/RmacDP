@@ -76,6 +76,87 @@ test('the agent can only open Automation settings after an explicit choice, neve
     assert.match(agentSource, /NSStatusBar\.system\.removeStatusItem/);
 });
 
+test('a proven logout upgrades only unknown readiness and only for the same installation', () => {
+    const begin = agentSource.indexOf('func refreshReadiness(force: Bool = false) {');
+    const end = agentSource.indexOf('@discardableResult', begin);
+    assert.ok(begin !== -1 && end > begin, 'missing refreshReadiness');
+    const refresh = agentSource.slice(begin, end);
+    const harness = `import Foundation
+enum AutomationReadiness: Equatable { case ready, denied, unknown }
+final class UserDefaults {
+    static let standard = UserDefaults()
+    var values: [String: Any] = [:]
+    func string(forKey key: String) -> String? { values[key] as? String }
+    func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+enum ReadinessReporter {
+    static var currentValue = AutomationReadiness.unknown
+    static var published = [AutomationReadiness]()
+    static func current() -> AutomationReadiness { currentValue }
+    static func publish(_ readiness: AutomationReadiness) -> Bool {
+        published.append(readiness)
+        return true
+    }
+}
+final class Harness {
+    let provenKey = "provenLogoutInstallation"
+    var install: String?
+    var lastReadiness: AutomationReadiness?
+    var lastReadinessCheck = Date.distantPast
+    let readinessInterval: TimeInterval = 10
+    func currentInstallationID() -> String? { install }
+    ${refresh}
+}
+func scenario(_ readiness: AutomationReadiness, install: String?, proven: String?,
+              last: AutomationReadiness? = nil) -> Harness {
+    ReadinessReporter.currentValue = readiness
+    ReadinessReporter.published = []
+    UserDefaults.standard.values = [:]
+    let harness = Harness()
+    harness.install = install
+    harness.lastReadiness = last
+    if let proven { UserDefaults.standard.set(proven, forKey: harness.provenKey) }
+    return harness
+}
+var harness = scenario(.unknown, install: "marker-1", proven: "marker-1")
+harness.refreshReadiness(force: true)
+precondition(ReadinessReporter.published == [.ready], "a matching proof must upgrade unknown")
+precondition(harness.lastReadiness == .ready)
+
+harness = scenario(.denied, install: "marker-1", proven: "marker-1")
+harness.refreshReadiness(force: true)
+precondition(ReadinessReporter.published == [.denied], "denied must never be overridden")
+
+harness = scenario(.unknown, install: "marker-2", proven: "marker-1", last: .ready)
+harness.refreshReadiness(force: true)
+precondition(ReadinessReporter.published == [.unknown], "a changed marker must reset the proof")
+precondition(harness.lastReadiness == .unknown)
+
+harness = scenario(.unknown, install: nil, proven: "marker-1")
+harness.refreshReadiness(force: true)
+precondition(ReadinessReporter.published == [.unknown], "no marker means no proof")
+
+harness = scenario(.ready, install: "marker-2", proven: "marker-1", last: .ready)
+harness.refreshReadiness(force: true)
+precondition(ReadinessReporter.published.isEmpty, "an unchanged readiness is not republished")
+
+harness = scenario(.unknown, install: "marker-1", proven: "marker-1")
+harness.lastReadinessCheck = Date()
+harness.refreshReadiness()
+precondition(ReadinessReporter.published.isEmpty, "the interval gate still applies")
+print("ok")
+`;
+    assert.equal(execFileSync('swift', ['-'], {input: harness, encoding: 'utf8'}).trim(), 'ok');
+});
+
+test('a completed logout records the installation that proved it', () => {
+    const success = agentSource.slice(agentSource.indexOf('if script?.executeAndReturnError'),
+                                      agentSource.indexOf('writeAck("\\(nonce):ok")'));
+    assert.match(success, /if let currentInstall = currentInstallationID\(\) \{\s+UserDefaults\.standard\.set\(currentInstall, forKey: provenKey\)/);
+    assert.match(success, /ReadinessReporter\.publish\(\.ready\)/);
+    assert.match(success, /lastReadiness = \.ready/);
+});
+
 test('readiness is published atomically with exact contents and user ownership', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rmacdp-readiness-'));
     const acks = path.join(directory, 'acks');

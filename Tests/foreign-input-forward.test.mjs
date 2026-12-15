@@ -491,6 +491,43 @@ describe('JS RFB.prototype.ardSetManualVideoPaused', () => {
     });
 });
 
+describe('JS window.__rmacdpSetLocalViewOnly', () => {
+    function loadLocalViewOnly(rfb) {
+        const start = ardHtmlSource.indexOf('window.__rmacdpSetLocalViewOnly = (viewOnly) => {');
+        assert.notEqual(start, -1, 'missing __rmacdpSetLocalViewOnly in ard.html');
+        const end = ardHtmlSource.indexOf('\n        };', start);
+        assert.notEqual(end, -1, 'unterminated __rmacdpSetLocalViewOnly in ard.html');
+        const source = ardHtmlSource.slice(start, end + '\n        };'.length);
+        const lookedUp = [];
+        const document = {
+            getElementById(id) {
+                lookedUp.push(id);
+                return { checked: false, dispatchEvent() {} };
+            },
+        };
+        const window = {};
+        vm.runInContext(source, vm.createContext({ UI: { rfb }, window, document }));
+        return { setLocalViewOnly: window.__rmacdpSetLocalViewOnly, lookedUp };
+    }
+
+    it('toggles only the local viewOnly gate and never sends ardSetMode', () => {
+        const sent = [];
+        const rfb = { viewOnly: true, ardSetMode(...args) { sent.push(args); } };
+        const { setLocalViewOnly, lookedUp } = loadLocalViewOnly(rfb);
+        assert.equal(setLocalViewOnly(false), true);
+        assert.equal(rfb.viewOnly, false);
+        assert.equal(setLocalViewOnly(true), true);
+        assert.equal(rfb.viewOnly, true);
+        assert.deepEqual(sent, [], 'local pause must not change the remote control mode');
+        assert.deepEqual(lookedUp, [], 'local pause must not toggle the shared setting');
+    });
+
+    it('reports failure without a connection instead of throwing', () => {
+        const { setLocalViewOnly } = loadLocalViewOnly(null);
+        assert.equal(setLocalViewOnly(true), false);
+    });
+});
+
 // ===================================================================
 //  3. Source wiring assertions
 // ===================================================================
