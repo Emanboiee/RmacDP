@@ -2953,6 +2953,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         updateShieldBadge()
         refreshSetupStatus()
         updateConnectButton()
+#if RMACDP_EXPERIMENTAL
+        prewarmAccountCheckIfNeeded()
+#endif
     }
 
     private func makeSetupPill(title: String, action: Selector) -> NSButton {
@@ -3452,15 +3455,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private var prewarmAccountTask: Task<Void, Never>?
+    private var lastPrewarmAt = Date.distantPast
+    private let prewarmCooldown: TimeInterval = 30
 
-    private func prewarmAccountCheckIfNeeded() {
-        prewarmAccountTask?.cancel()
+    private func prewarmAccountCheckIfNeeded(force: Bool = false) {
         guard desktopViewers.isEmpty, !openingViewer, probe == nil else { return }
+        let now = Date()
+        guard force || now.timeIntervalSince(lastPrewarmAt) >= prewarmCooldown else { return }
         let name = username
         guard !name.isEmpty,
               name.caseInsensitiveCompare(NSUserName()) != .orderedSame,
               let user = getpwnam(name),
               user.pointee.pw_uid != getuid() else { return }
+        lastPrewarmAt = now
+        prewarmAccountTask?.cancel()
         let userID = user.pointee.pw_uid
         prewarmAccountTask = Task.detached(priority: .utility) { [weak self] in
             guard let self, !Task.isCancelled else { return }
@@ -3513,7 +3521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
             self.loadSavedPassword(for: self.username)
             self.refreshLogoutSetup()
-            self.prewarmAccountCheckIfNeeded()
+            self.prewarmAccountCheckIfNeeded(force: true)
 #endif
         }
     }
