@@ -402,6 +402,7 @@ final class SessionProgressView: NSView {
             autoresizingMask = [.width, .height]
             parent.addSubview(self)
         }
+        parent.window?.makeFirstResponder(nil)
         symbol.image = NSImage(systemSymbolName: signingOut ? "rectangle.portrait.and.arrow.right" : "desktopcomputer",
                                accessibilityDescription: nil)
         heading.stringValue = title
