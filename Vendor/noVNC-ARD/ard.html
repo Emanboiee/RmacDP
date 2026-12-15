@@ -2082,7 +2082,11 @@
         // which would otherwise reset remote HID state and interrupt macros.
         window.__rmacdpSetLocalViewOnly = (viewOnly) => {
             if (!UI.rfb) return false;
-            UI.rfb.viewOnly = !!viewOnly;
+            const wantViewOnly = !!viewOnly;
+            if (!wantViewOnly && (UI.rfb._ardDisplaySwitch || UI.rfb.ardControlMode === 0)) {
+                return true;
+            }
+            UI.rfb.viewOnly = wantViewOnly;
             return true;
         };
 

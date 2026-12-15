@@ -16,7 +16,10 @@ if (process.argv[3] === '--prepare') {
     if (!authorized || process.stdin.readableEnded) process.exit(0);
 }
 
-const authToken = process.env.RMACDP_RELAY_TOKEN || null;
+const authToken = process.env.RMACDP_RELAY_TOKEN || '';
+if (!authToken) {
+    throw new Error('Missing RMACDP_RELAY_TOKEN');
+}
 
 const relay = await startRelay({
     listen: 0,

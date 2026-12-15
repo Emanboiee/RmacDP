@@ -3345,15 +3345,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
     }
 
-    private func readSavedPasswords() -> [String: String] {
-        guard let data = try? Data(contentsOf: Self.savedPasswordsURL),
+    private enum VaultReadResult {
+        case empty
+        case loaded([String: String])
+        case unreadable
+    }
+
+    private func readSavedPasswordsResult() -> VaultReadResult {
+        let url = Self.savedPasswordsURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .empty
+        }
+        guard let data = try? Data(contentsOf: url),
               let result = PasswordVault.open(data) else {
-            return [:]
+            return .unreadable
         }
         if result.migrated {
             writeSavedPasswords(result.passwords)
         }
-        return result.passwords
+        return .loaded(result.passwords)
+    }
+
+    private func readSavedPasswords() -> [String: String] {
+        switch readSavedPasswordsResult() {
+        case .loaded(let dict): return dict
+        case .empty, .unreadable: return [:]
+        }
+    }
+
+    private func backupUnreadableVaultIfNeeded() {
+        let url = Self.savedPasswordsURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let backup = url.deletingLastPathComponent()
+            .appendingPathComponent("passwords.unreadable-\(stamp).bak")
+        if (try? FileManager.default.copyItem(at: url, to: backup)) != nil {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+        }
     }
 
     private func writeSavedPasswords(_ dict: [String: String]) {
@@ -3378,7 +3406,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func savePassword(_ password: String, for accountName: String) {
         let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !password.isEmpty else { return }
-        var dict = readSavedPasswords()
+        var dict: [String: String]
+        switch readSavedPasswordsResult() {
+        case .loaded(let existing):
+            dict = existing
+        case .empty:
+            dict = [:]
+        case .unreadable:
+            backupUnreadableVaultIfNeeded()
+            dict = [:]
+        }
         dict[trimmed] = password
         writeSavedPasswords(dict)
     }
@@ -3386,7 +3423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func deletePassword(for accountName: String) {
         let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        var dict = readSavedPasswords()
+        guard case .loaded(var dict) = readSavedPasswordsResult() else { return }
         dict.removeValue(forKey: trimmed)
         writeSavedPasswords(dict)
     }

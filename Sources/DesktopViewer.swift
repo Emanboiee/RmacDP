@@ -514,14 +514,17 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         let input = Pipe()
         let output = Pipe()
         let errorOutput = Pipe()
-        let token: String = {
+        let token: String? = {
             var bytes = [UInt8](repeating: 0, count: 24)
-            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+                return nil
+            }
             return bytes.map { String(format: "%02x", $0) }.joined()
         }()
         private(set) var preparedPort: UInt16?
 
         func configure(port: UInt16, gated: Bool) throws {
+            guard let token, !token.isEmpty else { throw StartupError.failed }
             guard let node = DesktopViewer.findNodeExecutable() else { throw StartupError.missingRuntime }
             guard let script = Bundle.main.url(forResource: "viewer-relay", withExtension: "mjs") else {
                 throw StartupError.missingResources
