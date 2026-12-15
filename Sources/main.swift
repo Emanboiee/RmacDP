@@ -3856,10 +3856,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 let helperReady = FileManager.default.isExecutableFile(atPath: "/usr/local/libexec/rmacdp-logout")
                     && FileManager.default.fileExists(atPath: "/Library/Application Support/RmacDP/installed-\(userID)")
                 if helperReady {
+                    // Close the viewer first and let screensharingd finish
+                    // tearing down its virtual-display Space before triggering
+                    // session logout, avoiding a macOS SkyLight WindowServer
+                    // use-after-free in connWillDestroySpaceProc.
                     stopViewer(for: userID)
-                    requestNativeLogout(userID, username: username,
-                                        expected: fingerprint,
-                                        optIn: logsOutOnClose)
+                    let attemptID = pending.id
+                    let optIn = logsOutOnClose
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self,
+                              let attempt = self.logoutAttempts[userID],
+                              attempt.id == attemptID, !attempt.nativeStarted else { return }
+                        self.requestNativeLogout(userID, username: username,
+                                                 expected: fingerprint,
+                                                 optIn: optIn)
+                    }
                     return
                 }
                 viewer.requestLogoutShortcut { [weak self, weak viewer] delivered in

@@ -301,7 +301,6 @@ final class RemoteLogoutAgent {
             writeAck("\(nonce):err:Session or request changed before logout.")
             return
         }
-        onBeforeLogout?()
         var errorDict: NSDictionary?
         let script = preparedLogoutScript ?? Self.makeLogoutScript()
         if script?.executeAndReturnError(&errorDict) != nil {
@@ -339,18 +338,6 @@ if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
     var compileErr: NSDictionary?
     _ = prewarmed.compileAndReturnError(&compileErr)
     agent.preparedLogoutScript = prewarmed
-}
-agent.onBeforeLogout = {
-    // Ask regular user apps in this session to quit gracefully in parallel
-    // right as loginwindow starts logout, avoiding loginwindow's serial
-    // 1-second activation wait per app. Never force-terminates.
-    let selfPID = getpid()
-    for running in NSWorkspace.shared.runningApplications {
-        guard running.activationPolicy == .regular,
-              running.processIdentifier != selfPID,
-              running.bundleIdentifier != "com.apple.finder" else { continue }
-        _ = running.terminate()
-    }
 }
 agent.refreshReadiness(force: true)
 
