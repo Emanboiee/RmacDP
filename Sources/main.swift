@@ -3243,7 +3243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
 
         static func seal(_ dict: [String: String], machineID: String = machineUUID(), uid: uid_t = getuid()) -> Data? {
-            guard let plaintext = try? JSONEncoder().encode(dict) else { return nil }
+            guard !machineID.isEmpty,
+                  let plaintext = try? JSONEncoder().encode(dict) else { return nil }
             var saltBytes = [UInt8](repeating: 0, count: saltLength)
             guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
                 return nil
@@ -3262,6 +3263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         /// Decrypts a sealed vault, or falls back to decoding a legacy plaintext
         /// JSON file (returning `migrated = true` so the caller rewrites it encrypted).
         static func open(_ data: Data, machineID: String = machineUUID(), uid: uid_t = getuid()) -> (passwords: [String: String], migrated: Bool)? {
+            guard !machineID.isEmpty else { return nil }
             if data.starts(with: magic) {
                 let body = data.dropFirst(magic.count)
                 guard body.count > saltLength else { return nil }
@@ -3745,7 +3747,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let closing = Array(desktopViewers.keys)
         if !loggingOut || !logsOutOnClose {
             // Opt-out and safety paths close the viewers and keep every login.
-            for userID in closing { cancelLogoutTracking(for: userID) }
+            // Include attempts whose viewer already closed while their delayed
+            // helper request is still pending.
+            let cancelTracking = Set(desktopViewers.keys).union(logoutAttempts.keys)
+            for userID in cancelTracking { cancelLogoutTracking(for: userID) }
             for userID in closing { stopViewer(for: userID) }
             inputShield.resetAll()
             relay?.disconnectViewers()
@@ -4025,14 +4030,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                     // use-after-free in connWillDestroySpaceProc.
                     stopViewer(for: userID)
                     let attemptID = pending.id
-                    let optIn = logsOutOnClose
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                         guard let self,
                               let attempt = self.logoutAttempts[userID],
                               attempt.id == attemptID, !attempt.nativeStarted else { return }
+                        guard self.logsOutOnClose else {
+                            self.finishLogoutAttempt(userID,
+                                message: "Viewer for \(username) closed.")
+                            return
+                        }
                         self.requestNativeLogout(userID, username: username,
                                                  expected: fingerprint,
-                                                 optIn: optIn)
+                                                 optIn: self.logsOutOnClose)
                     }
                     return
                 }

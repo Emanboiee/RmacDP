@@ -222,6 +222,27 @@ test('safety disconnects keep every account signed in', () => {
                  /@objc private func disconnectViewer\(\) \{\s*disconnectViewers\(loggingOut: true\)/);
 });
 
+test('safety disconnect cancels pending logout attempts whose viewer already closed', () => {
+    const disconnect = swiftFunction(source, 'private func disconnectViewers(');
+    const start = disconnect.indexOf('if !loggingOut || !logsOutOnClose');
+    const end = disconnect.indexOf('} else {', start);
+    assert.ok(start !== -1 && end > start, 'missing opt-out/safety disconnect branch');
+    const branch = disconnect.slice(start, end);
+    assert.match(branch, /Set\(desktopViewers\.keys\)\.union\(logoutAttempts\.keys\)/);
+    assert.ok(branch.indexOf('.union(logoutAttempts.keys)') <
+              branch.indexOf('cancelLogoutTracking(for: userID)'),
+              'pending attempts must be cancelled before closing viewers');
+
+    const begin = swiftFunction(source, 'private func beginLogout(');
+    const delayedStart = begin.indexOf('DispatchQueue.main.asyncAfter(deadline: .now() + 1.5)');
+    const delayedEnd = begin.indexOf('viewer.requestLogoutShortcut', delayedStart);
+    assert.ok(delayedStart !== -1 && delayedEnd > delayedStart, 'missing delayed helper logout');
+    const delayed = begin.slice(delayedStart, delayedEnd);
+    assert.match(delayed, /guard self\.logsOutOnClose else/);
+    assert.match(delayed, /finishLogoutAttempt\(userID,/);
+    assert.match(delayed, /optIn: self\.logsOutOnClose/);
+});
+
 test('logout is deduped per account and cancelled by a reopen', () => {
     const begin = swiftFunction(source, 'private func beginLogout(');
     assert.match(begin, /guard logoutRequests\.begin\(userID\) else \{ return \.alreadyInFlight \}/);

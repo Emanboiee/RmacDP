@@ -59,7 +59,7 @@ Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shif
 
 ## Optional: Automatic logout helper
 
-Use this if the shortcut alone doesn’t reliably sign the second account out. The helper can request a normal logout. It can’t force apps to quit.
+Use this if the shortcut alone doesn’t reliably sign the second account out. The helper can request a normal logout. It asks regular apps to quit gracefully and force-closes stubborn apps after a short wait so logout doesn’t stall.
 
 1. Select the second account in the launcher. If you see **Logout Off**, click it to turn on automatic logout. Click **Set Up Logout** and approve the macOS administrator prompt. This installs a system helper and a background agent for that account.
 2. Sign in directly to the second account. Click **Check Permission** and allow System Events. If you chose **Later**, click **Finish Setup** in the menu bar. If access was denied, choose **Open Automation** and enable System Events under **RmacDP Logout Agent**.

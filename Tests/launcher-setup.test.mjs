@@ -227,6 +227,11 @@ precondition(PasswordVault.open(tampered, machineID: "MAC-UUID-A", uid: 501) == 
 let legacy = try! JSONEncoder().encode(secret)
 let migrated = PasswordVault.open(legacy, machineID: "MAC-UUID-A", uid: 501)!
 precondition(migrated.passwords == secret && migrated.migrated)
+
+// A failed hardware UUID lookup must never seal with an empty machine ID or
+// reopen a sealed vault using one.
+precondition(PasswordVault.seal(secret, machineID: "", uid: 501) == nil)
+precondition(PasswordVault.open(sealed, machineID: "", uid: 501) == nil)
 `;
     execFileSync('swift', ['-'], { input, encoding: 'utf8' });
 });

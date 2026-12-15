@@ -232,6 +232,7 @@ final class RemoteLogoutAgent {
     private let ackPath: String
     private let provenKey = "provenLogoutInstallation"
     private var lastNonce: String?
+    private var handlingRequest = false
     private(set) var lastReadiness: AutomationReadiness?
     private var lastReadinessCheck = Date.distantPast
     private let readinessInterval: TimeInterval = 10
@@ -292,6 +293,11 @@ final class RemoteLogoutAgent {
     }
 
     func poll() {
+        // App termination below runs a nested run loop, which can fire the
+        // timer and directory watcher again. Never re-enter a request in flight.
+        guard !handlingRequest else { return }
+        handlingRequest = true
+        defer { handlingRequest = false }
         guard uid != 0 else { return }
         refreshReadiness()
         var st = stat()
@@ -307,7 +313,6 @@ final class RemoteLogoutAgent {
         guard nonce != lastNonce else { return }
         let age = Date().timeIntervalSince1970 - epoch
         guard age <= 30, age >= 0 else { return }
-        lastNonce = nonce
 
         guard isOffConsole else {
             writeAck("\(nonce):err:Refused: this session is on the physical display.")
@@ -315,6 +320,9 @@ final class RemoteLogoutAgent {
         }
 
         guard writeAck("\(nonce):accepted") else { return }
+        // Only remember the nonce after the progress ack succeeds, or a
+        // transient write failure would drop the request permanently.
+        lastNonce = nonce
         // Never act on a request withdrawn or replaced during acknowledgement.
         guard isOffConsole,
               let current = try? String(contentsOfFile: requestPath, encoding: .utf8),
@@ -326,6 +334,23 @@ final class RemoteLogoutAgent {
             before()
             guard isOffConsole else {
                 writeAck("\(nonce):err:Refused: session moved to the physical display.")
+                return
+            }
+            // The preparation can take seconds. Re-check the request and its
+            // lifetime before sending logout, and leave the session alone if
+            // the helper withdrew it or the request aged out.
+            var currentStat = stat()
+            guard lstat(requestPath, &currentStat) == 0,
+                  (currentStat.st_mode & S_IFMT) == S_IFREG,
+                  currentStat.st_uid == 0,
+                  let currentRequest = try? String(contentsOfFile: requestPath, encoding: .utf8),
+                  currentRequest.trimmingCharacters(in: .whitespacesAndNewlines) == raw else {
+                writeAck("\(nonce):err:Session or request changed during logout preparation.")
+                return
+            }
+            let currentAge = Date().timeIntervalSince1970 - epoch
+            guard currentAge <= 30, currentAge >= 0 else {
+                writeAck("\(nonce):err:Logout request expired before logout could complete.")
                 return
             }
         }
@@ -388,22 +413,25 @@ func terminateUserAppsBeforeLogout() {
     }
     guard !targets.isEmpty else { return }
 
-    // Step 1: Ask every regular app to quit gracefully (up to 3.0s).
+    // Step 1: Ask every regular app to quit gracefully (up to 1.5s).
+    // Together with the forced wait and settle below (2.25s total), this
+    // stays inside rmacdp-logout's 28s acknowledgement window with the 25s
+    // AppleScript timeout in makeLogoutScript().
     for app in targets {
         _ = app.terminate()
     }
-    let gracefulDeadline = Date().addingTimeInterval(3.0)
+    let gracefulDeadline = Date().addingTimeInterval(1.5)
     while Date() < gracefulDeadline, targets.contains(where: { !$0.isTerminated }) {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
     }
 
-    // Step 2: Force-terminate any stubborn app that ignored quit (up to 1.5s).
+    // Step 2: Force-terminate any stubborn app that ignored quit (up to 0.5s).
     let stubborn = targets.filter { !$0.isTerminated }
     if !stubborn.isEmpty {
         for app in stubborn {
             _ = app.forceTerminate()
         }
-        let forceDeadline = Date().addingTimeInterval(1.5)
+        let forceDeadline = Date().addingTimeInterval(0.5)
         while Date() < forceDeadline, stubborn.contains(where: { !$0.isTerminated }) {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
         }

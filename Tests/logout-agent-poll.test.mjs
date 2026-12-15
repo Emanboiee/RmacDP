@@ -59,3 +59,87 @@ precondition(calls == 1 && result == "valid:err:denied\n")
         rmSync(dir, {recursive: true, force: true});
     }
 });
+
+test('poll is non-reentrant, retries a failed accepted ack, and rechecks the request after preparation', () => {
+    const src = readFileSync(new URL('../Sources/LogoutAgent/main.swift', import.meta.url), 'utf8');
+    const dir = mkdtempSync(join(tmpdir(), 'logout-poll-reentry-'));
+    const agent = src.slice(src.indexOf('final class RemoteLogoutAgent'), src.indexOf('let agent = RemoteLogoutAgent()'))
+        .replaceAll('/Library/Application Support/RmacDP/', './')
+        .replace('st.st_uid == 0', 'st.st_uid == getuid()')
+        .replace('currentStat.st_uid == 0', 'currentStat.st_uid == getuid()')
+        .replace(/private var isOffConsole: Bool \{[^]*?\n    \}/, 'private var isOffConsole: Bool { true }')
+        .replaceAll('NSAppleScript', 'FakeScript');
+    assert.ok(agent.includes('handlingRequest'));
+    try {
+        writeFileSync(join(dir, 'main.swift'), String.raw`
+import Foundation
+var scriptCalls = 0
+var nestedPolls = 0
+let uid = getuid()
+let ack = "acks/logout-ack-\(uid)"
+enum AutomationReadiness: String { case ready, denied, unknown }
+enum ReadinessReporter {
+    static func current() -> AutomationReadiness { .ready }
+    @discardableResult static func publish(_ readiness: AutomationReadiness) -> Bool { true }
+}
+struct FakeScript {
+    static let errorMessage = "error"
+    init?(source: String) { precondition(source.contains("timeout of 25 seconds")) }
+    func executeAndReturnError(_ error: inout NSDictionary?) -> Int? {
+        scriptCalls += 1
+        let value = try! String(contentsOfFile: ack, encoding: .utf8)
+        precondition(value == "retry:accepted\n")
+        error = ["error":"denied"]
+        return nil
+    }
+}
+${agent}
+let request = "logout-request-\(uid)"
+let worker = RemoteLogoutAgent()
+
+// Missing ack directory makes the accepted write fail. The nonce must not be
+// consumed, so a later poll can handle the same request after the write works.
+try "retry:\(Date().timeIntervalSince1970 - 1)".write(
+    toFile: request, atomically: true, encoding: .utf8)
+worker.poll()
+precondition(scriptCalls == 0, "failed accepted ack must not run script")
+precondition(!FileManager.default.fileExists(atPath: ack), "ack cannot exist before directory")
+try FileManager.default.createDirectory(atPath: "acks", withIntermediateDirectories: true)
+
+// A reentrant poll during preparation must return without running the script.
+worker.onBeforeLogout = {
+    if nestedPolls == 0 {
+        nestedPolls += 1
+        worker.poll()
+    }
+}
+worker.poll()
+precondition(nestedPolls == 1, "nested poll should be ignored")
+precondition(scriptCalls == 1, "retry should run script once")
+let deniedAck = try! String(contentsOfFile: ack, encoding: .utf8)
+precondition(deniedAck == "retry:err:denied\n", "unexpected denied ack: \(deniedAck)")
+
+// The handled nonce is remembered; repeating the same poll does nothing.
+worker.poll()
+precondition(scriptCalls == 1, "repeat poll must not rerun script")
+
+// A request replaced during onBeforeLogout must not run logout, even if its
+// contents and timestamp were valid when accepted.
+let reopened = RemoteLogoutAgent()
+try "changed:\(Date().timeIntervalSince1970 - 1)".write(
+    toFile: request, atomically: true, encoding: .utf8)
+reopened.onBeforeLogout = {
+    try! "replacement:\(Date().timeIntervalSince1970 - 1)".write(
+        toFile: request, atomically: true, encoding: .utf8)
+}
+reopened.poll()
+precondition(scriptCalls == 1, "a replaced request must not reach the logout script")
+let changedAck = try! String(contentsOfFile: ack, encoding: .utf8)
+precondition(changedAck == "changed:err:Session or request changed during logout preparation.\n",
+    "unexpected changed ack: \(changedAck)")
+`);
+        execFileSync('swift', ['main.swift'], {cwd: dir, timeout: 30000});
+    } finally {
+        rmSync(dir, {recursive: true, force: true});
+    }
+});
