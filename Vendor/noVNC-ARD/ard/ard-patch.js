@@ -189,6 +189,9 @@ RFB.prototype._negotiateProtocolVersion = function () {
             // A display change the server has not confirmed yet. Set while
             // the switch guard is armed, null otherwise.
             this._ardDisplaySwitch = null;
+            // Pause Video owns the local viewOnly gate while this is set:
+            // control-mode changes must not re-open input behind the pause.
+            this._ardPauseViewOnly = this._ardPauseViewOnly ?? false;
             this._ardDisplaySwitchTimeoutMs =
                 this._ardDisplaySwitchTimeoutMs ?? ardDisplaySwitchTimeoutMs;
             this._ardRemoteUser = '';
@@ -1677,7 +1680,11 @@ Object.defineProperty(RFB.prototype, 'ardControlMode', {
             return;
         }
         this._ardControlMode = mode;
-        this._viewOnly = (mode === 0);
+        // Pause Video owns viewOnly until it is released; a mode change must
+        // not re-open local input behind the pause.
+        if (!this._ardPauseViewOnly) {
+            this._viewOnly = (mode === 0);
+        }
         if (this._rfbConnectionState === 'connected' && this._rfbAppleARD) {
             this._ardServerControlMode = mode;
             RFB.messages.ardSetMode(this._sock, mode);

@@ -510,16 +510,92 @@ describe('JS window.__rmacdpSetLocalViewOnly', () => {
         return { setLocalViewOnly: window.__rmacdpSetLocalViewOnly, lookedUp };
     }
 
-    it('toggles only the local viewOnly gate and never sends ardSetMode', () => {
+    it('normal pause/resume toggles viewOnly cleanly and never sends ardSetMode', () => {
         const sent = [];
-        const rfb = { viewOnly: true, ardSetMode(...args) { sent.push(args); } };
+        const rfb = {
+            viewOnly: false,
+            ardControlMode: 1,
+            _ardDisplaySwitch: null,
+            ardSetMode(...args) { sent.push(args); },
+        };
         const { setLocalViewOnly, lookedUp } = loadLocalViewOnly(rfb);
-        assert.equal(setLocalViewOnly(false), true);
-        assert.equal(rfb.viewOnly, false);
+
         assert.equal(setLocalViewOnly(true), true);
+        assert.equal(rfb._ardPauseViewOnly, true);
         assert.equal(rfb.viewOnly, true);
+
+        assert.equal(setLocalViewOnly(false), true);
+        assert.equal(rfb._ardPauseViewOnly, false);
+        assert.equal(rfb.viewOnly, false);
+
         assert.deepEqual(sent, [], 'local pause must not change the remote control mode');
         assert.deepEqual(lookedUp, [], 'local pause must not toggle the shared setting');
+    });
+
+    it('keeps viewOnly on resume while a display switch or Observe mode owns the gate', () => {
+        for (const overrides of [
+            { _ardDisplaySwitch: { displayId: 2 } },
+            { ardControlMode: 0 },
+        ]) {
+            const rfb = {
+                viewOnly: true,
+                ardControlMode: 1,
+                _ardDisplaySwitch: null,
+                ...overrides,
+            };
+            const { setLocalViewOnly } = loadLocalViewOnly(rfb);
+
+            assert.equal(setLocalViewOnly(true), true);
+            assert.equal(setLocalViewOnly(false), true);
+            assert.equal(rfb._ardPauseViewOnly, false, JSON.stringify(overrides));
+            assert.equal(rfb.viewOnly, true, JSON.stringify(overrides));
+        }
+    });
+
+    function loadArdControlMode(overrides = {}) {
+        const sent = [];
+        const RFB = {
+            prototype: {},
+            messages: {
+                ardSetMode(s, mode) { sent.push(['ardSetMode', mode]); },
+            },
+        };
+        vm.runInContext(
+            extractPatchFunction(
+                "Object.defineProperty(RFB.prototype, 'ardControlMode'", '\n});'),
+            vm.createContext({ RFB, Log: { Warn() {} }, ardUpdateInfoPanel() {} }));
+        const rfb = Object.assign(Object.create(RFB.prototype), {
+            _ardControlMode: 0,
+            _viewOnly: true,
+            _ardDisplaySwitch: null,
+            _ardPauseViewOnly: true,
+            _rfbConnectionState: 'connected',
+            _rfbAppleARD: true,
+            _sock: { flush() {} },
+        }, overrides);
+        return { rfb, sent };
+    }
+
+    it('a control-mode change while paused cannot clear viewOnly', () => {
+        const { rfb, sent } = loadArdControlMode();
+
+        rfb.ardControlMode = 1;
+        assert.equal(rfb._ardControlMode, 1);
+        assert.equal(rfb._viewOnly, true, 'pause owns the local gate');
+        assert.deepEqual(sent, [['ardSetMode', 1]],
+            'the requested server mode still reaches screensharingd');
+
+        rfb.ardControlMode = 0;
+        assert.equal(rfb._viewOnly, true);
+    });
+
+    it('an unpaused control-mode change still drives viewOnly', () => {
+        const { rfb } = loadArdControlMode({ _ardPauseViewOnly: false });
+
+        rfb.ardControlMode = 1;
+        assert.equal(rfb._viewOnly, false);
+        rfb.ardControlMode = 0;
+        assert.equal(rfb._viewOnly, true);
     });
 
     it('reports failure without a connection instead of throwing', () => {

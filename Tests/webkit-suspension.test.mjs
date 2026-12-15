@@ -317,6 +317,35 @@ test('Pause/Resume Video changes only the local viewOnly gate', () => {
     assert.doesNotMatch(toggle, /ardSetMode/);
 });
 
+test('the page pause lock owns viewOnly across control-mode changes', () => {
+    const ardHtml = fs.readFileSync(path.join(root, 'Vendor/noVNC-ARD/ard.html'), 'utf8');
+    const ardPatch = fs.readFileSync(path.join(root, 'Vendor/noVNC-ARD/ard/ard-patch.js'), 'utf8');
+
+    // ardSetControlModeUI may change the mode while paused, but not the gate.
+    const modeUI = between(ardHtml, 'function ardSetControlModeUI(mode,',
+                           'function ardUpdateControlSettings()');
+    const modeUIGuard = modeUI.indexOf('if (!UI.rfb._ardPauseViewOnly)');
+    assert.notEqual(modeUIGuard, -1, 'the mode UI must respect the pause lock');
+    assert.ok(modeUIGuard < modeUI.indexOf('UI.rfb.viewOnly = (mode === 0)'),
+              'the pause lock must guard the viewOnly assignment');
+
+    // The local-only toggle owns the lock and never talks to the server.
+    const localOnly = between(ardHtml, 'window.__rmacdpSetLocalViewOnly = (viewOnly) => {',
+                              '//  Wrap UI.disconnect');
+    assert.match(localOnly, /UI\.rfb\._ardPauseViewOnly = pause/);
+    assert.match(localOnly,
+                 /UI\.rfb\._ardDisplaySwitch \|\| UI\.rfb\.ardControlMode === 0/);
+    assert.doesNotMatch(localOnly, /ardSetMode/);
+
+    // The public mode setter cannot re-open input behind the pause either.
+    const setter = between(ardPatch, "Object.defineProperty(RFB.prototype, 'ardControlMode'",
+                           '// ===== Public getter/setter: ardQualityPreset =====');
+    const setterGuard = setter.indexOf('if (!this._ardPauseViewOnly)');
+    assert.notEqual(setterGuard, -1, 'the ardControlMode setter must respect the pause lock');
+    assert.ok(setterGuard < setter.indexOf('this._viewOnly = (mode === 0)'),
+              'the pause lock must guard the viewOnly assignment');
+});
+
 test('foreground input forwarding is untouched and still connection-gated', () => {
     const single = between(viewerSource, 'func forwardForeignInput(_ jsonPayload: String)',
                            'func forwardForeignInputBatch');

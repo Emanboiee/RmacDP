@@ -1048,7 +1048,10 @@
             document.getElementById('noVNC_setting_exclusive_control').checked = (mode === 2);
             if (apply && UI.rfb && UI.rfb._rfbAppleARD) {
                 UI.rfb.ardControlMode = mode;
-                UI.rfb.viewOnly = (mode === 0);
+                // Pause Video owns the local viewOnly gate while locked.
+                if (!UI.rfb._ardPauseViewOnly) {
+                    UI.rfb.viewOnly = (mode === 0);
+                }
             }
             // Hide keyboard + extra keys buttons in Observe mode
             document.getElementById('noVNC_keyboard_button')
@@ -2080,13 +2083,21 @@
         // Local-only viewOnly toggle for Pause/Resume Video: blocks local
         // viewer clicks/keys without sending ardSetMode to screensharingd,
         // which would otherwise reset remote HID state and interrupt macros.
+        // _ardPauseViewOnly marks pause as the owner of the gate: while set,
+        // mode changes keep input blocked; on resume, a display switch or
+        // Observe mode keeps its own lock instead of being clobbered.
         window.__rmacdpSetLocalViewOnly = (viewOnly) => {
             if (!UI.rfb) return false;
-            const wantViewOnly = !!viewOnly;
-            if (!wantViewOnly && (UI.rfb._ardDisplaySwitch || UI.rfb.ardControlMode === 0)) {
+            const pause = !!viewOnly;
+            UI.rfb._ardPauseViewOnly = pause;
+            if (pause) {
+                UI.rfb.viewOnly = true;
                 return true;
             }
-            UI.rfb.viewOnly = wantViewOnly;
+            if (UI.rfb._ardDisplaySwitch || UI.rfb.ardControlMode === 0) {
+                return true;
+            }
+            UI.rfb.viewOnly = false;
             return true;
         };
 
