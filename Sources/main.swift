@@ -2796,6 +2796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
         fitExperimentalWindowHeight()
         refreshSetupStatus()
+        prewarmAccountCheckIfNeeded()
 #endif
         if let visible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
             let size = window.frame.size
@@ -3295,6 +3296,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         fitExperimentalWindowHeight()
     }
 
+    private var prewarmAccountTask: Task<Void, Never>?
+
+    private func prewarmAccountCheckIfNeeded() {
+        prewarmAccountTask?.cancel()
+        guard desktopViewers.isEmpty, !openingViewer, probe == nil else { return }
+        let name = username
+        guard !name.isEmpty,
+              name.caseInsensitiveCompare(NSUserName()) != .orderedSame,
+              let user = getpwnam(name),
+              user.pointee.pw_uid != getuid() else { return }
+        let userID = user.pointee.pw_uid
+        prewarmAccountTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            _ = await self.fixedResolutionProblem(username: name, userID: userID)
+        }
+    }
+
     private func fitExperimentalWindowHeight() {
         guard !isOffConsole, let content = launcherContent else { return }
         content.layoutSubtreeIfNeeded()
@@ -3340,6 +3358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 #if RMACDP_EXPERIMENTAL
             self.loadSavedPassword(for: self.username)
             self.refreshLogoutSetup()
+            self.prewarmAccountCheckIfNeeded()
 #endif
         }
     }
@@ -3831,6 +3850,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 logoutAttempts[userID]?.fingerprint = fingerprint
                 status.stringValue = "Logging \(username) out…"
                 refreshSignOut()
+                // Prefer the dedicated logout helper + agent when installed for
+                // this account: it triggers kAEReallyLogOut (no 60-second dialog)
+                // and parallel graceful app quit (~4-5s vs ~65s for RFB ⌥⇧⌘Q).
+                let helperReady = FileManager.default.isExecutableFile(atPath: "/usr/local/libexec/rmacdp-logout")
+                    && FileManager.default.fileExists(atPath: "/Library/Application Support/RmacDP/installed-\(userID)")
+                if helperReady {
+                    stopViewer(for: userID)
+                    requestNativeLogout(userID, username: username,
+                                        expected: fingerprint,
+                                        optIn: logsOutOnClose)
+                    return
+                }
                 viewer.requestLogoutShortcut { [weak self, weak viewer] delivered in
                     guard let self, let viewer,
                           let attempt = self.logoutAttempts[userID],
@@ -4558,7 +4589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let loginwindowLog = needsLoginwindowLog
             ? loginwindowLogOutput(since: Self.fixedResolutionLogWindow,
                 username: username, userID: userID, consoleOwner: consoleOwner,
-                whoOutput: who?.output, fastWindow: "5m")
+                whoOutput: who?.output, fastWindow: "1h")
             : nil
         let target = FixedResolutionGuard.accountSession(
             whoStatus: who?.status,
