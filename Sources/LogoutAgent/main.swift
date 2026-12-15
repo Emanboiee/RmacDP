@@ -230,6 +230,7 @@ final class RemoteLogoutAgent {
     private let uid = getuid()
     private let requestPath: String
     private let ackPath: String
+    private let provenKey = "provenLogoutInstallation"
     private var lastNonce: String?
     private(set) var lastReadiness: AutomationReadiness?
     private var lastReadinessCheck = Date.distantPast
@@ -245,6 +246,14 @@ final class RemoteLogoutAgent {
         return (session["kCGSSessionOnConsoleKey"] as? Bool) == false
     }
 
+    private func currentInstallationID() -> String? {
+        let path = "/Library/Application Support/RmacDP/installed-\(uid)"
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_uid == 0,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o022 == 0 else { return nil }
+        return "\(info.st_ino)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)"
+    }
+
     /// Rechecks Automation permission without prompting. The value is written
     /// only when it changes, so granting access in System Settings while this
     /// agent runs is reflected without churn.
@@ -252,7 +261,12 @@ final class RemoteLogoutAgent {
         let now = Date()
         guard force || now.timeIntervalSince(lastReadinessCheck) >= readinessInterval else { return }
         lastReadinessCheck = now
-        let readiness = ReadinessReporter.current()
+        var readiness = ReadinessReporter.current()
+        if readiness == .unknown,
+           let currentInstall = currentInstallationID(),
+           UserDefaults.standard.string(forKey: provenKey) == currentInstall {
+            readiness = .ready
+        }
         guard readiness != lastReadiness else { return }
         if ReadinessReporter.publish(readiness) {
             lastReadiness = readiness
@@ -304,6 +318,9 @@ final class RemoteLogoutAgent {
         var errorDict: NSDictionary?
         let script = preparedLogoutScript ?? Self.makeLogoutScript()
         if script?.executeAndReturnError(&errorDict) != nil {
+            if let currentInstall = currentInstallationID() {
+                UserDefaults.standard.set(currentInstall, forKey: provenKey)
+            }
             ReadinessReporter.publish(.ready)
             lastReadiness = .ready
             writeAck("\(nonce):ok")

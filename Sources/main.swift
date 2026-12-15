@@ -681,7 +681,7 @@ enum LogoutSetup {
         case .repair: return "The logout helper or its agent is missing. Run setup to repair it."
         case .permission: return "Sign in directly to the second account. Choose Check Permission when prompted or click Finish Setup in the menu bar. Allow System Events, then save your work and log out from the Apple menu."
         case .denied: return "In the second account, click Finish Setup in the menu bar. Choose Open Automation and enable System Events under RmacDP Logout Agent."
-        case .ready: return "The agent last verified System Events permission for this account. macOS may still ask apps to save changes during logout."
+        case .ready: return "Automatic logout is ready for this account. macOS may still ask apps to save changes during logout."
         }
     }
     static func classify(installed: Bool, files: Bool, permission: String?) -> Self {
@@ -698,6 +698,27 @@ enum LogoutSetup {
         return lstat(path, &st) == 0 && st.st_uid == owner && st.st_mode & S_IFMT == S_IFREG
             && st.st_mode & 0o022 == 0
     }
+    private static let provenKey = "provenLogoutInstallations"
+    static func installationID(for uid: uid_t) -> String? {
+        let marker = support + "/installed-\(uid)"
+        var st = stat()
+        guard lstat(marker, &st) == 0, st.st_uid == 0,
+              st.st_mode & S_IFMT == S_IFREG, st.st_mode & 0o022 == 0 else { return nil }
+        return "\(st.st_ino)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
+    }
+    static func recordProvenLogout(uid: uid_t) {
+        guard let id = installationID(for: uid) else { return }
+        var map = UserDefaults.standard.dictionary(forKey: provenKey) as? [String: String] ?? [:]
+        map["\(uid)"] = id
+        UserDefaults.standard.set(map, forKey: provenKey)
+    }
+    static func hasProvenLogout(uid: uid_t) -> Bool {
+        guard let id = installationID(for: uid),
+              let map = UserDefaults.standard.dictionary(forKey: provenKey) as? [String: String] else {
+            return false
+        }
+        return map["\(uid)"] == id
+    }
     static func inspect(_ name: String) -> Self {
         guard LogoutGuard.isPlainShortName(name), let uid = getpwnam(name)?.pointee.pw_uid,
               uid >= 501, uid != getuid() else { return .invalid }
@@ -712,6 +733,9 @@ enum LogoutSetup {
            let installed = try? FileManager.default.attributesOfItem(atPath: marker)[.modificationDate] as? Date,
            Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + 1) >= installed {
             permission = try? String(contentsOfFile: record, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if (permission == nil || permission == "unknown"), hasProvenLogout(uid: uid) {
+            permission = "ready"
         }
         return classify(installed: regular(marker, owner: 0), files: files, permission: permission)
     }
@@ -4103,6 +4127,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                         status: process.terminationStatus, detail: detail)
                     switch outcome {
                     case .requested:
+                        LogoutSetup.recordProvenLogout(uid: userID)
+                        self.refreshLogoutSetup()
                         self.status.stringValue = LogoutCoordinator.nativeMessage(
                             outcome, username: username)
                         self.watchLogoutCompletion(for: userID, username: username,
