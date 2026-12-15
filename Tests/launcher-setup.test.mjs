@@ -111,3 +111,37 @@ Harness().run()
 `;
     execFileSync('swift',['-'],{input,encoding:'utf8'});
 });
+
+test('password vault encrypts at rest, rejects wrong machine/uid/tampering, and migrates legacy plaintext', () => {
+    const vault = between(main, '// BEGIN password-vault', '// END password-vault');
+    const input = `
+import Foundation
+import CryptoKit
+import IOKit
+import Security
+${vault}
+let secret = ["macro": "s3cr3t-pass-!@#"]
+let sealed = PasswordVault.seal(secret, machineID: "MAC-UUID-A", uid: 501)!
+let text = String(decoding: sealed, as: UTF8.self)
+precondition(!text.contains("s3cr3t-pass-!@#"), "plaintext leaked into ciphertext")
+precondition(!text.contains("macro"), "account name leaked into ciphertext")
+
+let opened = PasswordVault.open(sealed, machineID: "MAC-UUID-A", uid: 501)!
+precondition(opened.passwords == secret && !opened.migrated)
+
+// Wrong machine or wrong user cannot decrypt.
+precondition(PasswordVault.open(sealed, machineID: "MAC-UUID-B", uid: 501) == nil)
+precondition(PasswordVault.open(sealed, machineID: "MAC-UUID-A", uid: 502) == nil)
+
+// Tampering fails authentication tag.
+var tampered = sealed
+tampered[tampered.count - 1] ^= 0xff
+precondition(PasswordVault.open(tampered, machineID: "MAC-UUID-A", uid: 501) == nil)
+
+// Legacy plaintext JSON still opens and flags migration.
+let legacy = try! JSONEncoder().encode(secret)
+let migrated = PasswordVault.open(legacy, machineID: "MAC-UUID-A", uid: 501)!
+precondition(migrated.passwords == secret && migrated.migrated)
+`;
+    execFileSync('swift', ['-'], { input, encoding: 'utf8' });
+});

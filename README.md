@@ -54,7 +54,7 @@ Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shif
 - **Connecting** shows the account and current step. Cancel stops the connection attempt. During sign-out, **Hide** returns to the launcher while RmacDP continues checking whether logout finished.
 - **Always-on control:** You can click and type in the viewer window as soon as it connects.
 - **Pause Video:** Stops video updates to save CPU/GPU while macro inputs keep running in the background. Pausing also switches the viewer to view-only so accidental clicks don't hit the remote screen; clicking **Resume Video** restores control.
-- **Saved password:** Your second account's password is saved locally in `~/Library/Application Support/RmacDP Experimental/passwords.json` (`0600`, no Keychain popups). Viewing or unlocking the password field requires Touch ID or your macOS login password.
+- **Saved password:** Your second account's password is encrypted at rest with AES-256-GCM (bound to your Mac and user account, `0600`, no Keychain popups) in `~/Library/Application Support/RmacDP Experimental/passwords.json`. Viewing or unlocking the password field requires Touch ID or your macOS login password.
 - **Disconnect Viewers** (`⌘⇧D`): Closes the viewers. With **Log the account out when the viewer closes** enabled, RmacDP requests a normal macOS logout and checks whether it finished. Unsaved work or a confirmation dialog can delay logout.
 
 ## Optional: Automatic logout helper

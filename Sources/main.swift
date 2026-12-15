@@ -2,7 +2,10 @@ import AppKit
 import Network
 import SystemConfiguration
 #if RMACDP_EXPERIMENTAL
+import CryptoKit
+import IOKit
 import LocalAuthentication
+import Security
 #endif
 
 // BEGIN display-guard-core
@@ -3189,6 +3192,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             .appendingPathComponent("passwords.json")
     }
 
+    // BEGIN password-vault
+    /// Encrypts saved account passwords at rest with AES-256-GCM using a key
+    /// derived via HKDF-SHA256 from this Mac's hardware UUID, the current user's
+    /// UID, and a random per-write salt embedded in the file header.
+    enum PasswordVault {
+        private static let magic = Data("RMACDP-ENC-V1\n".utf8)
+        private static let saltLength = 32
+        private static let info = Data("local.rmacdp.password-store.v1".utf8)
+
+        static func machineUUID() -> String {
+            let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+            guard service != 0 else { return "" }
+            defer { IOObjectRelease(service) }
+            guard let prop = IORegistryEntryCreateCFProperty(
+                service, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0
+            )?.takeRetainedValue() as? String else {
+                return ""
+            }
+            return prop
+        }
+
+        static func deriveKey(machineID: String, uid: uid_t, salt: Data) -> SymmetricKey {
+            let ikm = SymmetricKey(data: Data("\(machineID):\(uid):rmacdp".utf8))
+            return HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: ikm,
+                salt: salt,
+                info: info,
+                outputByteCount: 32
+            )
+        }
+
+        static func seal(_ dict: [String: String], machineID: String = machineUUID(), uid: uid_t = getuid()) -> Data? {
+            guard let plaintext = try? JSONEncoder().encode(dict) else { return nil }
+            var saltBytes = [UInt8](repeating: 0, count: saltLength)
+            guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
+                return nil
+            }
+            let salt = Data(saltBytes)
+            let key = deriveKey(machineID: machineID, uid: uid, salt: salt)
+            guard let box = try? AES.GCM.seal(plaintext, using: key),
+                  let combined = box.combined else { return nil }
+            var out = Data()
+            out.append(magic)
+            out.append(salt)
+            out.append(combined)
+            return out
+        }
+
+        /// Decrypts a sealed vault, or falls back to decoding a legacy plaintext
+        /// JSON file (returning `migrated = true` so the caller rewrites it encrypted).
+        static func open(_ data: Data, machineID: String = machineUUID(), uid: uid_t = getuid()) -> (passwords: [String: String], migrated: Bool)? {
+            if data.starts(with: magic) {
+                let body = data.dropFirst(magic.count)
+                guard body.count > saltLength else { return nil }
+                let salt = Data(body.prefix(saltLength))
+                let combined = Data(body.dropFirst(saltLength))
+                let key = deriveKey(machineID: machineID, uid: uid, salt: salt)
+                guard let box = try? AES.GCM.SealedBox(combined: combined),
+                      let plaintext = try? AES.GCM.open(box, using: key),
+                      let dict = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
+                    return nil
+                }
+                return (dict, false)
+            }
+            if let legacy = try? JSONDecoder().decode([String: String].self, from: data) {
+                return (legacy, true)
+            }
+            return nil
+        }
+    }
+    // END password-vault
+
     private var currentPassword: String {
         passwordVisible ? visiblePasswordField.stringValue : passwordField.stringValue
     }
@@ -3272,17 +3347,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func readSavedPasswords() -> [String: String] {
         guard let data = try? Data(contentsOf: Self.savedPasswordsURL),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+              let result = PasswordVault.open(data) else {
             return [:]
         }
-        return dict
+        if result.migrated {
+            writeSavedPasswords(result.passwords)
+        }
+        return result.passwords
     }
 
     private func writeSavedPasswords(_ dict: [String: String]) {
         let url = Self.savedPasswordsURL
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard let data = try? JSONEncoder().encode(dict) else { return }
+        guard let data = PasswordVault.seal(dict) else { return }
         try? data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
