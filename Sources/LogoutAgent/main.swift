@@ -22,28 +22,36 @@ enum AutomationReadiness: String {
 /// "not allowed yet" from "agent not installed" without asking for a password.
 enum ReadinessReporter {
     static let directory = "/Library/Application Support/RmacDP/acks"
+    private static let loginwindowBundleID = "com.apple.loginwindow"
     private static let systemEventsBundleID = "com.apple.systemevents"
 
     static func path(for uid: uid_t = getuid()) -> String {
         "\(directory)/readiness-\(uid)"
     }
 
-    /// Nonprompting Automation check: noErr is ready, -1743 is denied, and
-    /// everything else (undecided -1744, System Events not running, unknown
-    /// errors) stays unknown.
+    /// Nonprompting Automation check against loginwindow (primary fast logout
+    /// target, always running in Aqua) and System Events (fallback).
     static func current() -> AutomationReadiness {
-        var address = AEAddressDesc()
-        let bundleID = Array(systemEventsBundleID.utf8)
-        let created = bundleID.withUnsafeBytes { bytes in
-            AECreateDesc(DescType(typeApplicationBundleID), bytes.baseAddress,
-                         bytes.count, &address)
+        func probe(_ targetBundleID: String) -> OSStatus {
+            var address = AEAddressDesc()
+            let bundleID = Array(targetBundleID.utf8)
+            let created = bundleID.withUnsafeBytes { bytes in
+                AECreateDesc(DescType(typeApplicationBundleID), bytes.baseAddress,
+                             bytes.count, &address)
+            }
+            guard created == noErr else { return OSStatus(created) }
+            defer { AEDisposeDesc(&address) }
+            return AEDeterminePermissionToAutomateTarget(
+                &address, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)
         }
-        guard created == noErr else { return .unknown }
-        defer { AEDisposeDesc(&address) }
-        let status = AEDeterminePermissionToAutomateTarget(
-            &address, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)
-        if status == noErr { return .ready }
-        if status == OSStatus(errAEEventNotPermitted) { return .denied }
+        let lw = probe(loginwindowBundleID)
+        if lw == noErr { return .ready }
+        let se = probe(systemEventsBundleID)
+        if se == noErr { return .ready }
+        if se == OSStatus(errAEEventNotPermitted)
+            || (lw == OSStatus(errAEEventNotPermitted) && se == OSStatus(procNotFound)) {
+            return .denied
+        }
         return .unknown
     }
 
@@ -297,6 +305,8 @@ final class RemoteLogoutAgent {
         var errorDict: NSDictionary?
         let script = preparedLogoutScript ?? Self.makeLogoutScript()
         if script?.executeAndReturnError(&errorDict) != nil {
+            ReadinessReporter.publish(.ready)
+            lastReadiness = .ready
             writeAck("\(nonce):ok")
         } else {
             let msg = (errorDict?[NSAppleScript.errorMessage] as? String)
