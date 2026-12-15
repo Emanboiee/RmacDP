@@ -735,7 +735,7 @@ test('the viewer rechecks right before loading and fails through abort', () => {
 });
 
 test('the username lock is injected with the target and console account', () => {
-    const init = functionSlice(viewerSource, 'init(username: String, password: String? = nil)');
+    const init = functionSlice(viewerSource, 'init(username: String, password: String? = nil, relay: Relay? = nil)');
     assert.match(init, /FixedResolutionLock\.script\(username: username,[\s\S]*?consoleUserName: NSUserName\(\)\)/);
 });
 

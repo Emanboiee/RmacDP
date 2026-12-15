@@ -340,7 +340,7 @@ struct FixedResolutionGuard: Equatable {
             ? .currentUserOnConsole : .currentUserNotOnConsole
     }
 
-    /// Classifies `ps -axo uid=,comm=`. Only a complete, parseable table that
+    /// Classifies UID and command name (or full command path). Only a complete, parseable table that
     /// holds exactly the current user's loginwindow and no loginwindow for
     /// the target is positive evidence. Anything malformed is invalid.
     static func loginwindowTable(_ output: String?, currentUserID: uid_t,
@@ -360,7 +360,7 @@ struct FixedResolutionGuard: Equatable {
             }
             let comm = String(parts[1]).trimmingCharacters(in: .whitespaces)
             guard !comm.isEmpty else { return .invalid }
-            guard comm.split(separator: "/").last.map(String.init) == "loginwindow" else {
+            guard comm == "loginwindow" || comm.hasSuffix("/loginwindow") else {
                 continue
             }
             if uid == targetUserID { sawTarget = true }
@@ -2218,6 +2218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private lazy var disconnect = NSButton(title: "Disconnect Viewers", target: self, action: #selector(disconnectViewer))
     private var activeConnections = 0
     private var openingViewer = false
+    private var preparingViewer: DesktopViewer?
 #if RMACDP_EXPERIMENTAL
     private let sessionProgress = SessionProgressView()
     private var connectionTicket = UUID()
@@ -2240,6 +2241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private func endConnecting() {
+        preparingViewer?.stop()
+        preparingViewer = nil
         connectingUID = nil
         openingViewer = false
         sessionProgress.hide()
@@ -4231,6 +4234,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
 #if RMACDP_EXPERIMENTAL
+        preparingViewer?.stop()
+        preparingViewer = nil
         terminationTimer?.invalidate()
         terminationTimer = nil
         for timer in logoutCompletionTimers.values { timer.invalidate() }
@@ -4371,7 +4376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
         if event.contains(.critical) {
-            guard !desktopViewers.isEmpty || probe != nil || activeConnections > 0 else { return }
+            guard !desktopViewers.isEmpty || preparingViewer != nil || probe != nil || activeConnections > 0 else { return }
             disconnectViewers(loggingOut: false)
             status.stringValue = "Disconnected all viewers because memory pressure is critical."
             return
@@ -4530,9 +4535,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             Self.runReadOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
         }.value
         async let processTableTask = Task.detached(priority: .userInitiated) {
-            Self.runReadOnlyCommand("/bin/ps", ["-axo", "uid=,comm="])
+            // Only the executable name is needed. Keep every UID, including
+            // other users' loginwindows, without materializing full paths.
+            Self.runReadOnlyCommand("/bin/ps", ["-axo", "uid=,ucomm="])
         }.value
-        let (who, domain, processTable) = await (whoTask, domainTask, processTableTask)
+        let (who, domain, tableResult) = await (whoTask, domainTask, processTableTask)
+        let processTable = tableResult?.status == 0 ? tableResult : nil
         let consoleEntries = consoleSessionEntries()
         let consoleOwner = consoleDeviceOwnerUID()
         let domainState = domain.map {
@@ -4580,6 +4588,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func openViewer(username: String) {
         guard let port, probe == nil, !openingViewer else { return }
+#if RMACDP_EXPERIMENTAL
+        status.toolTip = nil
+        let timing = SignInTiming()
+#endif
         guard let user = getpwnam(username), user.pointee.pw_uid != getuid() else {
             status.stringValue = "Enter the short name of a different macOS account."
             return
@@ -4632,8 +4644,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 return
             }
             pendingDisplayConfiguration = requestedDisplays
+            timing.mark(.account)
             connecting(userID, username, "Checking Screen Sharing…")
             startProbe()
+            // The probe callbacks run on the main queue. Prepare one hidden
+            // viewer before yielding, without assigning credentials or loading a page.
+            do {
+                preparingViewer = try DesktopViewer.prepare(username: username, relayPort: port.rawValue,
+                                                            timing: timing)
+            } catch {
+                let pending = probe
+                probe = nil
+                pending?.cancel()
+                endConnecting()
+                status.stringValue = error.localizedDescription
+            }
         }
 #else
         startProbe()
@@ -4678,6 +4703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // whatever the pickers say now.
         let displayConfiguration = pendingDisplayConfiguration
         pendingDisplayConfiguration = []
+        preparingViewer?.timing?.mark(.probe)
 #endif
         guard available else {
 #if RMACDP_EXPERIMENTAL
@@ -4687,8 +4713,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return
         }
 #if RMACDP_EXPERIMENTAL
-        // Final recheck immediately before the viewer loads: the probe can
-        // take seconds, so the console owner or the target's login may have
+        // Recheck before releasing the relay. The viewer also checks at page load.
+        // The probe can take seconds, so the console owner or the target's login may have
         // changed. A refusal opens nothing and never logs anyone out.
         let ticket = connectionTicket
         connecting(userID, username, "Screen Sharing answered. Preparing the desktop…")
@@ -4701,6 +4727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 status.stringValue = problem
                 return
             }
+            preparingViewer?.timing?.mark(.recheck)
             startViewer()
         }
 #else
@@ -4712,11 +4739,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             updateConnectButton()
             status.stringValue = "Opening the embedded viewer…"
 #if RMACDP_EXPERIMENTAL
+            guard let viewer = preparingViewer else {
+                endConnecting()
+                status.stringValue = "Viewer preparation was interrupted. Try connecting again."
+                return
+            }
+            preparingViewer = nil
+            let timing = viewer.timing
             let enteredPassword = self.username == username ? currentPassword : ""
             if !enteredPassword.isEmpty {
                 savePassword(enteredPassword, for: username)
             }
-            let viewer = DesktopViewer(username: username, password: enteredPassword.isEmpty ? nil : enteredPassword)
+            viewer.installCredentials(username: username, password: enteredPassword)
             viewer.preferThousands = preferThousandsBox.state == .on
             viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
 #else
@@ -4739,6 +4773,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             viewer.onFirstPicture = { [weak self, weak viewer] in
                 guard let self, let viewer, self.desktopViewers[userID] === viewer else { return }
                 self.status.stringValue = "Desktop connected · \(username)"
+                if let timing { self.status.toolTip = "Milliseconds from Connect\n" + timing.summary }
+                viewer.onFirstPicture = nil
             }
 #endif
             monitorBuiltInDisplay()

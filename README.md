@@ -21,6 +21,10 @@ The new build runs on Apple silicon with macOS 13.5 or later. It includes Node.j
 
 macOS controls permission prompts. Setup never logs you out or installs the logout helper without confirmation. If you used the earlier build, quit it before starting this one. Finish any remote work first since quitting can log out the other account.
 
+### Sign-in timing
+
+After the first picture appears, hover over the launcher's connection status to see elapsed milliseconds from **Connect**. The same timing line appears in Console under subsystem `local.rmacdp.app`, category `viewer`. The milestones overlap, so read `picture` for the total. The gap from `pageLoad` to `connected` includes the viewer loading, any credential prompt and macOS session startup. No passwords, account names or desktop content appear in the timing line.
+
 ## Build from source
 
 Install the Xcode Command Line Tools with `xcode-select --install`, then run:
@@ -60,7 +64,7 @@ Use this if the shortcut alone doesn’t reliably sign the second account out. T
 1. Select the second account in the launcher. If you see **Logout Off**, click it to turn on automatic logout. Click **Set Up Logout** and approve the macOS administrator prompt. This installs a system helper and a background agent for that account.
 2. Sign in directly to the second account. Click **Check Permission** and allow System Events. If you chose **Later**, click **Finish Setup** in the menu bar. If access was denied, choose **Open Automation** and enable System Events under **RmacDP Logout Agent**.
 3. Save your work, log out of the second account and return to the launcher. **Logout Ready** means the agent last reported permission. **Check Logout** means it hasn’t been verified. **Allow Logout** means access was denied.
-4. Use **Repair Setup** if files are missing. The viewer and agent have separate identities, so updating the viewer alone leaves the installed agent in place.
+4. Use **Repair Setup** if files are missing or to install a newer logout agent. Updating the viewer alone leaves the installed agent in place. All configured accounts share the agent. If setup names an account that still has the old agent loaded, save its work, sign out of that account (switching users is insufficient), then retry setup. The new agent starts at the next sign-in. Check permission again if macOS asks.
 
 For a manual install from the source folder, replace `SHORT_NAME` below with the second account’s short name and follow steps 2 and 3.
 

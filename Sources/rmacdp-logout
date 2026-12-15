@@ -402,7 +402,7 @@ while :; do
             ;;
     esac
 
-    sleep 0.2
+    sleep 0.05
     now=$(date +%s)
     elapsed=$((now - start))
 done

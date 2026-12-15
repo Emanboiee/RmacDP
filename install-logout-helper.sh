@@ -171,6 +171,53 @@ rmacdp_launch_agent_plist() {
 </plist>
 PLIST
 }
+# A loaded job can retain launch constraints for the previous executable,
+# even when its process has exited. Never restart or unload another user's job.
+rmacdp_job_absent() {
+    if /bin/launchctl print "gui/$1/$rmacdp_launch_agent_label" >/dev/null 2>&1; then
+        return 1
+    else
+        case $? in
+            112|113) return 0 ;; # No GUI domain or no such service.
+            *) return 2 ;;
+        esac
+    fi
+}
+
+rmacdp_require_idle() {
+    if rmacdp_job_absent "$1"; then
+        return 0
+    else
+        case $? in
+            1) die "Save work and sign out of $(id -un "$1" 2>/dev/null || echo "UID $1") before updating the shared logout agent. Then retry setup." ;;
+            *) die "Could not check the logout agent for UID $1. Retry setup after signing out of that account." ;;
+        esac
+    fi
+}
+
+rmacdp_check_replacement() {
+    [ -e "$rmacdp_agent_bundle" ] || return 0
+    rmacdp_require_idle "$target_uid"
+    # All configured accounts share one executable.
+    for marker in "$request_dir"/installed-*; do
+        [ -f "$marker" ] && [ ! -L "$marker" ] || continue
+        account_uid=${marker##*-}
+        case "$account_uid" in ''|*[!0-9]*|"$target_uid") continue ;; esac
+        rmacdp_require_idle "$account_uid"
+    done
+}
+
+rmacdp_agent_current() {
+    [ -f "$rmacdp_agent_path" ] && cmp -s "$app_executable" "$rmacdp_agent_path" &&
+        /usr/bin/codesign --verify --deep --strict "$rmacdp_agent_bundle"
+}
+
+rmacdp_keep_marker() {
+    [ "$agent_changed" = false ] && [ -f "$installed_marker" ] &&
+        [ "$(stat -f '%u:%Lp' "$installed_marker")" = "0:644" ] &&
+        [ "$(cat "$installed_marker")" = "$target_uid" ] &&
+        ! rmacdp_job_absent "$target_uid"
+}
 # END logout-installer-core
 
 usage() {
@@ -226,6 +273,33 @@ if [ "$mode" = 'agent' ]; then
         *'
 '*) die 'The logout agent app path must be one line.' ;;
     esac
+    target_uid=$(id -u "$target_name" 2>/dev/null) || die "Unknown account: $target_name"
+    [ "$target_uid" -ne 0 ] || die 'Refusing to install a logout agent for root.'
+    target_home=$(/usr/bin/dscl . -read "/Users/$target_name" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2 }')
+    [ -n "$target_home" ] || die "Cannot read the home directory for $target_name."
+    case "$target_home" in
+        /?*) ;;
+        *) die "Home directory for $target_name is not absolute: $target_home" ;;
+    esac
+    [ "$target_home" != '/' ] || die "Refusing to use / as the home directory for $target_name."
+    [ -d "$target_home" ] && [ ! -L "$target_home" ] || die "Home directory for $target_name is missing or unsafe: $target_home"
+    home_owner=$(stat -f '%u' "$target_home" 2>/dev/null) || die "Cannot read the owner of $target_home."
+    [ "$home_owner" = "$target_uid" ] || die "$target_home is not owned by $target_name."
+
+    [ -d "$app_path" ] && [ ! -L "$app_path" ] || die "Not a safe app bundle: $app_path"
+    app_info=$app_path/Contents/Info.plist
+    [ -f "$app_info" ] && [ ! -L "$app_info" ] || die "Missing Info.plist: $app_info"
+    bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_info" 2>/dev/null) || die "Cannot read CFBundleIdentifier from $app_info."
+    [ "$bundle_id" = 'local.rmacdp.logout-agent' ] || die "Not RmacDP Logout Agent: $app_path has bundle id $bundle_id."
+    executable_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_info" 2>/dev/null) || die "Cannot read CFBundleExecutable from $app_info."
+    rmacdp_is_plain_file_name "$executable_name" || die "Unsafe CFBundleExecutable: $executable_name"
+    [ "$executable_name" = 'RmacDP Logout Agent' ] || die 'Unexpected agent executable.'
+    app_executable=$app_path/Contents/MacOS/$executable_name
+    [ -f "$app_executable" ] && [ ! -L "$app_executable" ] && [ -x "$app_executable" ] || die "Missing executable: $app_executable"
+    /usr/bin/codesign --verify --deep --strict "$app_path" >/dev/null 2>&1 || die "The logout agent app signature did not verify: $app_path"
+
+    # Refuse busy upgrades before changing the helper or sudoers.
+    if ! rmacdp_agent_current; then rmacdp_check_replacement; fi
 fi
 
 [ -f "$helper_source" ] && [ ! -L "$helper_source" ] || die "Missing or unsafe helper source: $helper_source"
@@ -289,31 +363,6 @@ if [ -f /etc/sudoers.d/rmacdp ]; then
 fi
 
 if [ "$mode" = 'agent' ]; then
-    target_uid=$(id -u "$target_name" 2>/dev/null) || die "Unknown account: $target_name"
-    [ "$target_uid" -ne 0 ] || die 'Refusing to install a logout agent for root.'
-    target_home=$(/usr/bin/dscl . -read "/Users/$target_name" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2 }')
-    [ -n "$target_home" ] || die "Cannot read the home directory for $target_name."
-    case "$target_home" in
-        /?*) ;;
-        *) die "Home directory for $target_name is not absolute: $target_home" ;;
-    esac
-    [ "$target_home" != '/' ] || die "Refusing to use / as the home directory for $target_name."
-    [ -d "$target_home" ] && [ ! -L "$target_home" ] || die "Home directory for $target_name is missing or unsafe: $target_home"
-    home_owner=$(stat -f '%u' "$target_home" 2>/dev/null) || die "Cannot read the owner of $target_home."
-    [ "$home_owner" = "$target_uid" ] || die "$target_home is not owned by $target_name."
-
-    [ -d "$app_path" ] && [ ! -L "$app_path" ] || die "Not a safe app bundle: $app_path"
-    app_info=$app_path/Contents/Info.plist
-    [ -f "$app_info" ] && [ ! -L "$app_info" ] || die "Missing Info.plist: $app_info"
-    bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_info" 2>/dev/null) || die "Cannot read CFBundleIdentifier from $app_info."
-    [ "$bundle_id" = 'local.rmacdp.logout-agent' ] || die "Not RmacDP Logout Agent: $app_path has bundle id $bundle_id."
-    executable_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_info" 2>/dev/null) || die "Cannot read CFBundleExecutable from $app_info."
-    rmacdp_is_plain_file_name "$executable_name" || die "Unsafe CFBundleExecutable: $executable_name"
-    [ "$executable_name" = 'RmacDP Logout Agent' ] || die 'Unexpected agent executable.'
-    app_executable=$app_path/Contents/MacOS/$executable_name
-    [ -f "$app_executable" ] && [ ! -L "$app_executable" ] && [ -x "$app_executable" ] || die "Missing executable: $app_executable"
-    /usr/bin/codesign --verify --deep --strict "$app_path" >/dev/null 2>&1 || die "The logout agent app signature did not verify: $app_path"
-
     if [ -e "$request_dir" ] || [ -L "$request_dir" ]; then
         [ -d "$request_dir" ] && [ ! -L "$request_dir" ] || die "$request_dir is not a safe directory."
         request_owner=$(stat -f '%u' "$request_dir" 2>/dev/null) || die "Cannot read the owner of $request_dir."
@@ -345,8 +394,8 @@ if [ "$mode" = 'agent' ]; then
         [ "$agent_owner" = 0 ] || die "$rmacdp_agent_path must be owned by root (found uid $agent_owner)."
     fi
     [ ! -L "$rmacdp_agent_bundle" ] || die "Refusing symlinked agent bundle."
-    if [ -f "$rmacdp_agent_path" ] && cmp -s "$app_executable" "$rmacdp_agent_path" &&
-        /usr/bin/codesign --verify --deep --strict "$rmacdp_agent_bundle"; then
+    agent_changed=false
+    if rmacdp_agent_current; then
         printf 'Kept %s (already current)\n' "$rmacdp_agent_path"
     else
         temporary_agent=$(mktemp -d "$rmacdp_agent_dir/.rmacdp-logout-agent.XXXXXX")
@@ -356,6 +405,8 @@ if [ "$mode" = 'agent' ]; then
         chmod -R go-w "$staged"
         /usr/bin/codesign --verify --deep --strict "$staged"
         /usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$staged/Contents/Info.plist" >/dev/null
+        rmacdp_check_replacement
+        agent_changed=true
         if [ -e "$rmacdp_agent_bundle" ]; then
             mv "$rmacdp_agent_bundle" "$temporary_agent/previous.app"
         fi
@@ -438,6 +489,12 @@ if [ "$mode" = 'agent' ]; then
     installed_marker="$request_dir/installed-$target_uid"
     [ ! -L "$installed_marker" ] || die "$installed_marker is a symlink; remove it and run the installer again."
     [ ! -d "$installed_marker" ] || die "$installed_marker is a directory; remove it and run the installer again."
+    # A running agent ties its permission UI to the marker inode. Replacing
+    # that inode during an unchanged repair would hide Finish Setup.
+    if rmacdp_keep_marker; then
+        printf 'Kept %s for the current session.\n' "$installed_marker"
+        exit 0
+    fi
     temporary_marker=$(mktemp "$request_dir/.installed-marker.XXXXXX")
     printf '%s\n' "$target_uid" >"$temporary_marker"
     /usr/sbin/chown root:wheel "$temporary_marker"

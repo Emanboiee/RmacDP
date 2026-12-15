@@ -69,7 +69,7 @@ test('the readiness check never prompts and never runs AppleScript', () => {
 
 test('the agent can only open Automation settings after an explicit choice, never the viewer', () => {
     assert.doesNotMatch(agentSource, /RmacDP Experimental/);
-    assert.equal(agentSource.match(/NSWorkspace/g)?.length, 1);
+    assert.equal(agentSource.match(/NSWorkspace\.shared\.open\(/g)?.length, 1);
     assert.equal(agentSource.match(/\.open\(/g)?.length, 1);
     assert.match(agentSource, /if alert\.runModal\(\) == \.alertFirstButtonReturn, readiness == \.denied,\s+let url = URL\(string: "x-apple\.systempreferences:com\.apple\.preference\.security\?Privacy_Automation"\) \{\s+NSWorkspace\.shared\.open\(url\)/);
     assert.match(agentSource, /item\.button\?\.action = #selector\(checkPermission\)/);

@@ -233,7 +233,7 @@ test('the public policy is only set behind the macOS 14 availability guard', () 
 });
 
 test('the configuration is final before WKWebView reads it', () => {
-    const init = between(viewerSource, 'init(username: String, password: String? = nil) {', 'func start(relayPort:');
+    const init = between(viewerSource, 'init(username: String, password: String? = nil, relay: Relay? = nil) {', 'func start(relayPort:');
     const call = init.indexOf('Self.disableBackgroundThrottling(on: configuration.preferences)');
     const create = init.indexOf('webView = WKWebView(frame: .zero, configuration: configuration)');
     const occlusionCall = init.indexOf('Self.disableWindowOcclusionDetection(on: webView)');

@@ -419,6 +419,27 @@ final class SessionProgressView: NSView {
 }
 #endif
 
+/// One monotonic timestamp per milestone. No polling, user data or frame history.
+final class SignInTiming {
+    enum Stage: String {
+        case account, relayLaunch, webKitReady, probe, recheck, relayReady, pageLoad, pageReady, connected, picture
+    }
+    private let start = DispatchTime.now().uptimeNanoseconds
+    private var marks: [(Stage, Int)] = []
+    private var finished = false
+
+    func mark(_ stage: Stage) {
+        guard !finished, !marks.contains(where: { $0.0 == stage }) else { return }
+        let elapsed = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        marks.append((stage, elapsed))
+        if stage == .picture { finished = true }
+    }
+
+    var summary: String {
+        marks.map { "\($0.0.rawValue)=\($0.1)" }.joined(separator: " ")
+    }
+}
+
 /// Embeds the noVNC/ARD client for one remote account.
 /// All viewer state belongs to the main thread. A startup failure goes to the
 /// completion handler. Later failures go to onFailure once, without a retry.
@@ -486,11 +507,37 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private static let fixedResolutionTimeout: TimeInterval = 45
 #endif
 
-    private let process = Process()
+    /// The same pipes and child serve both preparation and the session.
+    @MainActor final class Relay {
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        let errorOutput = Pipe()
+        private(set) var preparedPort: UInt16?
+
+        func configure(port: UInt16, gated: Bool) throws {
+            guard let node = DesktopViewer.findNodeExecutable() else { throw StartupError.missingRuntime }
+            guard let script = Bundle.main.url(forResource: "viewer-relay", withExtension: "mjs") else {
+                throw StartupError.missingResources
+            }
+            process.executableURL = URL(fileURLWithPath: node)
+            process.arguments = [script.path, String(port)] + (gated ? ["--prepare"] : [])
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = errorOutput
+            if gated {
+                try process.run()
+                preparedPort = port
+            }
+        }
+    }
+
+    private let relay: Relay
+    private var process: Process { relay.process }
+    private var input: Pipe { relay.input }
+    private var output: Pipe { relay.output }
+    private var errorOutput: Pipe { relay.errorOutput }
     private let logger = Logger(subsystem: "local.rmacdp.app", category: "viewer")
-    private let input = Pipe()
-    private let output = Pipe()
-    private let errorOutput = Pipe()
     private let window: NSWindow
     private let webView: WKWebView
     private var expectedURL: URL?
@@ -539,6 +586,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var connectionEpoch = 0
     private var connectionUp = false {
         didSet {
+            if connectionUp { timing?.mark(.connected) }
             // A dropped connection can never deliver the logout chord: settle
             // any pending request now instead of waiting for its deadline.
             if !connectionUp { finishLogout(false) }
@@ -556,7 +604,14 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             if frameSeen != oldValue {
                 updatePauseVideoButton()
                 refreshSessionProgress()
-                if frameSeen { onFirstPicture?() }
+                if frameSeen {
+                    if let timing {
+                        timing.mark(.picture)
+                        logger.notice("Sign-in ms from Connect: \(timing.summary, privacy: .public)")
+                        self.timing = nil
+                    }
+                    onFirstPicture?()
+                }
             }
 #endif
         }
@@ -633,7 +688,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var pauseToggleGeneration = 0
 #endif
 
-    init(username: String, password: String? = nil) {
+    init(username: String, password: String? = nil, relay: Relay? = nil) {
+        self.relay = relay ?? Relay()
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         if let json = try? JSONEncoder().encode(username),
@@ -706,37 +762,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
-        // Auto-submit credentials once when a password was entered in the launcher.
-        if let password, !password.isEmpty,
-           let userJson = try? JSONEncoder().encode(username),
-           let userLit = String(data: userJson, encoding: .utf8),
-           let passJson = try? JSONEncoder().encode(password),
-           let passLit = String(data: passJson, encoding: .utf8) {
-            configuration.userContentController.addUserScript(WKUserScript(
-                source: """
-                    (() => {
-                      let submitted = false;
-                      const trySubmit = () => {
-                        if (submitted) return;
-                        const dlg = document.getElementById('noVNC_credentials_dlg');
-                        const u = document.getElementById('noVNC_username_input');
-                        const p = document.getElementById('noVNC_password_input');
-                        const btn = document.getElementById('noVNC_credentials_button');
-                        if (!dlg || !p || !btn || !dlg.classList.contains('noVNC_open')) return;
-                        submitted = true;
-                        if (u) u.value = \(userLit);
-                        p.value = \(passLit);
-                        setTimeout(() => btn.click(), 50);
-                      };
-                      const obs = new MutationObserver(trySubmit);
-                      obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class'] });
-                      trySubmit();
-                    })();
-                    """,
-                injectionTime: .atDocumentEnd,
-                forMainFrameOnly: true
-            ))
-        }
 #endif
         webView = WKWebView(frame: .zero, configuration: configuration)
 #if RMACDP_EXPERIMENTAL
@@ -753,6 +778,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 #endif
         super.init()
 #if RMACDP_EXPERIMENTAL
+        installCredentials(username: username, password: password)
         latencyActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
             reason: "Keep remote desktop input responsive while occluded"
@@ -935,6 +961,58 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         return nil
     }
 
+    var timing: SignInTiming?
+
+#if RMACDP_EXPERIMENTAL
+    func installCredentials(username: String, password: String?) {
+        // Auto-submit credentials once when a password was entered in the launcher.
+        if let password, !password.isEmpty,
+           let userJson = try? JSONEncoder().encode(username),
+           let userLit = String(data: userJson, encoding: .utf8),
+           let passJson = try? JSONEncoder().encode(password),
+           let passLit = String(data: passJson, encoding: .utf8) {
+            webView.configuration.userContentController.addUserScript(WKUserScript(
+                source: """
+                    (() => {
+                      let submitted = false;
+                      const trySubmit = () => {
+                        if (submitted) return;
+                        const dlg = document.getElementById('noVNC_credentials_dlg');
+                        const u = document.getElementById('noVNC_username_input');
+                        const p = document.getElementById('noVNC_password_input');
+                        const btn = document.getElementById('noVNC_credentials_button');
+                        if (!dlg || !p || !btn || !dlg.classList.contains('noVNC_open')) return;
+                        submitted = true;
+                        if (u) u.value = \(userLit);
+                        p.value = \(passLit);
+                        setTimeout(() => btn.click(), 50);
+                      };
+                      const obs = new MutationObserver(trySubmit);
+                      obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class'] });
+                      trySubmit();
+                    })();
+                    """,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            ))
+        }
+    }
+
+    /// Preload only the real viewer. No credentials, page navigation, or
+    /// listening socket until the post-probe account check authorizes start.
+    static func prepare(username: String, relayPort: UInt16, timing: SignInTiming) throws -> DesktopViewer {
+        let relay = Relay()
+        try relay.configure(port: relayPort, gated: true)
+        timing.mark(.relayLaunch)
+        let viewer = DesktopViewer(username: username, relay: relay)
+        viewer.timing = timing
+        viewer.webView.evaluateJavaScript("void 0") { [weak viewer] _, error in
+            if error == nil { viewer?.timing?.mark(.webKitReady) }
+        }
+        return viewer
+    }
+#endif
+
     func start(relayPort: UInt16,
                completion: @escaping (Result<Void, Error>) -> Void) throws {
         guard !stopped else { throw StartupError.failed }
@@ -950,19 +1028,13 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
 #endif
         startupCompletion = completion
-        guard let node = Self.findNodeExecutable() else {
+        if relay.preparedPort == nil {
+            do { try relay.configure(port: relayPort, gated: false) }
+            catch { stop(); throw error }
+        } else if relay.preparedPort != relayPort || !process.isRunning {
             stop()
-            throw StartupError.missingRuntime
+            throw StartupError.relayStopped
         }
-        guard let script = Bundle.main.url(forResource: "viewer-relay", withExtension: "mjs") else {
-            stop()
-            throw StartupError.missingResources
-        }
-        process.executableURL = URL(fileURLWithPath: node)
-        process.arguments = [script.path, String(relayPort)]
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = errorOutput
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             DispatchQueue.main.async {
@@ -981,6 +1053,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                     self.abort("relay-bad-port", message: StartupError.failed.localizedDescription)
                     return
                 }
+                self.timing?.mark(.relayReady)
                 self.relayReady = true
                 self.startupDeadline?.cancel()
                 self.startupDeadline = nil
@@ -1020,7 +1093,13 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         startupDeadline = deadline
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupTimeout, execute: deadline)
         do {
-            try process.run()
+            if relay.preparedPort != nil {
+                let writer = input.fileHandleForWriting
+                guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw StartupError.failed }
+                try writer.write(contentsOf: Data([1]))
+            } else {
+                try process.run()
+            }
         } catch {
             // Nothing has been shown yet; release every hook before rethrowing
             // so a failed start cannot leave a half-wired viewer behind.
@@ -1103,6 +1182,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 #endif
         expectedURL = url
         window.center()
+        timing?.mark(.pageLoad)
         window.makeKeyAndOrderFront(nil)
         webView.load(URLRequest(url: url))
         return true
@@ -2013,6 +2093,10 @@ enum LogoutDelivery {
         let handler = onClose
         onClose = nil
         handler?()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if expectedURL != nil { timing?.mark(.pageReady) }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

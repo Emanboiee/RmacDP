@@ -76,6 +76,7 @@ test('critical memory pressure tears down once per session and never requests lo
 import Foundation
 final class Harness {
     var desktopViewers = [Int]()
+    var preparingViewer: Int?
     var probe: Int?
     var activeConnections = 0
     var disconnects = 0
@@ -85,15 +86,17 @@ final class Harness {
         precondition(!loggingOut)
         disconnects += 1
         desktopViewers.removeAll()
+        preparingViewer = nil
         probe = nil
         activeConnections = 0
     }
     ${handler}
     func run() {
         for i in 1...100 {
-            switch i % 3 {
+            switch i % 4 {
             case 0: desktopViewers = [504]
             case 1: probe = 1
+            case 2: preparingViewer = 1
             default: activeConnections = 1
             }
             handleMemoryPressure(.warning)

@@ -306,7 +306,7 @@ test('the installer is narrow and validates sudoers before installing', () => {
     assert.match(installerSource, /visudo -cf/);
     assert.match(installerSource, /install -o root -g wheel -m 0440/);
     assert.doesNotMatch(installerSource, /NOPASSWD:\s*ALL/);
-    assert.doesNotMatch(installerSource, /launchctl/);
+    assert.doesNotMatch(installerSource, /launchctl\s+(?!print\b)/);
     assert.doesNotMatch(installerSource, /rm .*\/etc\/sudoers\.d\/rmacdp\b/);
 });
 

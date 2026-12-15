@@ -293,19 +293,9 @@ final class RemoteLogoutAgent {
             writeAck("\(nonce):err:Session or request changed before logout.")
             return
         }
+        onBeforeLogout?()
         var errorDict: NSDictionary?
-        // Try kAEReallyLogOut first (same normal graceful logout as ⌥⇧⌘Q,
-        // without the 60-second confirmation dialog). Fall back to System
-        // Events if loginwindow Automation is not authorized.
-        let script = NSAppleScript(source: """
-            with timeout of 25 seconds
-                try
-                    tell application "loginwindow" to «event aevtrlgo»
-                on error
-                    tell application "System Events" to log out
-                end try
-            end timeout
-            """)
+        let script = preparedLogoutScript ?? Self.makeLogoutScript()
         if script?.executeAndReturnError(&errorDict) != nil {
             writeAck("\(nonce):ok")
         } else {
@@ -314,10 +304,66 @@ final class RemoteLogoutAgent {
             writeAck("\(nonce):err:\(msg)")
         }
     }
+
+    var onBeforeLogout: (() -> Void)?
+    var preparedLogoutScript: NSAppleScript?
+
+    static func makeLogoutScript() -> NSAppleScript? {
+        // Try kAEReallyLogOut first (same normal graceful logout as ⌥⇧⌘Q,
+        // without the 60-second confirmation dialog). Fall back to System
+        // Events if loginwindow Automation is not authorized.
+        NSAppleScript(source: """
+            with timeout of 25 seconds
+                try
+                    tell application "loginwindow" to «event aevtrlgo»
+                on error
+                    tell application "System Events" to log out
+                end try
+            end timeout
+            """)
+    }
 }
 
 let agent = RemoteLogoutAgent()
+if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
+    var compileErr: NSDictionary?
+    _ = prewarmed.compileAndReturnError(&compileErr)
+    agent.preparedLogoutScript = prewarmed
+}
+agent.onBeforeLogout = {
+    // Ask regular user apps in this session to quit gracefully in parallel
+    // right as loginwindow starts logout, avoiding loginwindow's serial
+    // 1-second activation wait per app. Never force-terminates.
+    let selfPID = getpid()
+    for running in NSWorkspace.shared.runningApplications {
+        guard running.activationPolicy == .regular,
+              running.processIdentifier != selfPID,
+              running.bundleIdentifier != "com.apple.finder" else { continue }
+        _ = running.terminate()
+    }
+}
 agent.refreshReadiness(force: true)
+
+// Wake immediately (<5 ms) when rmacdp-logout writes a request file, instead
+// of waiting up to 500 ms for the fallback poll timer.
+var requestDirWatcher: DispatchSourceFileSystemObject?
+let requestDirFD = open("/Library/Application Support/RmacDP", O_EVTONLY)
+if requestDirFD >= 0 {
+    let source = DispatchSource.makeFileSystemObjectSource(
+        fileDescriptor: requestDirFD,
+        eventMask: [.write, .rename, .extend, .attrib],
+        queue: .main
+    )
+    source.setEventHandler {
+        agent.poll()
+    }
+    source.setCancelHandler {
+        close(requestDirFD)
+    }
+    source.resume()
+    requestDirWatcher = source
+}
+
 // Reuse the existing poll. A virtual login may become a direct login later.
 let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
     agent.poll()
@@ -325,4 +371,6 @@ let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
 }
 timer.tolerance = 0.1
 agent.poll()
-app.run()
+withExtendedLifetime(requestDirWatcher) {
+    app.run()
+}

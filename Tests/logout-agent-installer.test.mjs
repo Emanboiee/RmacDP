@@ -182,9 +182,54 @@ test('the installer writes a target-owned LaunchAgent and never forces it to sta
         '/usr/bin/sudo -u "$target_name" /usr/bin/install -m 0644 "$temporary_plist" "$plist_path"'));
     assert.doesNotMatch(installerSource, /install -o "\$target_name"/);
     assert.match(installerSource, /plutil -lint/);
-    assert.doesNotMatch(installerSource, /launchctl/);
+    assert.deepEqual(installerSource.match(/.*launchctl.*/g), [
+        '    if /bin/launchctl print "gui/$1/$rmacdp_launch_agent_label" >/dev/null 2>&1; then',
+    ]);
     assert.doesNotMatch(installerSource, /\/Library\/LaunchDaemons/);
     assert.ok(installerSource.includes('It was not started in the current session.'));
+});
+
+test('shared agent replacement checks loaded jobs, including other accounts, without starting them', () => {
+    const dir = fs.mkdtempSync(path.join(temporaryDirectory, 'jobs-'));
+    fs.writeFileSync(path.join(dir, 'installed-502'), '502');
+    const script = core.replace('/bin/launchctl print', 'probe print') + `
+        set -eu
+        probe() { case "$2" in gui/501/*) return "$first";; *) return "$second";; esac; }
+        id() { echo "$2"; }
+        die() { echo "$1" >&2; exit 1; }
+        request_dir=$1; target_uid=501; first=$2; second=$3
+        rmacdp_agent_bundle="$request_dir/agent"
+        rmacdp_check_replacement
+    `;
+    const check = (a,b) => spawnSync('/bin/sh', ['-c', script, 'guard', dir, String(a), String(b)], {encoding:'utf8'});
+    assert.equal(check(0,0).status, 0, 'fresh install');
+    fs.mkdirSync(path.join(dir, 'agent'));
+    assert.equal(check(112,113).status, 0, 'no domain or service');
+    assert.match(check(0,112).stderr, /sign out of 501/);
+    assert.match(check(113,0).stderr, /sign out of 502/);
+    for (const code of [1,125,127]) {
+        assert.match(check(code,112).stderr, /Could not check/);
+    }
+    assert.ok(installerSource.indexOf('if ! rmacdp_agent_current') < installerSource.indexOf('install -d -o root'));
+    assert.match(installerSource, /rmacdp_check_replacement\s+agent_changed=true\s+if \[ -e "\$rmacdp_agent_bundle"/);
+});
+
+test('same-version repair keeps a live permission invitation tied to its marker', () => {
+    const marker = path.join(temporaryDirectory, 'installed-501');
+    fs.writeFileSync(marker, '501\n');
+    const script = core + `
+        stat() { echo 0:644; }
+        rmacdp_job_absent() { return "$job"; }
+        installed_marker=$1; target_uid=501; agent_changed=$2; job=$3
+        if rmacdp_keep_marker; then echo keep; else echo renew; fi
+    `;
+    const driver = path.join(temporaryDirectory, 'marker.sh');
+    fs.writeFileSync(driver, script);
+    assert.equal(runShell(driver, [marker, 'false', '1']), 'keep');
+    assert.equal(runShell(driver, [marker, 'false', '0']), 'renew');
+    assert.equal(runShell(driver, [marker, 'true', '1']), 'renew');
+    fs.writeFileSync(marker, '502\n');
+    assert.equal(runShell(driver, [marker, 'false', '1']), 'renew');
 });
 
 test('the installer verifies the dedicated agent bundle before copying anything', () => {
