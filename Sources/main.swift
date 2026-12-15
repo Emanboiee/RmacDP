@@ -709,18 +709,31 @@ enum LogoutSetup {
               st.st_mode & S_IFMT == S_IFREG, st.st_mode & 0o022 == 0 else { return nil }
         return "\(st.st_ino)-\(st.st_mtimespec.tv_sec)-\(st.st_mtimespec.tv_nsec)"
     }
+    /// A macOS update can invalidate a logout proof collected on the previous
+    /// system, so the marker identity is bound to the running OS version.
+    static func provenFingerprint(for uid: uid_t) -> String? {
+        guard let id = installationID(for: uid) else { return nil }
+        return "\(id)|\(ProcessInfo.processInfo.operatingSystemVersionString)"
+    }
     static func recordProvenLogout(uid: uid_t) {
-        guard let id = installationID(for: uid) else { return }
+        guard let fingerprint = provenFingerprint(for: uid) else { return }
         var map = UserDefaults.standard.dictionary(forKey: provenKey) as? [String: String] ?? [:]
-        map["\(uid)"] = id
+        map["\(uid)"] = fingerprint
+        UserDefaults.standard.set(map, forKey: provenKey)
+    }
+    /// Drops a stale proof after a failed logout request or a reset helper, so
+    /// readiness never stays stuck on "Logout Ready".
+    static func clearProvenLogout(uid: uid_t) {
+        guard var map = UserDefaults.standard.dictionary(forKey: provenKey) as? [String: String] else { return }
+        map.removeValue(forKey: "\(uid)")
         UserDefaults.standard.set(map, forKey: provenKey)
     }
     static func hasProvenLogout(uid: uid_t) -> Bool {
-        guard let id = installationID(for: uid),
+        guard let fingerprint = provenFingerprint(for: uid),
               let map = UserDefaults.standard.dictionary(forKey: provenKey) as? [String: String] else {
             return false
         }
-        return map["\(uid)"] == id
+        return map["\(uid)"] == fingerprint
     }
     static func inspect(_ name: String) -> Self {
         guard LogoutGuard.isPlainShortName(name), let uid = getpwnam(name)?.pointee.pw_uid,
@@ -2496,6 +2509,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         var fingerprint: LogoutSessionFingerprint?
         var tracker = LogoutCompletionTracker()
         var nativeStarted = false
+        /// True once the installed helper actually accepted the logout, so a
+        /// confirmed completion can prove readiness.
+        var usedHelper = false
         var reconnect: LogoutReconnectPlan? = nil
     }
     private enum LogoutStartResult {
@@ -4163,10 +4179,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func finishLogoutAttempt(_ userID: uid_t, message: String,
                                      confirmed: Bool = false) {
-        let reconnect = logoutAttempts[userID]?.reconnect
+        let attempt = logoutAttempts[userID]
+        let reconnect = attempt?.reconnect
+        let usedHelper = attempt?.usedHelper ?? false
         logoutCompletionTimers.removeValue(forKey: userID)?.invalidate()
         logoutAttempts.removeValue(forKey: userID)
         logoutRequests.end(userID)
+        // Readiness is proven only by a helper logout that finished with
+        // positive evidence, never by the mere request.
+        if confirmed, usedHelper {
+            LogoutSetup.recordProvenLogout(uid: userID)
+            refreshLogoutSetup()
+        }
         refreshSignOut()
         status.stringValue = message
         if confirmed, !isTerminating, let reconnect {
@@ -4242,13 +4266,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                         status: process.terminationStatus, detail: detail)
                     switch outcome {
                     case .requested:
-                        LogoutSetup.recordProvenLogout(uid: userID)
-                        self.refreshLogoutSetup()
+                        // Only a helper-initiated logout that later completes
+                        // with positive evidence proves readiness.
+                        self.logoutAttempts[userID]?.usedHelper = true
                         self.status.stringValue = LogoutCoordinator.nativeMessage(
                             outcome, username: username)
                         self.watchLogoutCompletion(for: userID, username: username,
                                                    fingerprint: expected)
                     default:
+                        // A refused or broken helper must not leave an old
+                        // proof behind: clear it and re-read readiness.
+                        LogoutSetup.clearProvenLogout(uid: userID)
+                        self.refreshLogoutSetup()
                         self.finishLogoutAttempt(userID, message:
                             LogoutCoordinator.nativeMessage(outcome, username: username))
                     }
@@ -4267,6 +4296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 try process.run()
             } catch {
                 pendingLogoutRequests.removeAll { $0 === process }
+                LogoutSetup.clearProvenLogout(uid: userID)
+                refreshLogoutSetup()
                 finishLogoutAttempt(userID, message: "Closed \(username)’s desktop. Could not request a logout: \(error.localizedDescription)")
             }
         }

@@ -101,6 +101,8 @@ enum ReadinessReporter {
 final class Harness {
     let provenKey = "provenLogoutInstallation"
     var install: String?
+    var osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+    var provenFingerprint: String? { install.map { "\\($0)|\\(osVersion)" } }
     var lastReadiness: AutomationReadiness?
     var lastReadinessCheck = Date.distantPast
     let readinessInterval: TimeInterval = 10
@@ -108,14 +110,17 @@ final class Harness {
     ${refresh}
 }
 func scenario(_ readiness: AutomationReadiness, install: String?, proven: String?,
-              last: AutomationReadiness? = nil) -> Harness {
+              provenOS: String? = nil, last: AutomationReadiness? = nil) -> Harness {
     ReadinessReporter.currentValue = readiness
     ReadinessReporter.published = []
     UserDefaults.standard.values = [:]
     let harness = Harness()
     harness.install = install
     harness.lastReadiness = last
-    if let proven { UserDefaults.standard.set(proven, forKey: harness.provenKey) }
+    if let proven {
+        UserDefaults.standard.set("\\(proven)|\\(provenOS ?? harness.osVersion)",
+                                  forKey: harness.provenKey)
+    }
     return harness
 }
 var harness = scenario(.unknown, install: "marker-1", proven: "marker-1")
@@ -131,6 +136,11 @@ harness = scenario(.unknown, install: "marker-2", proven: "marker-1", last: .rea
 harness.refreshReadiness(force: true)
 precondition(ReadinessReporter.published == [.unknown], "a changed marker must reset the proof")
 precondition(harness.lastReadiness == .unknown)
+
+harness = scenario(.unknown, install: "marker-1", proven: "marker-1",
+                   provenOS: "Version 0 (Build 0)")
+harness.refreshReadiness(force: true)
+precondition(ReadinessReporter.published == [.unknown], "an OS change must reset the proof")
 
 harness = scenario(.unknown, install: nil, proven: "marker-1")
 harness.refreshReadiness(force: true)
@@ -149,12 +159,18 @@ print("ok")
     assert.equal(execFileSync('swift', ['-'], {input: harness, encoding: 'utf8'}).trim(), 'ok');
 });
 
-test('a completed logout records the installation that proved it', () => {
-    const success = agentSource.slice(agentSource.indexOf('if script?.executeAndReturnError'),
-                                      agentSource.indexOf('writeAck("\\(nonce):ok")'));
-    assert.match(success, /if let currentInstall = currentInstallationID\(\) \{\s+UserDefaults\.standard\.set\(currentInstall, forKey: provenKey\)/);
+test('a completed logout records the installation and OS, and a failure clears it', () => {
+    assert.match(agentSource,
+        /return "\\\(currentInstall\)\|\\\(ProcessInfo\.processInfo\.operatingSystemVersionString\)"/);
+    const poll = agentSource.slice(agentSource.indexOf('    func poll() {'),
+                                   agentSource.indexOf('var onBeforeLogout'));
+    const success = poll.slice(poll.indexOf('if script?.executeAndReturnError'),
+                               poll.indexOf('writeAck("\\(nonce):ok")'));
+    assert.match(success, /if let proven = provenFingerprint \{\s+UserDefaults\.standard\.set\(proven, forKey: provenKey\)/);
     assert.match(success, /ReadinessReporter\.publish\(\.ready\)/);
     assert.match(success, /lastReadiness = \.ready/);
+    const failure = poll.slice(poll.indexOf('} else {', poll.indexOf('if script?.executeAndReturnError')));
+    assert.match(failure, /UserDefaults\.standard\.removeObject\(forKey: provenKey\)/);
 });
 
 test('readiness is published atomically with exact contents and user ownership', () => {

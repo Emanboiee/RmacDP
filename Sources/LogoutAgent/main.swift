@@ -254,6 +254,13 @@ final class RemoteLogoutAgent {
         return "\(info.st_ino)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)"
     }
 
+    /// A macOS update invalidates a proof collected on the old system, so the
+    /// marker identity is bound to the running OS version.
+    private var provenFingerprint: String? {
+        guard let currentInstall = currentInstallationID() else { return nil }
+        return "\(currentInstall)|\(ProcessInfo.processInfo.operatingSystemVersionString)"
+    }
+
     /// Rechecks Automation permission without prompting. The value is written
     /// only when it changes, so granting access in System Settings while this
     /// agent runs is reflected without churn.
@@ -263,8 +270,8 @@ final class RemoteLogoutAgent {
         lastReadinessCheck = now
         var readiness = ReadinessReporter.current()
         if readiness == .unknown,
-           let currentInstall = currentInstallationID(),
-           UserDefaults.standard.string(forKey: provenKey) == currentInstall {
+           let proven = provenFingerprint,
+           UserDefaults.standard.string(forKey: provenKey) == proven {
             readiness = .ready
         }
         guard readiness != lastReadiness else { return }
@@ -318,13 +325,16 @@ final class RemoteLogoutAgent {
         var errorDict: NSDictionary?
         let script = preparedLogoutScript ?? Self.makeLogoutScript()
         if script?.executeAndReturnError(&errorDict) != nil {
-            if let currentInstall = currentInstallationID() {
-                UserDefaults.standard.set(currentInstall, forKey: provenKey)
+            if let proven = provenFingerprint {
+                UserDefaults.standard.set(proven, forKey: provenKey)
             }
             ReadinessReporter.publish(.ready)
             lastReadiness = .ready
             writeAck("\(nonce):ok")
         } else {
+            // A failed logout must clear any old proof immediately instead of
+            // reporting readiness that no longer holds.
+            UserDefaults.standard.removeObject(forKey: provenKey)
             let msg = (errorDict?[NSAppleScript.errorMessage] as? String)
                 ?? "System Events denied the logout request."
             writeAck("\(nonce):err:\(msg)")

@@ -104,10 +104,24 @@ precondition(UserDefaults.standard.values.isEmpty, "a missing marker must record
 try! Data("one".utf8).write(to: URL(fileURLWithPath: marker))
 let first = LogoutSetup.installationID(for: uid)
 precondition(first != nil)
+let os = ProcessInfo.processInfo.operatingSystemVersionString
 LogoutSetup.recordProvenLogout(uid: uid)
 precondition(LogoutSetup.hasProvenLogout(uid: uid))
 let saved = UserDefaults.standard.dictionary(forKey: "provenLogoutInstallations") as? [String: String]
-precondition(saved == ["501": first!])
+precondition(saved == ["501": "\\(first!)|\\(os)"], "proof is bound to the marker and OS version")
+
+// A macOS update changes the OS version: the old proof must not survive.
+UserDefaults.standard.set(["501": "\\(first!)|Version 0 (Build 0)"],
+                          forKey: "provenLogoutInstallations")
+precondition(!LogoutSetup.hasProvenLogout(uid: uid), "an OS change must reset the proof")
+
+// A failed request or reset helper clears the proof instead of leaving it stuck.
+LogoutSetup.recordProvenLogout(uid: uid)
+precondition(LogoutSetup.hasProvenLogout(uid: uid))
+LogoutSetup.clearProvenLogout(uid: uid)
+precondition(!LogoutSetup.hasProvenLogout(uid: uid))
+precondition((UserDefaults.standard.dictionary(forKey: "provenLogoutInstallations")
+    as? [String: String])?["501"] == nil, "clearing removes only this account")
 
 precondition(upgraded(nil, proven: true) == "ready")
 precondition(upgraded("unknown", proven: true) == "ready")
