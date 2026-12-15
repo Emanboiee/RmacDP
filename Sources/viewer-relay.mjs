@@ -16,6 +16,8 @@ if (process.argv[3] === '--prepare') {
     if (!authorized || process.stdin.readableEnded) process.exit(0);
 }
 
+const authToken = process.env.RMACDP_RELAY_TOKEN || null;
+
 const relay = await startRelay({
     listen: 0,
     host: '127.0.0.1',
@@ -24,6 +26,7 @@ const relay = await startRelay({
     web: fileURLToPath(new URL('./noVNC-ARD/', import.meta.url)),
     udpPorts: [],
     maxTcpTargets: 1,
+    authToken,
     log: () => {},
 });
 

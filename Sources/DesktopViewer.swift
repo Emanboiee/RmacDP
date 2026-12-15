@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import WebKit
 import OSLog
 
@@ -513,6 +514,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         let input = Pipe()
         let output = Pipe()
         let errorOutput = Pipe()
+        let token: String = {
+            var bytes = [UInt8](repeating: 0, count: 24)
+            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }()
         private(set) var preparedPort: UInt16?
 
         func configure(port: UInt16, gated: Bool) throws {
@@ -522,6 +528,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             }
             process.executableURL = URL(fileURLWithPath: node)
             process.arguments = [script.path, String(port)] + (gated ? ["--prepare"] : [])
+            var env = ProcessInfo.processInfo.environment
+            env["RMACDP_RELAY_TOKEN"] = token
+            process.environment = env
             process.standardInput = input
             process.standardOutput = output
             process.standardError = errorOutput
@@ -1127,6 +1136,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         address.path = "/ard.html"
         // Standard-quality virtual login in Observe mode, unchanged.
         var queryItems = [
+            URLQueryItem(name: "relayToken", value: relay.token),
             URLQueryItem(name: "autoconnect", value: "true"),
             URLQueryItem(name: "ardSessionType", value: "virtual"),
             URLQueryItem(name: "ardQuality", value: "adaptive"),

@@ -77,7 +77,7 @@ test('a verified off-console Aqua session is requested', () => {
 });
 
 test('the account running RmacDP is never logged out', () => {
-    assert.match(decide('501', 'kyson', '501'), /^refuse: .*running RmacDP/);
+    assert.match(decide('501', 'owner', '501'), /^refuse: .*running RmacDP/);
 });
 
 test('the account on the physical display is never logged out', () => {
@@ -133,7 +133,7 @@ test('scutil parser extracts the sole on-console UID even when top-level UID is 
     1 : <dictionary> {
       kCGSSessionOnConsoleKey : TRUE
       kCGSSessionUserIDKey : 501
-      kCGSSessionUserNameKey : kyson
+      kCGSSessionUserNameKey : owner
     }
   }
   UID : 504
@@ -311,7 +311,7 @@ test('the installer is narrow and validates sudoers before installing', () => {
 });
 
 test('the installer rejects an unsafe SUDO_USER before writing sudoers', () => {
-    assert.equal(runShell(drivers.installer, ['name', 'kyson']), 'valid');
+    assert.equal(runShell(drivers.installer, ['name', 'owner']), 'valid');
     assert.equal(runShell(drivers.installer, ['name', 'test.user']), 'valid');
     assert.equal(runShell(drivers.installer, ['name', '-oops']), 'invalid');
     assert.equal(runShell(drivers.installer, ['name', 'two words']), 'invalid');
@@ -322,6 +322,6 @@ test('the installer rejects an unsafe SUDO_USER before writing sudoers', () => {
 
 test('the installer rule names only the helper and has no wildcard', () => {
     assert.equal(
-        runShell(drivers.installer, ['rule', 'kyson', '/usr/local/libexec/rmacdp-logout']),
-        'kyson ALL = (root) NOPASSWD: /usr/local/libexec/rmacdp-logout');
+        runShell(drivers.installer, ['rule', 'owner', '/usr/local/libexec/rmacdp-logout']),
+        'owner ALL = (root) NOPASSWD: /usr/local/libexec/rmacdp-logout');
 });

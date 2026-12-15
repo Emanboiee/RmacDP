@@ -75,20 +75,20 @@ test('the installer has an explicit agent mode', () => {
     assert.equal(runShell(drivers.mode, ['--agent', 'test', '/Applications/RmacDP Experimental.app']),
                  'agent');
     assert.equal(runShell(drivers.mode,
-        ['--agent', 'test', '/Applications/RmacDP Logout Agent.app', '--invoker', 'kyson']), 'agent');
+        ['--agent', 'test', '/Applications/RmacDP Logout Agent.app', '--invoker', 'owner']), 'agent');
     assert.equal(runShell(drivers.mode, ['--agent']), 'usage');
     assert.equal(runShell(drivers.mode, ['--wrong', 'test', '/x']), 'usage');
     assert.equal(runShell(drivers.mode, ['a', 'b']), 'usage');
     assert.equal(runShell(drivers.mode,
         ['--agent', 'test', '/x', '--invoker']), 'usage');
     assert.equal(runShell(drivers.mode,
-        ['--agent', 'test', '/x', '--wrong', 'kyson']), 'usage');
+        ['--agent', 'test', '/x', '--wrong', 'owner']), 'usage');
 });
 
 test('the invoker comes from sudo, or from --invoker only without sudo', () => {
-    assert.equal(runShell(drivers.invoker, ['kyson', '']), 'kyson');
-    assert.equal(runShell(drivers.invoker, ['kyson', 'kyson']), 'kyson');
-    assert.equal(runShell(drivers.invoker, ['kyson', 'test']), 'invalid');
+    assert.equal(runShell(drivers.invoker, ['owner', '']), 'owner');
+    assert.equal(runShell(drivers.invoker, ['owner', 'owner']), 'owner');
+    assert.equal(runShell(drivers.invoker, ['owner', 'test']), 'invalid');
     assert.equal(runShell(drivers.invoker, ['', 'test']), 'test');
     assert.equal(runShell(drivers.invoker, ['', '']), 'invalid');
 });
@@ -112,10 +112,10 @@ test('only the exact obsolete viewer logout job is treated as legacy', () => {
 });
 
 test('the agent target cannot be root or the installing account', () => {
-    assert.equal(runShell(drivers.target, ['test', 'kyson']), 'allowed');
-    assert.equal(runShell(drivers.target, ['root', 'kyson']), 'refused');
-    assert.equal(runShell(drivers.target, ['kyson', 'kyson']), 'refused');
-    assert.equal(runShell(drivers.target, ['', 'kyson']), 'refused');
+    assert.equal(runShell(drivers.target, ['test', 'owner']), 'allowed');
+    assert.equal(runShell(drivers.target, ['root', 'owner']), 'refused');
+    assert.equal(runShell(drivers.target, ['owner', 'owner']), 'refused');
+    assert.equal(runShell(drivers.target, ['', 'owner']), 'refused');
 });
 
 test('a bundle executable name may contain spaces but not a path', () => {

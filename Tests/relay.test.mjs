@@ -267,3 +267,35 @@ test('media replacement keeps exactly one counters timer', async () => {
         globalThis.clearInterval = realClearInterval;
     }
 });
+
+test('relay authToken gates HTTP and WebSocket upgrades with an HttpOnly cookie', async () => {
+    const token = 'test-relay-token-0123456789abcdef';
+    const target = await startMockTarget();
+    const relay = await startTestRelay({ targetPort: target.port, authToken: token });
+    try {
+        const unauthHttp = await fetch(`http://127.0.0.1:${relay.port}/Vendor/noVNC-ARD/ard.html`);
+        assert.equal(unauthHttp.status, 403, 'unauthenticated HTTP is refused');
+
+        const badHttp = await fetch(`http://127.0.0.1:${relay.port}/Vendor/noVNC-ARD/ard.html?relayToken=wrong`);
+        assert.equal(badHttp.status, 403, 'wrong relayToken is refused');
+
+        const authHttp = await fetch(`http://127.0.0.1:${relay.port}/Vendor/noVNC-ARD/ard.html?relayToken=${token}`);
+        assert.equal(authHttp.status, 200, 'valid relayToken serves the page');
+        const setCookie = authHttp.headers.get('set-cookie') || '';
+        assert.match(setCookie, new RegExp(`rmacdp_relay=${token}`));
+        assert.match(setCookie, /HttpOnly/i);
+        assert.match(setCookie, /SameSite=Strict/i);
+
+        assert.equal(await upgradeStatus(relay.port, '/websockify', {
+            'Sec-WebSocket-Protocol': 'binary',
+        }), 403, 'unauthenticated WebSocket upgrade is refused');
+
+        assert.equal(await upgradeStatus(relay.port, '/websockify', {
+            'Sec-WebSocket-Protocol': 'binary',
+            'Cookie': `rmacdp_relay=${token}`,
+        }), 101, 'WebSocket upgrade with valid cookie succeeds');
+    } finally {
+        await relay.close();
+        await target.close();
+    }
+});

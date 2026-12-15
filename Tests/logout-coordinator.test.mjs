@@ -51,18 +51,18 @@ ${coordinatorBlock}
 func entries(_ scenario: String) -> [ConsoleSessionEntry]? {
     switch scenario {
     case "currentOnly":
-        return [ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: true)]
+        return [ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: true)]
     case "targetOffConsole":
-        return [ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: true),
+        return [ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: true),
                 ConsoleSessionEntry(userName: "test", userID: 504, onConsole: false)]
     case "targetOnConsole":
         return [ConsoleSessionEntry(userName: "test", userID: 504, onConsole: true),
-                ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: false)]
+                ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: false)]
     case "otherOnConsole":
         return [ConsoleSessionEntry(userName: "other", userID: 502, onConsole: true),
                 ConsoleSessionEntry(userName: "test", userID: 504, onConsole: false)]
     case "malformed":
-        return [ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: nil)]
+        return [ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: nil)]
     default:
         return nil
     }
@@ -73,30 +73,30 @@ func evidence(_ scenario: String) -> LogoutEvidence {
     let targetWindow = "504 200 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow\n"
     let base = LogoutEvidence(
         targetUserID: 504, targetUserName: "test",
-        currentUserID: 501, currentUserName: "kyson",
+        currentUserID: 501, currentUserName: "owner",
         consoleEntries: entries("currentOnly"),
         launchctlStatus: 113, launchctlOutput: "Could not find domain for gui/504",
-        whoStatus: 0, whoOutput: "kyson console",
+        whoStatus: 0, whoOutput: "owner console",
         consoleDeviceOwnerUID: 501,
         processTableOutput: currentWindow)
     switch scenario {
     case "signedInOffConsole", "crossUser":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("targetOffConsole"),
             launchctlStatus: scenario == "crossUser" ? 1 : 0,
             launchctlOutput: scenario == "crossUser" ? "Operation not permitted" : "gui/504 domain",
-            whoStatus: 0, whoOutput: "kyson console",
+            whoStatus: 0, whoOutput: "owner console",
             consoleDeviceOwnerUID: 501,
             processTableOutput: currentWindow + targetWindow)
     case "signedInNoConsoleEntry":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("currentOnly"),
             launchctlStatus: 0, launchctlOutput: "gui/504 domain",
-            whoStatus: 0, whoOutput: "kyson console",
+            whoStatus: 0, whoOutput: "owner console",
             consoleDeviceOwnerUID: 501,
             processTableOutput: currentWindow + targetWindow)
     case "signedOut":
@@ -104,25 +104,25 @@ func evidence(_ scenario: String) -> LogoutEvidence {
     case "domainStillExists":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("currentOnly"),
             launchctlStatus: 0, launchctlOutput: "gui/504 domain",
-            whoStatus: 0, whoOutput: "kyson console",
+            whoStatus: 0, whoOutput: "owner console",
             consoleDeviceOwnerUID: 501,
             processTableOutput: currentWindow)
     case "unknownDomain":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("currentOnly"),
             launchctlStatus: 1, launchctlOutput: "Operation not permitted",
-            whoStatus: 0, whoOutput: "kyson console",
+            whoStatus: 0, whoOutput: "owner console",
             consoleDeviceOwnerUID: 501,
             processTableOutput: currentWindow)
     case "targetOnConsole":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("targetOnConsole"),
             launchctlStatus: 0, launchctlOutput: "gui/504 domain",
             whoStatus: 0, whoOutput: "test console",
@@ -131,7 +131,7 @@ func evidence(_ scenario: String) -> LogoutEvidence {
     case "otherOnConsole":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("otherOnConsole"),
             launchctlStatus: 0, launchctlOutput: "gui/504 domain",
             whoStatus: 0, whoOutput: "other console",
@@ -140,7 +140,7 @@ func evidence(_ scenario: String) -> LogoutEvidence {
     case "missingSources":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("currentOnly"),
             launchctlStatus: nil, launchctlOutput: nil,
             whoStatus: nil, whoOutput: nil,
@@ -149,19 +149,19 @@ func evidence(_ scenario: String) -> LogoutEvidence {
     case "replacedSession":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("targetOffConsole"),
             launchctlStatus: 0, launchctlOutput: "gui/504 domain",
-            whoStatus: 0, whoOutput: "kyson console",
+            whoStatus: 0, whoOutput: "owner console",
             consoleDeviceOwnerUID: 501,
             processTableOutput: currentWindow + "504 999 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow\n")
     case "noTargetPID":
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("targetOffConsole"),
             launchctlStatus: 0, launchctlOutput: "gui/504 domain",
-            whoStatus: 0, whoOutput: "kyson console",
+            whoStatus: 0, whoOutput: "owner console",
             consoleDeviceOwnerUID: 501,
             processTableOutput: currentWindow)
     case "staleTargetConsole", "staleTargetConsoleNoLog":
@@ -175,14 +175,14 @@ func evidence(_ scenario: String) -> LogoutEvidence {
             """
         return LogoutEvidence(
             targetUserID: 504, targetUserName: "test",
-            currentUserID: 501, currentUserName: "kyson",
+            currentUserID: 501, currentUserName: "owner",
             consoleEntries: entries("targetOffConsole"),
             launchctlStatus: 125,
             launchctlOutput: "Could not print domain: 125: Domain does not support specified action",
-            whoStatus: 0, whoOutput: "kyson console\ntest console",
+            whoStatus: 0, whoOutput: "owner console\ntest console",
             consoleDeviceOwnerUID: 504,
             processTableOutput: currentWindow,
-            currentSessionOnConsole: true, currentSessionUserName: "kyson",
+            currentSessionOnConsole: true, currentSessionUserName: "owner",
             loginwindowLogOutput: scenario == "staleTargetConsole" ? log : nil)
     default:
         fatalError("unknown evidence scenario")

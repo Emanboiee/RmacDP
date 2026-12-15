@@ -481,6 +481,7 @@ export async function startRelay(options = {}) {
         udpPorts = [5900, 5901],
         udpLocalPorts = udpPorts,
         maxTcpTargets = Infinity,
+        authToken = null,
         log = console.log,
         countersMs = 5000,
     } = options;
@@ -681,7 +682,48 @@ export async function startRelay(options = {}) {
 
     // ---- HTTP server ----
 
-    const server = http.createServer((req, res) => serveStatic(webRoot, req, res));
+    const expectedTokenBuf = authToken ? Buffer.from(String(authToken), 'utf8') : null;
+    function tokenMatches(candidate) {
+        if (!expectedTokenBuf || typeof candidate !== 'string') return false;
+        const buf = Buffer.from(candidate, 'utf8');
+        return buf.length === expectedTokenBuf.length && crypto.timingSafeEqual(buf, expectedTokenBuf);
+    }
+    function cookieToken(req) {
+        const header = req.headers.cookie;
+        if (!header) return null;
+        for (const part of header.split(';')) {
+            const eq = part.indexOf('=');
+            if (eq < 0) continue;
+            if (part.slice(0, eq).trim() === 'rmacdp_relay') {
+                return part.slice(eq + 1).trim();
+            }
+        }
+        return null;
+    }
+
+    const server = http.createServer((req, res) => {
+        if (expectedTokenBuf) {
+            let url;
+            try {
+                url = new URL(req.url, 'http://relay');
+            } catch {
+                res.writeHead(400);
+                res.end();
+                return;
+            }
+            const fromQuery = tokenMatches(url.searchParams.get('relayToken'));
+            const fromCookie = tokenMatches(cookieToken(req));
+            if (!fromQuery && !fromCookie) {
+                res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Forbidden');
+                return;
+            }
+            if (fromQuery) {
+                res.setHeader('Set-Cookie', `rmacdp_relay=${authToken}; Path=/; HttpOnly; SameSite=Strict`);
+            }
+        }
+        serveStatic(webRoot, req, res);
+    });
 
     server.on('connection', (socket) => {
         sockets.add(socket);
@@ -697,6 +739,11 @@ export async function startRelay(options = {}) {
             return;
         }
         const peer = `${socket.remoteAddress}:${socket.remotePort}`;
+        if (expectedTokenBuf && !tokenMatches(cookieToken(req)) && !tokenMatches(url.searchParams.get('relayToken'))) {
+            log(`http: refused an unauthenticated WebSocket from ${peer}`);
+            refuseUpgrade(socket, '403 Forbidden');
+            return;
+        }
         if (!originAllowed(req, allowedOrigins, ownNames)) {
             log(`http: refused a WebSocket from ${peer}, origin ${req.headers.origin}`);
             refuseUpgrade(socket, '403 Forbidden');

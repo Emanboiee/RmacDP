@@ -52,16 +52,16 @@ case "precheck":
     case "offConsoleTarget":
         entries = [
             ConsoleSessionEntry(userName: "test", userID: 504, onConsole: false),
-            ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: true),
+            ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: true),
         ]
     case "currentOnly":
         entries = [
-            ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: true),
+            ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: true),
         ]
     case "targetOnConsole":
         entries = [
             ConsoleSessionEntry(userName: "test", userID: 504, onConsole: true),
-            ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: false),
+            ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: false),
         ]
     case "otherOnConsole":
         entries = [
@@ -70,12 +70,12 @@ case "precheck":
         ]
     case "twoOnConsole":
         entries = [
-            ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: true),
+            ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: true),
             ConsoleSessionEntry(userName: "test", userID: 504, onConsole: true),
         ]
     case "malformed":
         entries = [
-            ConsoleSessionEntry(userName: "kyson", userID: 501, onConsole: nil),
+            ConsoleSessionEntry(userName: "owner", userID: 501, onConsole: nil),
         ]
     default:
         entries = nil

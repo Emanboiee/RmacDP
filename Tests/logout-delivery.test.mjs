@@ -149,19 +149,19 @@ describe('LogoutDelivery chord', () => {
 
 describe('LogoutDelivery identity', () => {
     it('matches the target short name case-insensitively, around whitespace', () => {
-        assert.equal(identity('kyson', 'kyson'), 'match');
-        assert.equal(identity('Kyson', 'kYsOn'), 'match');
-        assert.equal(identity('  kyson  ', '\tkyson\n'), 'match');
+        assert.equal(identity('owner', 'owner'), 'match');
+        assert.equal(identity('Owner', 'oWnEr'), 'match');
+        assert.equal(identity('  owner  ', '\towner\n'), 'match');
     });
 
     it('fails closed for another account, an empty side, or a placeholder', () => {
-        assert.equal(identity('kyson', 'someone-else'), 'reject');
-        assert.equal(identity('', 'kyson'), 'reject');
-        assert.equal(identity('kyson', ''), 'reject');
-        assert.equal(identity('kyson', '   '), 'reject');
-        assert.equal(identity('kyson', '—'), 'reject');
-        assert.equal(identity('kyson', 'System Administrator'), 'reject');
-        assert.equal(run('identity-missing', 'kyson'), 'reject');
+        assert.equal(identity('owner', 'someone-else'), 'reject');
+        assert.equal(identity('', 'owner'), 'reject');
+        assert.equal(identity('owner', ''), 'reject');
+        assert.equal(identity('owner', '   '), 'reject');
+        assert.equal(identity('owner', '—'), 'reject');
+        assert.equal(identity('owner', 'System Administrator'), 'reject');
+        assert.equal(run('identity-missing', 'owner'), 'reject');
     });
 });
 

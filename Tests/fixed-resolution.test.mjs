@@ -153,7 +153,7 @@ case "account":
         consoleEntries: entries(args[7]),
         consoleDeviceOwnerUID: optionalUid(args[8]),
         processTableOutput: text(args[9]).map(decoded),
-        currentUserName: "kyson", currentUserID: 501,
+        currentUserName: "owner", currentUserID: 501,
         targetUserName: args[1], targetUserID: uid_t(args[2])!,
         currentSessionOnConsole: args.count > 10 ? optionalBool(args[10]) : nil,
         currentSessionUserName: args.count > 11 ? text(args[11]) : nil,
@@ -260,17 +260,17 @@ test('missing console evidence is unknown, never off-console', () => {
 });
 
 test('console owner needs a real name and compares case-insensitively', () => {
-    assert.equal(guard('owner', '-', 'kyson'), 'unknown');
-    assert.equal(guard('owner', '', 'kyson'), 'unknown');
-    assert.equal(guard('owner', 'Kyson', 'kyson'), 'currentUser');
-    assert.equal(guard('owner', 'someone', 'kyson'), 'anotherUser');
+    assert.equal(guard('owner', '-', 'owner'), 'unknown');
+    assert.equal(guard('owner', '', 'owner'), 'unknown');
+    assert.equal(guard('owner', 'Owner', 'owner'), 'currentUser');
+    assert.equal(guard('owner', 'someone', 'owner'), 'anotherUser');
 });
 
 test('who matches the account name exactly, not as a substring', () => {
-    const output = 'kyson    console  Dec 12 09:00\nkyson2   ttys001  Dec 12 09:01\n';
-    assert.equal(guard('who', 'kyson', base64(output)), 'listed');
-    assert.equal(guard('who', 'KYSON', base64(output)), 'listed');
-    assert.equal(guard('who', 'kys', base64(output)), 'not-listed');
+    const output = 'owner    console  Dec 12 09:00\nowner2   ttys001  Dec 12 09:01\n';
+    assert.equal(guard('who', 'owner', base64(output)), 'listed');
+    assert.equal(guard('who', 'OWNER', base64(output)), 'listed');
+    assert.equal(guard('who', 'own', base64(output)), 'not-listed');
     assert.equal(guard('who', 'other', base64(output)), 'not-listed');
 });
 
@@ -297,27 +297,27 @@ test('/dev/console must belong to the current uid', () => {
     assert.equal(guard('device', '-', '501'), 'unknown');
 });
 
-const cleanList = 'kyson/501/true';
+const cleanList = 'owner/501/true';
 
 test('the session list needs exactly one on-console entry for the current user', () => {
-    assert.equal(guard('list', cleanList, 'kyson', '501', 'test', '504'),
+    assert.equal(guard('list', cleanList, 'owner', '501', 'test', '504'),
                  'currentUserOnConsole');
-    assert.equal(guard('list', 'kyson/501/false', 'kyson', '501', 'test', '504'), 'invalid');
-    assert.equal(guard('list', 'kyson/501/true;other/502/true', 'kyson', '501', 'test', '504'),
+    assert.equal(guard('list', 'owner/501/false', 'owner', '501', 'test', '504'), 'invalid');
+    assert.equal(guard('list', 'owner/501/true;other/502/true', 'owner', '501', 'test', '504'),
                  'invalid');
-    assert.equal(guard('list', 'other/502/true', 'kyson', '501', 'test', '504'),
+    assert.equal(guard('list', 'other/502/true', 'owner', '501', 'test', '504'),
                  'currentUserNotOnConsole');
-    assert.equal(guard('list', '-', 'kyson', '501', 'test', '504'), 'invalid');
-    assert.equal(guard('list', '', 'kyson', '501', 'test', '504'), 'invalid');
-    assert.equal(guard('list', 'kyson/501/-', 'kyson', '501', 'test', '504'), 'invalid');
+    assert.equal(guard('list', '-', 'owner', '501', 'test', '504'), 'invalid');
+    assert.equal(guard('list', '', 'owner', '501', 'test', '504'), 'invalid');
+    assert.equal(guard('list', 'owner/501/-', 'owner', '501', 'test', '504'), 'invalid');
 });
 
 test('the target anywhere in the session list counts as signed in', () => {
-    assert.equal(guard('list', 'kyson/501/true;test/504/false', 'kyson', '501', 'test', '504'),
+    assert.equal(guard('list', 'owner/501/true;test/504/false', 'owner', '501', 'test', '504'),
                  'targetPresent');
-    assert.equal(guard('list', 'kyson/501/true;someone/504/false', 'kyson', '501', 'test', '504'),
+    assert.equal(guard('list', 'owner/501/true;someone/504/false', 'owner', '501', 'test', '504'),
                  'targetPresent');
-    assert.equal(guard('list', 'kyson/501/true;test/-/false', 'kyson', '501', 'test', '504'),
+    assert.equal(guard('list', 'owner/501/true;test/-/false', 'owner', '501', 'test', '504'),
                  'targetPresent');
 });
 
@@ -336,7 +336,7 @@ test('the loginwindow table must show the current user and no target', () => {
     assert.equal(guard('loginwindow', base64('not-a-uid /bin/sh\n'), '501', '504'), 'invalid');
 });
 
-const cleanWho = base64('kyson console Dec 12 09:00\n');
+const cleanWho = base64('owner console Dec 12 09:00\n');
 const domain125 = base64('Could not print domain: 125: Domain does not support specified action');
 
 // account(targetName, targetUID, whoStatus, whoOutput, launchctlStatus,
@@ -349,12 +349,12 @@ test('125 plus all five independent readings proves logout', () => {
 });
 
 test('stale Screen Sharing console entry in who and off-console SessionInfo are tolerated when loginwindow + launchctl prove logout', () => {
-    const staleWho = base64('kyson console Dec 13 00:24\ntest console Dec 13 00:26\n');
-    const staleList = 'test/504/false;kyson/501/true';
+    const staleWho = base64('owner console Dec 13 00:24\ntest console Dec 13 00:26\n');
+    const staleList = 'test/504/false;owner/501/true';
     assert.equal(account('0', staleWho, '125', domain125, cleanList, '501', cleanWindow), 'loggedOut');
     assert.equal(account('0', staleWho, '125', domain125, staleList, '0', cleanWindow), 'loggedOut');
     // Still refuses if target is on console, owns /dev/console, has a loginwindow, or has a live GUI domain
-    assert.equal(account('0', staleWho, '125', domain125, 'test/504/true;kyson/501/false', '501', cleanWindow), 'loggedIn');
+    assert.equal(account('0', staleWho, '125', domain125, 'test/504/true;owner/501/false', '501', cleanWindow), 'loggedIn');
     assert.equal(account('0', staleWho, '125', domain125, staleList, '504', cleanWindow), 'loggedIn');
     assert.equal(account('0', staleWho, '125', domain125, staleList, '0', base64(loginwindow(501) + loginwindow(504))), 'loggedIn');
     assert.equal(account('0', staleWho, '0', base64(''), staleList, '0', cleanWindow), 'loggedIn');
@@ -365,7 +365,7 @@ test('125 never allows when any independent reading is missing or unclear', () =
         ['1', cleanWho, '125', domain125, cleanList, '501', cleanWindow],
         ['-', '-', '125', domain125, cleanList, '501', cleanWindow],
         ['0', cleanWho, '125', domain125, '-', '501', cleanWindow],
-        ['0', cleanWho, '125', domain125, 'kyson/501/-', '501', cleanWindow],
+        ['0', cleanWho, '125', domain125, 'owner/501/-', '501', cleanWindow],
         ['0', cleanWho, '125', domain125, cleanList, '-', cleanWindow],
         ['0', cleanWho, '125', domain125, cleanList, '502', cleanWindow],
         ['0', cleanWho, '125', domain125, cleanList, '501', '-'],
@@ -389,7 +389,7 @@ test('any positive evidence of the target session refuses even at 125', () => {
     assert.equal(account('0', base64('test ttys002 Dec 12 09:02\n'), '125', domain125,
                          cleanList, '501', cleanWindow), 'loggedIn');
     assert.equal(account('0', cleanWho, '125', domain125,
-                         'kyson/501/false;test/504/true', '501', cleanWindow), 'loggedIn');
+                         'owner/501/false;test/504/true', '501', cleanWindow), 'loggedIn');
     assert.equal(account('0', cleanWho, '125', domain125, cleanList, '501',
                          base64(loginwindow(501) + loginwindow(504))), 'loggedIn');
     assert.equal(account('0', cleanWho, '0', base64(''), cleanList, '501', cleanWindow),
@@ -406,7 +406,7 @@ test('a cleanly absent domain keeps the prior who rule', () => {
 
 // loginwindow's unified log: a session dictionary names the account that
 // owned a PID, and LogoutComplete ends it. A line from the real live case:
-// test's off-console session 88935 logged out at 16:10:36 while kyson was on
+// test's off-console session 88935 logged out at 16:10:36 while owner was on
 // the console and /dev/console still belonged to test.
 const sessionDictionary = (pid, uid, name) => [
     `2026-12-13 16:05:10.000000-0800 localhost loginwindow[${pid}]: buildSessionDictionary: final sessionDictionary {`,
@@ -420,45 +420,45 @@ const sessionDictionary = (pid, uid, name) => [
 const logoutComplete = (pid) =>
     `2026-12-13 16:10:36.000000-0800 localhost loginwindow[${pid}]: ************* logout state: LogoutComplete`;
 const liveLog = base64(sessionDictionary(88935, 504, 'test') + '\n' + logoutComplete(88935));
-const liveWho = base64('kyson console Dec 13 16:00\ntest console Dec 13 16:05\ntest console Dec 13 16:05\n');
-const liveEntries = 'kyson/501/true;test/504/false';
+const liveWho = base64('owner console Dec 13 16:00\ntest console Dec 13 16:05\ntest console Dec 13 16:05\n');
+const liveEntries = 'owner/501/true;test/504/false';
 
 test('the live stale test session resolves from loginwindow\'s correlated logout', () => {
     assert.equal(account('0', liveWho, '125', domain125, liveEntries, '504', cleanWindow,
-                         'true', 'kyson', liveLog), 'loggedOut');
+                         'true', 'owner', liveLog), 'loggedOut');
     // The same case with the stale SessionInfo entry already gone: the log
     // alone still classifies after RmacDP relaunches and the PID is gone.
     assert.equal(account('0', cleanWho, '125', domain125, cleanList, '504', cleanWindow,
-                         'true', 'kyson', liveLog), 'loggedOut');
+                         'true', 'owner', liveLog), 'loggedOut');
 });
 
 test('a target-owned /dev/console is never ignored without the logout record', () => {
     assert.equal(account('0', liveWho, '125', domain125, liveEntries, '504', cleanWindow,
-                         'true', 'kyson', '-'), 'loggedIn');
+                         'true', 'owner', '-'), 'loggedIn');
     assert.equal(account('0', cleanWho, '125', domain125, cleanList, '504', cleanWindow,
-                         'true', 'kyson', '-'), 'unknown');
+                         'true', 'owner', '-'), 'unknown');
 });
 
 test('a newer target login after LogoutComplete refuses', () => {
     const relogin = base64(sessionDictionary(88935, 504, 'test') + '\n' + logoutComplete(88935)
         + '\n' + sessionDictionary(90000, 504, 'test'));
     assert.equal(account('0', liveWho, '125', domain125, liveEntries, '504', cleanWindow,
-                         'true', 'kyson', relogin), 'loggedIn');
+                         'true', 'owner', relogin), 'loggedIn');
 });
 
 test('LogoutComplete for another account is not target evidence', () => {
     const other = base64(sessionDictionary(70000, 502, 'other') + '\n' + logoutComplete(70000));
     assert.equal(account('0', liveWho, '125', domain125, liveEntries, '504', cleanWindow,
-                         'true', 'kyson', other), 'loggedIn');
+                         'true', 'owner', other), 'loggedIn');
 });
 
 test('the target on console still refuses even with a logout record', () => {
-    assert.equal(account('0', liveWho, '125', domain125, 'kyson/501/true;test/504/true', '504',
-                         cleanWindow, 'true', 'kyson', liveLog), 'loggedIn');
+    assert.equal(account('0', liveWho, '125', domain125, 'owner/501/true;test/504/true', '504',
+                         cleanWindow, 'true', 'owner', liveLog), 'loggedIn');
 });
 
 test('CG must agree the current user is on console before the log can allow', () => {
-    for (const [onConsole, name] of [['false', 'kyson'], ['true', 'someone'], ['-', '-']]) {
+    for (const [onConsole, name] of [['false', 'owner'], ['true', 'someone'], ['-', '-']]) {
         assert.equal(account('0', cleanWho, '125', domain125, cleanList, '504', cleanWindow,
                              onConsole, name, liveLog), 'unknown',
                      `${onConsole} ${name}`);
@@ -467,7 +467,7 @@ test('CG must agree the current user is on console before the log can allow', ()
 
 test('an unrelated /dev/console owner refuses', () => {
     assert.equal(account('0', cleanWho, '125', domain125, cleanList, '502', cleanWindow,
-                         'true', 'kyson', liveLog), 'unknown');
+                         'true', 'owner', liveLog), 'unknown');
 });
 
 test('loginwindow log parser correlates identity and logout by PID', () => {
