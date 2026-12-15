@@ -205,9 +205,10 @@ test('shared agent replacement checks loaded jobs, including other accounts, wit
     assert.equal(check(0,0).status, 0, 'fresh install');
     fs.mkdirSync(path.join(dir, 'agent'));
     assert.equal(check(112,113).status, 0, 'no domain or service');
+    assert.equal(check(125,112).status, 0, 'signed-out gui domain returns 125 on macOS 26+');
     assert.match(check(0,112).stderr, /sign out of 501/);
     assert.match(check(113,0).stderr, /sign out of 502/);
-    for (const code of [1,125,127]) {
+    for (const code of [1,127]) {
         assert.match(check(code,112).stderr, /Could not check/);
     }
     assert.ok(installerSource.indexOf('if ! rmacdp_agent_current') < installerSource.indexOf('install -d -o root'));

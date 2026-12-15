@@ -179,6 +179,14 @@ rmacdp_job_absent() {
     else
         case $? in
             112|113) return 0 ;; # No GUI domain or no such service.
+            125)
+                # macOS returns 125 ("Domain does not support specified action")
+                # for a signed-out user's gui/<uid> domain; corroborate with ps.
+                if ! /bin/ps -u "$1" -o comm= 2>/dev/null | /usr/bin/grep -qE '(^|/)loginwindow$|RmacDP Logout Agent'; then
+                    return 0
+                fi
+                return 1
+                ;;
             *) return 2 ;;
         esac
     fi
