@@ -2077,6 +2077,15 @@
             return UI.rfb.ardSetManualVideoPaused(!!paused);
         };
 
+        // Local-only viewOnly toggle for Pause/Resume Video: blocks local
+        // viewer clicks/keys without sending ardSetMode to screensharingd,
+        // which would otherwise reset remote HID state and interrupt macros.
+        window.__rmacdpSetLocalViewOnly = (viewOnly) => {
+            if (!UI.rfb) return false;
+            UI.rfb.viewOnly = !!viewOnly;
+            return true;
+        };
+
         // =============================================================
         //  Wrap UI.disconnect — inhibit on manual disconnect
         // =============================================================

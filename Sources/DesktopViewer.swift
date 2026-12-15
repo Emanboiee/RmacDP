@@ -1811,17 +1811,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 self.resetManualVideoPause()
             case .paused, .resumed:
                 self.manualVideoPaused = wantPaused
-                let wantControl = !wantPaused ? "true" : "false"
                 self.webView.evaluateJavaScript(
-                    """
-                    (() => {
-                      const shared = document.getElementById('noVNC_setting_shared');
-                      if (shared && !shared.disabled && shared.checked !== \(wantControl)) {
-                        shared.checked = \(wantControl);
-                        shared.dispatchEvent(new Event('change', { bubbles: true }));
-                      }
-                    })();
-                    """,
+                    "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(\(flag));",
                     completionHandler: nil
                 )
                 if !wantPaused {
