@@ -322,6 +322,13 @@ final class RemoteLogoutAgent {
             writeAck("\(nonce):err:Session or request changed before logout.")
             return
         }
+        if let before = onBeforeLogout {
+            before()
+            guard isOffConsole else {
+                writeAck("\(nonce):err:Refused: session moved to the physical display.")
+                return
+            }
+        }
         var errorDict: NSDictionary?
         let script = preparedLogoutScript ?? Self.makeLogoutScript()
         if script?.executeAndReturnError(&errorDict) != nil {
@@ -361,6 +368,51 @@ final class RemoteLogoutAgent {
 }
 
 let agent = RemoteLogoutAgent()
+
+/// Closes regular user apps in this off-console session before kAEReallyLogOut
+/// so stubborn apps (e.g. RobloxPlayer) cannot block or abort macOS logout.
+/// Runs sequentially before loginwindow logout so WindowServer teardown never races.
+func terminateUserAppsBeforeLogout() {
+    let myPID = getpid()
+    let protectedBundles: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.systemuiserver",
+    ]
+    let targets = NSWorkspace.shared.runningApplications.filter { app in
+        app.activationPolicy == .regular
+            && app.processIdentifier != myPID
+            && !app.isTerminated
+            && !protectedBundles.contains(app.bundleIdentifier?.lowercased() ?? "")
+    }
+    guard !targets.isEmpty else { return }
+
+    // Step 1: Ask every regular app to quit gracefully (up to 3.0s).
+    for app in targets {
+        _ = app.terminate()
+    }
+    let gracefulDeadline = Date().addingTimeInterval(3.0)
+    while Date() < gracefulDeadline, targets.contains(where: { !$0.isTerminated }) {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
+    }
+
+    // Step 2: Force-terminate any stubborn app that ignored quit (up to 1.5s).
+    let stubborn = targets.filter { !$0.isTerminated }
+    if !stubborn.isEmpty {
+        for app in stubborn {
+            _ = app.forceTerminate()
+        }
+        let forceDeadline = Date().addingTimeInterval(1.5)
+        while Date() < forceDeadline, stubborn.contains(where: { !$0.isTerminated }) {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
+        }
+        // Brief settle so WindowServer cleans up force-closed surfaces before kAEReallyLogOut.
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+}
+
+agent.onBeforeLogout = { terminateUserAppsBeforeLogout() }
 if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
     var compileErr: NSDictionary?
     _ = prewarmed.compileAndReturnError(&compileErr)
