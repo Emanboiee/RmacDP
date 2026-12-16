@@ -2528,6 +2528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// The single automatic reconnect never offers another logout, even if a
     /// new login appears in the race.
     private var suppressLogoutReconnectOffer = false
+    private var connectWithoutFixedResolution = false
     /// One bounded completion poll per account. A logout keeps being watched
     /// after its viewer closes, and a reopened viewer cancels the old watch.
     private var logoutCompletionTimers: [uid_t: Timer] = [:]
@@ -3747,6 +3748,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let closing = Array(desktopViewers.keys)
         if !loggingOut || !logsOutOnClose {
             // Opt-out and safety paths close the viewers and keep every login.
+            // Allow the user to reconnect to that still-running session afterwards.
+            logoutReconnectOffers = LogoutReconnectOfferRegistry()
             // Include attempts whose viewer already closed while their delayed
             // helper request is still pending.
             let cancelTracking = Set(desktopViewers.keys).union(logoutAttempts.keys)
@@ -4338,15 +4341,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             logoutReconnectOffers.markOffered(fingerprint)
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Log Out \(username) & Reconnect?"
-            alert.informativeText = "\(username) is signed in on this Mac, so a fixed resolution cannot connect. Logging out closes \(username)’s open apps and unsaved work. RmacDP verifies the logout, then reconnects once with the same account and display settings."
-            alert.addButton(withTitle: "Cancel")
+            alert.messageText = "\(username) is already signed in"
+            alert.informativeText = "\(username) is already running a desktop session, so a fixed resolution cannot be requested without logging out first.\n\nChoose Reconnect As-Is to reattach to \(username)’s running desktop without closing apps, or Log Out & Reconnect to close open apps and unsaved work and start fresh at the selected resolution."
+            alert.addButton(withTitle: "Reconnect As-Is")
             alert.addButton(withTitle: "Log Out & Reconnect")
+            alert.addButton(withTitle: "Cancel")
             alert.beginSheetModal(for: window) { [weak self] response in
-                guard let self, response == .alertSecondButtonReturn else { return }
-                self.startLogoutAndReconnect(username: username, userID: userID,
-                                             configuration: configuration,
-                                             fingerprint: fingerprint)
+                guard let self else { return }
+                switch response {
+                case .alertFirstButtonReturn:
+                    self.connectWithoutFixedResolution = true
+                    self.openViewer(username: username)
+                case .alertSecondButtonReturn:
+                    self.startLogoutAndReconnect(username: username, userID: userID,
+                                                 configuration: configuration,
+                                                 fingerprint: fingerprint)
+                default:
+                    break
+                }
             }
         }
     }
@@ -4855,7 +4867,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // A single fixed size is the only request that can re-mode the console
         // panel without a second display to explain it. Guard it before any
         // connection is attempted; unknown evidence refuses.
-        let requestedDisplays = experimentalViewerResolutions
+        let skipFixedResolution = connectWithoutFixedResolution
+        connectWithoutFixedResolution = false
+        let requestedDisplays = skipFixedResolution ? [] : experimentalViewerResolutions
         let ticket = UUID()
         connectionTicket = ticket
         let suppressOffer = suppressLogoutReconnectOffer
