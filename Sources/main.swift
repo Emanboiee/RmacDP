@@ -358,7 +358,10 @@ struct FixedResolutionGuard: Equatable {
             sawLine = true
             let parts = trimmed.split(separator: " ", maxSplits: 1,
                                       omittingEmptySubsequences: true)
-            guard parts.count == 2, let uid = uid_t(String(parts[0])) else {
+            // macOS `ps -o uid=` prints `nobody` (UID 4294967294) as signed `-2`.
+            guard parts.count == 2,
+                  let uid = uid_t(String(parts[0]))
+                    ?? Int32(String(parts[0])).map({ uid_t(bitPattern: $0) }) else {
                 return .invalid
             }
             let comm = String(parts[1]).trimmingCharacters(in: .whitespaces)
