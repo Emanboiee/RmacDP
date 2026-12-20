@@ -175,6 +175,41 @@ rmacdp_lite_validate_target() {
 }
 
 rmacdp_lite_console_user() {
+    # Screen Sharing logins overwrite /dev/console ownership, so read the true
+    # physical console owner (sole entry with kCGSSessionOnConsoleKey : TRUE).
+    local console_uid
+    console_uid=$(/usr/sbin/scutil <<'SCUTIL' 2>/dev/null | awk '
+        /SessionInfo[ \t]*:[ \t]*<array>[ \t]*\{/ { in_sessions = 1; next }
+        in_sessions && /^[ \t]*[0-9]+[ \t]*:[ \t]*<dictionary>[ \t]*\{/ {
+            in_entry = 1; on_console = ""; uid = ""; next
+        }
+        in_entry && /kCGSSessionOnConsoleKey[ \t]*:/ {
+            val = $0; sub(/^[^:]*:[ \t]*/, "", val); gsub(/[ \t]+$/, "", val)
+            on_console = val; next
+        }
+        in_entry && /kCGSSessionUserIDKey[ \t]*:/ {
+            val = $0; sub(/^[^:]*:[ \t]*/, "", val); gsub(/[^0-9]/, "", val)
+            uid = val; next
+        }
+        in_entry && /^[ \t]*\}/ {
+            if (on_console == "TRUE") {
+                count++
+                found = uid
+            }
+            in_entry = 0; next
+        }
+        in_sessions && /^[ \t]*\}/ { in_sessions = 0; next }
+        END {
+            if (count == 1 && found ~ /^[0-9]+$/) print found
+        }
+    '
+show State:/Users/ConsoleUser
+SCUTIL
+)
+    if [[ "$console_uid" =~ ^[0-9]+$ ]]; then
+        id -un "$console_uid" 2>/dev/null || true
+        return 0
+    fi
     stat -f '%Su' /dev/console 2>/dev/null || true
 }
 
@@ -222,14 +257,14 @@ rmacdp_lite_remove_marker() {
 rmacdp_lite_apply_defaults() {
     local target_name="$1"
     # Low-VRAM visual defaults scoped strictly to target_name.
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock mineffect -string scale || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock autohide-time-modifier -float 0 || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false || true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock mineffect -string scale 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock autohide-time-modifier -float 0 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false 2>/dev/null || true
 }
 
 rmacdp_lite_restore_defaults() {
