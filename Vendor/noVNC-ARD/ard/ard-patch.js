@@ -1544,12 +1544,54 @@ RFB.prototype.ardSetManualVideoPaused = function (paused) {
     return true;
 };
 
+// Export the minimal live RFB transport/encryption state so the localhost
+// relay can keep forwarding ForeignInputShield events while WKWebView is
+// hibernated during Pause Video.
+RFB.prototype.ardExportHibernateState = function () {
+    if (!this._rfbAppleARD || !this._ardEmbeddedViewer || this._ardHp != null) {
+        return null;
+    }
+    if (this._rfbConnectionState !== 'connected' || !this._sock || this._ardDisplaySwitch) {
+        return null;
+    }
+    if (!(this._fbWidth > 0 && this._fbHeight > 0)) {
+        return null;
+    }
+    const toHex = (bytes) => {
+        if (!bytes) return null;
+        let hex = '';
+        for (let i = 0; i < bytes.length; i++) {
+            hex += bytes[i].toString(16).padStart(2, '0');
+        }
+        return hex;
+    };
+    this._sock.flush();
+    const state = {
+        fbWidth: this._fbWidth,
+        fbHeight: this._fbHeight,
+        serverControlMode: this._ardServerControlMode ?? this._ardControlMode ?? 0,
+        encryptionEnabled: !!this._ardEncryptionEnabled,
+    };
+    if (state.encryptionEnabled) {
+        if (!this._ardSessionKey || !this._sock._encSendIV ||
+            typeof this._sock._encSendSeq !== 'number') {
+            return null;
+        }
+        state.sessionKeyHex = toHex(this._ardSessionKey);
+        state.sendIVHex = toHex(this._sock._encSendIV);
+        state.sendSeq = this._sock._encSendSeq;
+    } else if (this._ardAuthKey) {
+        state.authKeyHex = toHex(this._ardAuthKey);
+    }
+    return state;
+};
+
 // Receive-queue backpressure for embedded Standard ARD sessions: when the
 // server pushes high-bandwidth 3D frames faster than the paced JS decoder
-// drains them, pause AutoFBUpdate well before Websock's 40 MiB overflow
+// drains them, pause AutoFBUpdate well before Websock's 12 MiB overflow
 // limit and resume once the backlog drains.
-const ardBackpressureHighWater = 10 * 1024 * 1024;
-const ardBackpressureLowWater = 2 * 1024 * 1024;
+const ardBackpressureHighWater = 4 * 1024 * 1024;
+const ardBackpressureLowWater = 1 * 1024 * 1024;
 
 RFB.prototype._ardCheckReceiveBackpressure = function () {
     if (!this._rfbAppleARD || !this._ardEmbeddedViewer || this._ardHp != null) {

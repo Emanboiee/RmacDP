@@ -1,0 +1,311 @@
+#!/bin/bash
+# optimize-second-account.sh — Per-user "Lite Desktop" optimizer for a secondary
+# RmacDP macOS account.
+#
+# Disables strictly non-essential Apple consumer LaunchAgents (Widgets, Siri,
+# Apple Intelligence, iCloud/Photos/Calendar/Mail/Messages/HomeKit/Continuity,
+# Spotlight user indexers, Wallpaper Aerials) ONLY for the specified secondary
+# user's UID via `launchctl disable gui/<uid>/<label>` and `user/<uid>/<label>`.
+#
+# - Works with SIP 100% enabled (writes only to the target UID's launchd
+#   disabled overrides database; never modifies /System).
+# - Never touches the invoking user or the current console user.
+# - 100% reversible via `--restore <short_name>`.
+# - Takes effect on the target account's next sign-in.
+
+set -euo pipefail
+
+RMACDP_LITE_AGENTS=(
+    # Widgets, Notification Center, Wallpaper Aerials, UIKit widget host
+    com.apple.chronod
+    com.apple.notificationcenterui.agent
+    com.apple.uikitsystemapp
+    com.apple.wallpaper.agent
+
+    # Siri, Apple Intelligence, ML/Proactive/Suggestions/Telemetry/Ads
+    com.apple.Siri.agent
+    com.apple.assistantd
+    com.apple.assistant_service
+    com.apple.siriactionsd
+    com.apple.siriinferenced
+    com.apple.sirittsd
+    com.apple.duetexpertd
+    com.apple.suggestd
+    com.apple.parsecd
+    com.apple.parsec-fbf
+    com.apple.generativeexperiencesd
+    com.apple.ModelCatalogAgent
+    com.apple.mlhostd
+    com.apple.intelligenceplatformd
+    com.apple.knowledge-agent
+    com.apple.BiomeAgent
+    com.apple.biomesyncd
+    com.apple.triald
+    com.apple.ap.adprivacyd
+    com.apple.ap.promotedcontentd
+    com.apple.diagnosticextensionsd
+    com.apple.milod
+    com.apple.proactived
+    com.apple.tipsd
+    com.apple.helpd
+    com.apple.linkd
+    com.apple.donotdisturbd
+    com.apple.ContextStoreAgent
+    com.apple.stickersd
+
+    # Spotlight user indexers
+    com.apple.Spotlight
+    com.apple.corespotlightd
+    com.apple.metadata.mdbulkimport
+    com.apple.managedcorespotlightd
+
+    # iCloud, Photos, Media, Calendar, Reminders, Contacts, Messages, HomeKit, Maps
+    com.apple.cloudd
+    com.apple.bird
+    com.apple.cloudphotod
+    com.apple.photolibraryd
+    com.apple.photoanalysisd
+    com.apple.mediaanalysisd
+    com.apple.mediaremoteagent
+    com.apple.homed
+    com.apple.remindd
+    com.apple.calaccessd
+    com.apple.contactsd
+    com.apple.AddressBook.SourceSync
+    com.apple.imagent
+    com.apple.telephonyutilities.callservicesd
+    com.apple.CallHistorySyncHelper
+    com.apple.CallHistoryPluginHelper
+    com.apple.weatherd
+    com.apple.routined
+    com.apple.findmy.findmylocateagent
+    com.apple.icloud.findmydeviced.findmydevice-user-agent
+    com.apple.icloud.searchpartyuseragent
+    com.apple.maps.destinationd
+    com.apple.email.maild
+    com.apple.voicememod
+    com.apple.newsd
+    com.apple.gamed
+    com.apple.itunescloudd
+    com.apple.AMPLibraryAgent
+    com.apple.AMPArtworkAgent
+
+    # Continuity, Handoff, AirDrop, AirPlay, ScreenTime, Store, Updates
+    com.apple.sharingd
+    com.apple.rapportd
+    com.apple.replayd
+    com.apple.AirPlayUIAgent
+    com.apple.CoreLocationAgent
+    com.apple.ScreenTimeAgent
+    com.apple.studentd
+    com.apple.passd
+    com.apple.StatusKitAgent
+    com.apple.SoftwareUpdateNotificationManager
+    com.apple.appstoreagent
+    com.apple.FolderActionsDispatcher
+    com.apple.CommCenter
+    com.apple.SafariBookmarksSyncAgent
+    com.apple.Safari.History
+    com.apple.syncdefaultsd
+    com.apple.identityservicesd
+    com.apple.amsaccountsd
+    com.apple.amsengagementd
+    com.apple.appleaccountd
+    com.apple.cdpd
+    com.apple.followupd
+    com.apple.commerce
+    com.apple.managedappdistributionagent
+    com.apple.replicatord
+    com.apple.sidecar-relay
+    com.apple.transparencyd
+    com.apple.protectedcloudstorage.protectedcloudkeysyncing
+    com.apple.EscrowSecurityAlert
+    com.apple.apfsuseragent
+    com.apple.icdd
+)
+
+rmacdp_lite_usage() {
+    cat <<'EOF'
+Usage:
+  sudo bash optimize-second-account.sh --apply <short_name> [--dry-run]
+  sudo bash optimize-second-account.sh --restore <short_name> [--dry-run]
+  bash optimize-second-account.sh --status <short_name>
+
+Options:
+  --apply <short_name>    Disable non-essential consumer macOS LaunchAgents and
+                          enable low-VRAM UI defaults for <short_name> only.
+  --restore <short_name>  Re-enable all LaunchAgents and restore UI defaults.
+  --status <short_name>   Show how many Lite Desktop agents are disabled.
+  --dry-run               Print actions without changing system state.
+EOF
+}
+
+rmacdp_lite_is_plain_short_name() {
+    local name="${1:-}"
+    [[ -n "$name" && "$name" != -* && "$name" =~ ^[A-Za-z0-9._-]+$ ]]
+}
+
+rmacdp_lite_validate_target() {
+    local target_name="${1:-}"
+    local target_uid="${2:-}"
+    local invoker_name="${3:-}"
+    local console_name="${4:-}"
+
+    if ! rmacdp_lite_is_plain_short_name "$target_name"; then
+        printf 'refused: invalid short account name: %s\n' "$target_name" >&2
+        return 1
+    fi
+    if [[ "$target_name" == "root" ]]; then
+        printf 'refused: cannot target root\n' >&2
+        return 1
+    fi
+    if [[ ! "$target_uid" =~ ^[0-9]+$ ]] || (( target_uid < 501 )); then
+        printf 'refused: target UID must be a regular macOS user (>= 501), got %s\n' "$target_uid" >&2
+        return 1
+    fi
+    if [[ -n "$invoker_name" && "$target_name" == "$invoker_name" ]]; then
+        printf 'refused: target account %s is the invoking user\n' "$target_name" >&2
+        return 1
+    fi
+    if [[ -n "$console_name" && "$target_name" == "$console_name" ]]; then
+        printf 'refused: target account %s currently owns the physical display\n' "$target_name" >&2
+        return 1
+    fi
+    return 0
+}
+
+rmacdp_lite_console_user() {
+    stat -f '%Su' /dev/console 2>/dev/null || true
+}
+
+rmacdp_lite_run() {
+    if [[ "$DRY_RUN" == "1" ]]; then
+        printf '[dry-run]'
+        printf ' %q' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+rmacdp_lite_apply_defaults() {
+    local target_name="$1"
+    # Low-VRAM visual defaults scoped strictly to target_name.
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock mineffect -string scale
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock autohide-time-modifier -float 0
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false
+}
+
+rmacdp_lite_restore_defaults() {
+    local target_name="$1"
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.universalaccess reduceTransparency 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.universalaccess reduceMotion 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.dock launchanim 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.dock mineffect 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.dock autohide-time-modifier 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager GloballyEnabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Siri StatusMenuVisible 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.assistant.support "Assistant Enabled" 2>/dev/null || true
+}
+
+rmacdp_lite_main() {
+    local mode=""
+    local target_name=""
+    DRY_RUN=0
+
+    while (( $# > 0 )); do
+        case "$1" in
+            --apply|--restore|--status)
+                if [[ -n "$mode" || $# -lt 2 ]]; then
+                    rmacdp_lite_usage >&2
+                    return 2
+                fi
+                mode="${1#--}"
+                target_name="$2"
+                shift 2
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -h|--help)
+                rmacdp_lite_usage
+                return 0
+                ;;
+            *)
+                printf 'Unknown argument: %s\n' "$1" >&2
+                rmacdp_lite_usage >&2
+                return 2
+                ;;
+        esac
+    done
+
+    if [[ -z "$mode" || -z "$target_name" ]]; then
+        rmacdp_lite_usage >&2
+        return 2
+    fi
+
+    local target_uid
+    target_uid=$(id -u "$target_name" 2>/dev/null || true)
+    if [[ -z "$target_uid" ]]; then
+        printf 'error: account not found: %s\n' "$target_name" >&2
+        return 1
+    fi
+
+    local invoker_name="${SUDO_USER:-$(id -un)}"
+    local console_name
+    console_name=$(rmacdp_lite_console_user)
+    rmacdp_lite_validate_target "$target_name" "$target_uid" "$invoker_name" "$console_name"
+
+    if [[ "$mode" == "status" ]]; then
+        local disabled_dump
+        disabled_dump=$(launchctl print-disabled "user/$target_uid" 2>/dev/null || true)
+        local count=0
+        local total=${#RMACDP_LITE_AGENTS[@]}
+        for label in "${RMACDP_LITE_AGENTS[@]}"; do
+            if printf '%s\n' "$disabled_dump" | grep -Fq "\"$label\" => disabled"; then
+                count=$((count + 1))
+            fi
+        done
+        printf 'Lite Desktop status for %s (UID %s): %d / %d bloat LaunchAgents disabled\n' \
+            "$target_name" "$target_uid" "$count" "$total"
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" != "1" && "$(id -u)" -ne 0 ]]; then
+        printf 'error: --%s must be run with sudo so launchd overrides for UID %s can be written.\n' \
+            "$mode" "$target_uid" >&2
+        return 1
+    fi
+
+    local verb="disable"
+    [[ "$mode" == "restore" ]] && verb="enable"
+
+    local changed=0
+    for label in "${RMACDP_LITE_AGENTS[@]}"; do
+        rmacdp_lite_run launchctl "$verb" "gui/$target_uid/$label" 2>/dev/null || true
+        rmacdp_lite_run launchctl "$verb" "user/$target_uid/$label" 2>/dev/null || true
+        changed=$((changed + 1))
+    done
+
+    if [[ "$mode" == "apply" ]]; then
+        rmacdp_lite_apply_defaults "$target_name"
+        printf 'Applied Lite Desktop mode to %s (UID %s): %d LaunchAgents disabled + low-VRAM defaults set.\n' \
+            "$target_name" "$target_uid" "$changed"
+        printf 'Sign %s out and back in for full memory savings to take effect.\n' "$target_name"
+    else
+        rmacdp_lite_restore_defaults "$target_name"
+        printf 'Restored standard desktop mode for %s (UID %s): %d LaunchAgents re-enabled + defaults restored.\n' \
+            "$target_name" "$target_uid" "$changed"
+        printf 'Sign %s out and back in to restore all services.\n' "$target_name"
+    fi
+}
+
+if [[ "${RMACDP_LITE_LIB_ONLY:-0}" != "1" ]]; then
+    rmacdp_lite_main "$@"
+fi

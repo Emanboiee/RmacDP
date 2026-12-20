@@ -531,7 +531,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 throw StartupError.missingResources
             }
             process.executableURL = URL(fileURLWithPath: node)
-            process.arguments = [script.path, String(port)] + (gated ? ["--prepare"] : [])
+            process.arguments = [
+                "--max-old-space-size=48",
+                "--max-semi-space-size=2",
+                script.path,
+                String(port),
+            ] + (gated ? ["--prepare"] : [])
             var env = ProcessInfo.processInfo.environment
             env["RMACDP_RELAY_TOKEN"] = token
             process.environment = env
@@ -552,7 +557,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var errorOutput: Pipe { relay.errorOutput }
     private let logger = Logger(subsystem: "local.rmacdp.app", category: "viewer")
     private let window: NSWindow
-    private let webView: WKWebView
+    private var webView: WKWebView!
     private var expectedURL: URL?
     /// Account this viewer connects to. Set before start(relayPort:).
     var targetAccount: String = ""
@@ -688,6 +693,16 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// while the viewer window is occluded or unfocused.
     private var latencyActivity: NSObjectProtocol?
     private var manualVideoPaused = false
+    private var webViewHibernated = false
+    private var hibernateOverlay: NSView?
+    private let initialUsername: String
+    private var savedPassword: String?
+    private var relayHTTPPort: UInt16?
+    private let relaySession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4
+        return URLSession(configuration: cfg)
+    }()
     private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
 
@@ -703,6 +718,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     init(username: String, password: String? = nil, relay: Relay? = nil) {
         self.relay = relay ?? Relay()
+#if RMACDP_EXPERIMENTAL
+        self.initialUsername = username
+#endif
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         if let json = try? JSONEncoder().encode(username),
@@ -827,8 +845,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         webView.navigationDelegate = self
         // WKWebView takes its own configuration at init, so everything added
         // after the web view exists must go through webView.configuration.
-        webView.configuration.userContentController.add(self, name: Self.messageName)
-        webView.configuration.userContentController.addUserScript(WKUserScript(source: """
+        installFirstFrameObserver(on: webView.configuration.userContentController)
+    }
+
+    private func installFirstFrameObserver(on controller: WKUserContentController) {
+        controller.add(self, name: Self.messageName)
+        controller.addUserScript(WKUserScript(source: """
             // BEGIN first-frame-observer
             (() => {
                 let connected = false;
@@ -978,7 +1000,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
 #if RMACDP_EXPERIMENTAL
     func installCredentials(username: String, password: String?) {
+        savedPassword = password
         // Auto-submit credentials once when a password was entered in the launcher.
+        guard let webView else { return }
         if let password, !password.isEmpty,
            let userJson = try? JSONEncoder().encode(username),
            let userLit = String(data: userJson, encoding: .utf8),
@@ -1156,6 +1180,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         // restored the previous mode afterwards. The viewer scales whatever the
         // host is already running instead of resizing it.
 #if RMACDP_EXPERIMENTAL
+        relayHTTPPort = port
         queryItems = ExperimentalDisplayRequest.queryItems(base: queryItems,
                                                            request: experimentalRequest)
         // A single fixed 1920x1080 Standard login starts at thousands (16-bit
@@ -1709,7 +1734,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     private func syncLocalClipboardToRemote(force: Bool = false, completion: (() -> Void)? = nil) {
-        guard !stopped, connectionUp else {
+        guard !stopped, connectionUp, !webViewHibernated, let webView else {
             completion?()
             return
         }
@@ -1791,6 +1816,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     @objc private func toggleManualVideoPause() {
         guard !stopped, connectionUp else { return }
+        if webViewHibernated {
+            wakeFromHibernation()
+            return
+        }
         // The button is disabled until every proof is in, but the action can
         // still be invoked directly; Pause must never suspend verification.
         if !manualVideoPaused {
@@ -1798,6 +1827,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 frameSeen: frameSeen, dualMode: dualMode, dualVerified: dualVerified,
                 fixedMode: fixedMode, fixedVerified: fixedVerified) else { return }
         }
+        guard let webView else { return }
         let wantPaused = !manualVideoPaused
         pauseToggleGeneration += 1
         let generation = pauseToggleGeneration
@@ -1815,11 +1845,13 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 self.resetManualVideoPause()
             case .paused, .resumed:
                 self.manualVideoPaused = wantPaused
-                self.webView.evaluateJavaScript(
+                self.webView?.evaluateJavaScript(
                     "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(\(flag));",
                     completionHandler: nil
                 )
-                if !wantPaused {
+                if wantPaused {
+                    self.hibernateWebViewIfPossible(generation: generation)
+                } else {
                     if self.connectionUp && !self.frameSeen { self.armFirstFrameDeadline() }
                     self.dualCheckpoint()
                     if self.fixedMode && self.connectionUp && !self.fixedVerified {
@@ -1895,6 +1927,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// this viewer's RFB session. No-ops when stopped or disconnected.
     func forwardForeignInput(_ jsonPayload: String) {
         guard !stopped, connectionUp else { return }
+        if webViewHibernated {
+            postHibernatedForeignInputBatch("[\(jsonPayload)]")
+            return
+        }
+        guard let webView else { return }
         webView.evaluateJavaScript(
             "window.__rmacdpForwardForeignInput && window.__rmacdpForwardForeignInput(\(jsonPayload));",
             completionHandler: nil
@@ -1905,10 +1942,243 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// WebKit IPC call to avoid main-thread contention during rapid clicking.
     func forwardForeignInputBatch(_ jsonArrayPayload: String) {
         guard !stopped, connectionUp else { return }
+        if webViewHibernated {
+            postHibernatedForeignInputBatch(jsonArrayPayload)
+            return
+        }
+        guard let webView else { return }
         webView.evaluateJavaScript(
             "window.__rmacdpForwardForeignInputBatch && window.__rmacdpForwardForeignInputBatch(\(jsonArrayPayload));",
             completionHandler: nil
         )
+    }
+
+    private func relayControlRequest(path: String, body: Data) -> URLRequest? {
+        guard let port = relayHTTPPort, let token = relay.token,
+              let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(token, forHTTPHeaderField: "X-RmacDP-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        return req
+    }
+
+    private func hibernateWebViewIfPossible(generation: Int) {
+        guard !stopped, connectionUp, manualVideoPaused, !webViewHibernated,
+              let webView, relayHTTPPort != nil, relay.token != nil else { return }
+        webView.evaluateJavaScript(
+            "window.__rmacdpExportHibernateState && window.__rmacdpExportHibernateState();"
+        ) { [weak self] result, _ in
+            guard let self, self.pauseToggleGeneration == generation,
+                  !self.stopped, self.connectionUp, self.manualVideoPaused, !self.webViewHibernated,
+                  let json = result as? String, !json.isEmpty,
+                  let body = json.data(using: .utf8),
+                  let req = self.relayControlRequest(path: "/__rmacdp/hibernate", body: body) else { return }
+            self.relaySession.dataTask(with: req) { [weak self] _, response, error in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                DispatchQueue.main.async {
+                    guard let self, error == nil, status == 200,
+                          self.pauseToggleGeneration == generation,
+                          !self.stopped, self.connectionUp, self.manualVideoPaused,
+                          !self.webViewHibernated else { return }
+                    self.enterWebViewHibernation()
+                }
+            }.resume()
+        }
+    }
+
+    private func enterWebViewHibernation() {
+        webViewHibernated = true
+        if let old = webView {
+            if dualHandlerInstalled {
+                old.configuration.userContentController.removeScriptMessageHandler(forName: Self.dualMessageName)
+                dualHandlerInstalled = false
+            }
+            if fixedHandlerInstalled {
+                old.configuration.userContentController.removeScriptMessageHandler(forName: Self.fixedMessageName)
+                fixedHandlerInstalled = false
+            }
+            old.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageName)
+            old.configuration.userContentController.removeAllUserScripts()
+            old.navigationDelegate = nil
+            old.stopLoading()
+            old.removeFromSuperview()
+            webView = nil
+        }
+        showHibernatePlaceholder()
+        updatePauseVideoButton()
+        logger.notice("WebKit hibernated during Pause Video (low-RAM mode active)")
+    }
+
+    private func showHibernatePlaceholder() {
+        guard let parent = window.contentView else { return }
+        hibernateOverlay?.removeFromSuperview()
+        let overlay = NSView(frame: parent.bounds)
+        overlay.autoresizingMask = [.width, .height]
+        overlay.wantsLayer = true
+        overlay.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1).cgColor
+
+        let title = NSTextField(labelWithString: "Video Paused · Low-RAM Mode")
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        title.textColor = .labelColor
+        title.alignment = .center
+
+        let subtitle = NSTextField(wrappingLabelWithString: "WebKit is hibernated to free memory. Background macro input forwarding remains active.")
+        subtitle.font = .systemFont(ofSize: 13)
+        subtitle.textColor = .secondaryLabelColor
+        subtitle.alignment = .center
+        subtitle.maximumNumberOfLines = 2
+
+        let resume = NSButton(title: PauseVideoTitlebar.resumeTitle,
+                              target: self, action: #selector(toggleManualVideoPause))
+        resume.bezelStyle = .rounded
+        resume.controlSize = .large
+
+        let stack = NSStackView(views: [title, subtitle, resume])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
+            subtitle.widthAnchor.constraint(lessThanOrEqualToConstant: 380),
+        ])
+        parent.addSubview(overlay)
+        hibernateOverlay = overlay
+    }
+
+    private func wakeFromHibernation() {
+        guard !stopped, webViewHibernated,
+              let port = relayHTTPPort, let token = relay.token,
+              let wakeReq = relayControlRequest(path: "/__rmacdp/wake", body: Data("{}".utf8)) else { return }
+        pauseToggleGeneration += 1
+        let generation = pauseToggleGeneration
+        pauseVideoButton?.isEnabled = false
+        hibernateOverlay?.removeFromSuperview()
+        hibernateOverlay = nil
+        if let parent = window.contentView {
+            sessionProgress.show(in: parent, title: "Resuming · \(targetAccount)",
+                                 message: "Reconnecting viewer…")
+        }
+        relaySession.dataTask(with: wakeReq) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.stopped, self.pauseToggleGeneration == generation else { return }
+                self.recreateWebViewAndReconnect(port: port, token: token)
+            }
+        }.resume()
+    }
+
+    private func recreateWebViewAndReconnect(port: UInt16, token: String) {
+        webViewHibernated = false
+        manualVideoPaused = false
+        frameSeen = false
+        connectionPhase = .connecting
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        if let json = try? JSONEncoder().encode(initialUsername),
+           let literal = String(data: json, encoding: .utf8) {
+            configuration.userContentController.addUserScript(WKUserScript(
+                source: """
+                    const nameInput = document.getElementById('noVNC_username_input');
+                    if (nameInput && !nameInput.value) nameInput.value = \(literal);
+                    """,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            ))
+        }
+        Self.disableBackgroundThrottling(on: configuration.preferences)
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: """
+                (() => {
+                  const style = document.createElement('style');
+                  style.textContent = `
+                    #noVNC_control_bar_anchor, #noVNC_control_bar_handle { display: none !important; }
+                    html, body, #noVNC_container { background: #141416 !important; }
+                  `;
+                  document.head.appendChild(style);
+
+                  let enabledForConnection = false;
+                  const enableControl = () => {
+                    const connected = document.documentElement.classList.contains('noVNC_connected');
+                    if (!connected) { enabledForConnection = false; return; }
+                    if (enabledForConnection) return;
+                    const shared = document.getElementById('noVNC_setting_shared');
+                    if (shared && !shared.disabled) {
+                      enabledForConnection = true;
+                      if (!shared.checked) {
+                        shared.checked = true;
+                        shared.dispatchEvent(new Event('change', { bubbles: true }));
+                      }
+                    }
+                  };
+                  const obs = new MutationObserver(() => {
+                    enableControl();
+                    setTimeout(enableControl, 150);
+                    setTimeout(enableControl, 500);
+                  });
+                  obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class', 'disabled'] });
+                  enableControl();
+                })();
+                """,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
+        let fresh = WKWebView(frame: .zero, configuration: configuration)
+        Self.disableWindowOcclusionDetection(on: fresh)
+        fresh.navigationDelegate = self
+        installFirstFrameObserver(on: fresh.configuration.userContentController)
+        webView = fresh
+        installCredentials(username: initialUsername, password: savedPassword)
+
+        if let parent = window.contentView {
+            fresh.frame = parent.bounds
+            fresh.autoresizingMask = [.width, .height]
+            parent.addSubview(fresh, positioned: .below, relativeTo: sessionProgress)
+        }
+
+        // Reattach to the already-running virtual desktop without ardResolution.
+        var address = URLComponents()
+        address.scheme = "http"
+        address.host = "127.0.0.1"
+        address.port = Int(port)
+        address.path = "/ard.html"
+        var queryItems = [
+            URLQueryItem(name: "relayToken", value: token),
+            URLQueryItem(name: "autoconnect", value: "true"),
+            URLQueryItem(name: "ardSessionType", value: "virtual"),
+            URLQueryItem(name: "ardQuality", value: "adaptive"),
+            URLQueryItem(name: "resize", value: "scale"),
+            URLQueryItem(name: "ardControlMode", value: "0"),
+            URLQueryItem(name: "view_only", value: "true"),
+            URLQueryItem(name: "showArdClipboard", value: "false"),
+            URLQueryItem(name: "showArdScreenLock", value: "false"),
+        ]
+        queryItems = LaunchQualityDefault.queryItems(base: queryItems,
+                                                     request: nil,
+                                                     preferThousands: preferThousands)
+        address.queryItems = queryItems
+        if let url = address.url {
+            expectedURL = url
+            fresh.load(URLRequest(url: url))
+        }
+        updatePauseVideoButton()
+        logger.notice("WebKit recreated to resume video")
+    }
+
+    private func postHibernatedForeignInputBatch(_ jsonArrayPayload: String) {
+        guard let body = jsonArrayPayload.data(using: .utf8),
+              let req = relayControlRequest(path: "/__rmacdp/foreign-input", body: body) else { return }
+        relaySession.dataTask(with: req) { [weak self] _, response, _ in
+            guard let status = (response as? HTTPURLResponse)?.statusCode, status == 410 else { return }
+            DispatchQueue.main.async {
+                guard let self, !self.stopped, self.webViewHibernated else { return }
+                self.abort("hibernated-disconnect", message: "The remote desktop disconnected while paused.")
+            }
+        }.resume()
     }
 
 #endif
@@ -1929,6 +2199,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
         logoutRequested = true
         guard !stopped, connectionUp, !targetAccount.isEmpty else {
+            completion(false)
+            return
+        }
+        guard let webView else {
             completion(false)
             return
         }
@@ -1961,6 +2235,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     /// Forwards the one chord and accepts only the page's real forwarded count.
     private func forwardLogoutShortcut() {
+        guard let webView else {
+            finishLogout(false)
+            return
+        }
         webView.evaluateJavaScript(
             "window.__rmacdpLogoutStillCurrent?.() && window.__rmacdpForwardForeignInputBatch(\(LogoutDelivery.payload));"
         ) { [weak self] result, error in
@@ -2053,15 +2331,19 @@ enum LogoutDelivery {
         }
         cancelDualDeadline()
         if dualHandlerInstalled {
-            webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.dualMessageName)
+            webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.dualMessageName)
             dualHandlerInstalled = false
         }
         cancelFixedDeadline()
         if fixedHandlerInstalled {
-            webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.fixedMessageName)
+            webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.fixedMessageName)
             fixedHandlerInstalled = false
         }
         fixedReporter = nil
+        webViewHibernated = false
+        hibernateOverlay?.removeFromSuperview()
+        hibernateOverlay = nil
+        relaySession.invalidateAndCancel()
         // The titlebar button must go inert and drop any pause claim with the
         // session; a late page answer is invalidated by the generation bump.
         resetManualVideoPause()
@@ -2074,9 +2356,12 @@ enum LogoutDelivery {
         try? input.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
         try? errorOutput.fileHandleForWriting.close()
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageName)
-        webView.navigationDelegate = nil
-        webView.stopLoading()
+        if let webView {
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageName)
+            webView.navigationDelegate = nil
+            webView.stopLoading()
+            self.webView = nil
+        }
         window.delegate = nil
         window.orderOut(nil)
     }
@@ -2101,19 +2386,23 @@ enum LogoutDelivery {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         if expectedURL != nil { timing?.mark(.pageReady) }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
         abort("web-content-terminated", message: "The embedded viewer crashed.")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
+        guard webView === self.webView else { return }
         navigationFailed(error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
         navigationFailed(error)
     }
 

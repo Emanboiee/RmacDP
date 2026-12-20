@@ -2101,6 +2101,12 @@
             return true;
         };
 
+        window.__rmacdpExportHibernateState = () => {
+            if (!UI.rfb || !UI.rfb.ardExportHibernateState) return null;
+            const state = UI.rfb.ardExportHibernateState();
+            return state ? JSON.stringify(state) : null;
+        };
+
         // =============================================================
         //  Wrap UI.disconnect — inhibit on manual disconnect
         // =============================================================

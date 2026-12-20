@@ -53,7 +53,7 @@ Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shif
 - **F1–F12** go to the focused viewer with shortcut forwarding enabled. Brightness, playback and volume stay local. If your top row controls those features, hold **Fn** while pressing a function key.
 - **Connecting** shows the account and current step. Cancel stops the connection attempt. During sign-out, **Hide** returns to the launcher while RmacDP continues checking whether logout finished.
 - **Always-on control:** You can click and type in the viewer window as soon as it connects.
-- **Pause Video:** Stops video updates to save CPU/GPU while macro inputs keep running in the background. Pausing also switches the viewer to view-only so accidental clicks don't hit the remote screen; clicking **Resume Video** restores control.
+- **Pause Video (Low-RAM Mode):** Pauses video updates and hibernates WebKit (freeing ~180–500 MB of browser memory) while the local relay keeps the RFB session open for background macro inputs. Clicking **Resume Video** recreates WebKit and reattaches to the running desktop automatically.
 - **Saved password:** Your second account's password is encrypted at rest with AES-256-GCM (bound to your Mac and user account, `0600`, no Keychain popups) in `~/Library/Application Support/RmacDP Experimental/passwords.json`. Viewing or unlocking the password field requires Touch ID or your macOS login password.
 - **Disconnect Viewers** (`⌘⇧D`): Closes the viewers. With **Log the account out when the viewer closes** enabled, RmacDP requests a normal macOS logout and checks whether it finished. Unsaved work or a confirmation dialog can delay logout.
 
@@ -78,6 +78,21 @@ To uninstall the helper later (replace `SHORT_NAME` with the second account's sh
 sudo rm -f /usr/local/libexec/rmacdp-logout /etc/sudoers.d/rmacdp-logout
 sudo rm -rf /usr/local/libexec/rmacdp-logout-agent "/Library/Application Support/RmacDP"
 sudo rm -f "/Users/SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.plist"
+```
+
+## Optional: Lite Desktop mode (reduce 2nd-account RAM)
+
+On 8 GB Macs, a secondary macOS account boots 250+ background processes (Widgets, Siri, Apple Intelligence, iCloud, Photos, Spotlight, Continuity). Run `optimize-second-account.sh` to disable non-essential Apple consumer LaunchAgents **only for the second account** (works with SIP enabled, never touches your main account, 100% reversible):
+
+```bash
+sudo bash optimize-second-account.sh --apply SHORT_NAME
+```
+
+Sign the second account out and back in for the full ~500 MB–1 GB RAM/swap reduction. To check status or revert everything later:
+
+```bash
+bash optimize-second-account.sh --status SHORT_NAME
+sudo bash optimize-second-account.sh --restore SHORT_NAME
 ```
 
 ## Notes & current limits
