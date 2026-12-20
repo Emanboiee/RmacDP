@@ -1,10 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const scriptPath = new URL('../optimize-second-account.sh', import.meta.url).pathname;
+const mainPath = new URL('../Sources/main.swift', import.meta.url).pathname;
 const source = readFileSync(scriptPath, 'utf8');
+const mainSource = readFileSync(mainPath, 'utf8');
+
+function between(text, start, end) {
+    const a = text.indexOf(start);
+    const b = text.indexOf(end, a);
+    assert.ok(a >= 0 && b > a, `missing slice ${start} .. ${end}`);
+    return text.slice(a, b);
+}
 
 function runLib(snippet, args = []) {
     return execFileSync('/bin/bash', ['-c', `RMACDP_LITE_LIB_ONLY=1 source "$1"; shift; ${snippet}`, '--', scriptPath, ...args], {
@@ -88,4 +99,57 @@ test('dry-run apply and restore are symmetric and never touch live state', () =>
     assert.match(restoreOut, /\[dry-run\] launchctl enable gui\/504\/com\.apple\.chronod/);
     assert.match(restoreOut, /\[dry-run\] sudo -u macro defaults delete com\.apple\.universalaccess reduceTransparency/);
     assert.doesNotMatch(source, /csrutil|bootout|\/System\/Library\/LaunchAgents\//);
+
+    const markerDryRun = runLib(`
+        DRY_RUN=1
+        rmacdp_lite_write_marker 504 95
+        rmacdp_lite_remove_marker 504
+    `);
+    assert.match(markerDryRun, /\[dry-run\] write marker .*lite-desktop-504/);
+    assert.match(markerDryRun, /\[dry-run\] rm -f .*lite-desktop-504/);
+});
+
+test('LiteDesktopSetup builds safe argv-only osascript commands and compiles cleanly', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rmacdp-lite-setup-'));
+    try {
+        const bundle = join(dir, 'RmacDP.app');
+        const bundledScript = join(bundle, 'Contents/Resources/LiteDesktop/optimize-second-account.sh');
+        mkdirSync(join(bundle, 'Contents/Resources/LiteDesktop'), { recursive: true });
+        writeFileSync(bundledScript, '#!/bin/bash\nexit 0\n');
+
+        const harness = join(dir, 'check.swift');
+        const bin = join(dir, 'check');
+        writeFileSync(harness, `
+import Foundation
+import Darwin
+${between(mainSource, 'struct LogoutGuard {', '    /// Runs the narrow helper')}
+}
+${between(mainSource, 'enum LogoutSetup {', '// END logout-setup')}
+${between(mainSource, 'enum LiteDesktopSetup: Equatable {', '// END lite-desktop-setup')}
+
+let url = URL(fileURLWithPath: ${JSON.stringify(bundle)})
+for bad in ["", "me", "bad name", "-flag", "foo;bar"] {
+    precondition(LiteDesktopSetup.arguments(bundle: url, target: bad, invoker: "me", enable: true) == nil)
+}
+precondition(LiteDesktopSetup.arguments(bundle: url.deletingLastPathComponent(), target: "other", invoker: "me", enable: true) == nil)
+let applyArgs = LiteDesktopSetup.arguments(bundle: url, target: "other", invoker: "me", enable: true)!
+precondition(applyArgs[0] == "-e")
+precondition(applyArgs[2] == ${JSON.stringify(bundledScript)})
+precondition(applyArgs[3] == "--apply")
+precondition(applyArgs[4] == "other")
+precondition(applyArgs[5] == "me")
+precondition(applyArgs[6].contains("other"))
+let restoreArgs = LiteDesktopSetup.arguments(bundle: url, target: "other", invoker: "me", enable: false)!
+precondition(restoreArgs[3] == "--restore")
+precondition(LiteDesktopSetup.markerPath(for: 504) == "/Library/Application Support/RmacDP/lite-desktop-504")
+print(applyArgs[1])
+`);
+        execFileSync('/usr/bin/swiftc', [harness, '-o', bin]);
+        const appleScript = execFileSync(bin, [], { encoding: 'utf8' });
+        // Verify the AppleScript source parses cleanly with osacompile without running it.
+        const scptOut = join(dir, 'check.scpt');
+        execFileSync('/usr/bin/osacompile', ['-o', scptOut, '-e', appleScript]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });

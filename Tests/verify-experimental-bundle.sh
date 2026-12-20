@@ -19,6 +19,8 @@ test -s "$contents/Resources/Node-LICENSE"
 test "$(plutil -extract CFBundleName raw "$contents/Info.plist")" = RmacDP
 cmp install-logout-helper.sh "$setup/install-logout-helper.sh"
 cmp Sources/rmacdp-logout "$setup/Sources/rmacdp-logout"
+cmp optimize-second-account.sh "$contents/Resources/LiteDesktop/optimize-second-account.sh"
+test -x "$contents/Resources/LiteDesktop/optimize-second-account.sh"
 cmp Sources/viewer-relay.mjs "$contents/Resources/viewer-relay.mjs"
 cmp Sources/remote-clicker.js "$contents/Resources/noVNC-ARD/remote-clicker.js"
 diff -qr -x remote-clicker.js Vendor/noVNC-ARD "$contents/Resources/noVNC-ARD"

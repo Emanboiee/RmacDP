@@ -108,6 +108,8 @@ before(() => {
     fs.writeFileSync(path.join(copy, 'Sources', 'LogoutAgent', 'main.swift'), '// scratch agent\n');
     writeExecutable(path.join(copy, 'install-logout-helper.sh'),
                     '#!/bin/sh\n# bundled installer marker\nexit 0\n');
+    writeExecutable(path.join(copy, 'optimize-second-account.sh'),
+                    '#!/bin/sh\n# bundled lite desktop marker\nexit 0\n');
     writeExecutable(path.join(copy, 'Sources', 'rmacdp-logout'),
                     '#!/bin/sh\n# bundled helper marker\nexit 0\n');
     fs.mkdirSync(path.join(copy, 'Vendor', 'noVNC-ARD'), { recursive: true });
@@ -184,6 +186,11 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
                  fs.readFileSync(path.join(copy, 'Sources', 'rmacdp-logout'), 'utf8'));
     assert.ok(fs.statSync(path.join(setup, 'install-logout-helper.sh')).mode & 0o111);
     assert.ok(fs.statSync(path.join(setup, 'Sources', 'rmacdp-logout')).mode & 0o111);
+
+    const liteScript = path.join(built, 'Contents', 'Resources', 'LiteDesktop', 'optimize-second-account.sh');
+    assert.equal(fs.readFileSync(liteScript, 'utf8'),
+                 fs.readFileSync(path.join(copy, 'optimize-second-account.sh'), 'utf8'));
+    assert.ok(fs.statSync(liteScript).mode & 0o111);
 
     const installerSource = fs.readFileSync(path.join(repository, 'install-logout-helper.sh'), 'utf8');
     assert.ok(installerSource.includes('helper_source=$repo_dir/Sources/rmacdp-logout'),

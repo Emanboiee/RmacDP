@@ -772,6 +772,42 @@ enum LogoutSetup {
     }
 }
 // END logout-setup
+
+// BEGIN lite-desktop-setup
+enum LiteDesktopSetup: Equatable {
+    case invalid, standard, lite
+
+    static func markerPath(for uid: uid_t) -> String {
+        LogoutSetup.support + "/lite-desktop-\(uid)"
+    }
+
+    static func inspect(_ name: String) -> Self {
+        guard LogoutGuard.isPlainShortName(name),
+              let uid = getpwnam(name)?.pointee.pw_uid,
+              uid >= 501, uid != getuid() else { return .invalid }
+        return LogoutSetup.regular(markerPath(for: uid), owner: 0) ? .lite : .standard
+    }
+
+    static func arguments(bundle: URL, target: String, invoker: String, enable: Bool) -> [String]? {
+        let script = bundle.appendingPathComponent("Contents/Resources/LiteDesktop/optimize-second-account.sh").path
+        guard target != invoker,
+              LogoutGuard.isPlainShortName(target),
+              LogoutGuard.isPlainShortName(invoker),
+              FileManager.default.fileExists(atPath: script) else { return nil }
+        let flag = enable ? "--apply" : "--restore"
+        let prompt = enable
+            ? "Apply Lite Desktop memory optimization for \(target)."
+            : "Restore default macOS background services for \(target)."
+        // Pass all user-controlled paths and account names as argv, never as AppleScript source.
+        return ["-e", """
+            on run argv
+                set cmd to "/bin/bash " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " --invoker " & quoted form of (item 4 of argv)
+                do shell script cmd with administrator privileges with prompt (item 5 of argv)
+            end run
+            """, script, flag, target, invoker, prompt]
+    }
+}
+// END lite-desktop-setup
 #endif
 
 // BEGIN logout-guard-core
@@ -2252,6 +2288,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         checkboxWithTitle: "Auto-sync Mac clipboard when focusing viewer",
         target: self, action: #selector(updateLaunchOptions)
     )
+    private lazy var liteDesktopBox = NSButton(
+        checkboxWithTitle: "Lite Desktop Mode for second account (saves ~700 MB–1 GB RAM)",
+        target: self, action: #selector(toggleLiteDesktopMode)
+    )
+    private lazy var liteDesktopHint: NSTextField = {
+        let field = NSTextField(wrappingLabelWithString: "")
+        field.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        field.textColor = .secondaryLabelColor
+        return field
+    }()
+    private var updatingLiteDesktopFor: String?
 #endif
     private let connectionStatus = NSTextField(labelWithString: "Starting local relay…")
     private lazy var reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectViewer))
@@ -2777,12 +2824,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         sessionHint.textColor = .secondaryLabelColor
         let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose, sessionHint], tint: .systemTeal)
 
+        let memoryHeading = NSTextField(labelWithString: "Memory & Lite Desktop")
+        memoryHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        memoryHeading.textColor = .systemGreen
+        let memoryCard = makeTintedCard(views: [memoryHeading, liteDesktopBox, liteDesktopHint], tint: .systemGreen)
+
         let colorHint = NSTextField(wrappingLabelWithString:
             "Requests compressed pixels for native decoding on the next connection. Gradients may show banding.")
         colorHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         colorHint.textColor = .secondaryLabelColor
         let colorCard = makeTintedCard(views: [preferThousandsBox, colorHint], tint: .systemIndigo)
-        let settingsStack = NSStackView(views: [kbCard, sessionCard, colorCard])
+        let settingsStack = NSStackView(views: [kbCard, sessionCard, memoryCard, colorCard])
         settingsStack.orientation = .vertical
         settingsStack.alignment = .leading
         settingsStack.spacing = 12
@@ -2825,6 +2877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         passwordRow.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
         actionRow.widthAnchor.constraint(equalTo: accountCard.widthAnchor, constant: -24).isActive = true
         colorCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
+        memoryCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         kbCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         sessionCard.widthAnchor.constraint(equalTo: settingsStack.widthAnchor).isActive = true
         viewerRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
@@ -3075,6 +3128,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                        (disabled ? "Logout Off" : state.title),
                        ok: state == .ready && !disabled, hint: hint)
         logoutHelperPill.isEnabled = installingLogoutFor == nil
+        refreshLiteDesktopSetup()
+    }
+
+    private func refreshLiteDesktopSetup() {
+        let target = username
+        let state = LiteDesktopSetup.inspect(target)
+        if let busy = updatingLiteDesktopFor {
+            liteDesktopBox.isEnabled = false
+            liteDesktopBox.title = "Lite Desktop Mode for \(busy) (saves ~700 MB–1 GB RAM)"
+            liteDesktopHint.stringValue = "Waiting for administrator approval to update \(busy)…"
+            return
+        }
+        switch state {
+        case .invalid:
+            liteDesktopBox.state = .off
+            liteDesktopBox.isEnabled = false
+            liteDesktopBox.title = "Lite Desktop Mode for second account (saves ~700 MB–1 GB RAM)"
+            liteDesktopHint.stringValue = "Select a secondary account on the Connect tab to configure Lite Desktop Mode."
+        case .standard:
+            liteDesktopBox.state = .off
+            liteDesktopBox.isEnabled = true
+            liteDesktopBox.title = "Lite Desktop Mode for \(target) (saves ~700 MB–1 GB RAM)"
+            liteDesktopHint.stringValue = "Disables ~95 unused macOS background services (Widgets, Siri, Spotlight, iCloud, Wallpaper) for \(target) only. Reversible; takes effect on next sign-in. Your main account is never touched."
+        case .lite:
+            liteDesktopBox.state = .on
+            liteDesktopBox.isEnabled = true
+            liteDesktopBox.title = "Lite Desktop Mode for \(target) (active · saves ~700 MB–1 GB RAM)"
+            liteDesktopHint.stringValue = "Active for \(target). Non-essential background services are disabled for this account (takes full effect after sign-out & sign-in). Uncheck anytime to restore defaults."
+        }
+    }
+
+    @objc private func toggleLiteDesktopMode() {
+        let target = username
+        let current = LiteDesktopSetup.inspect(target)
+        guard current != .invalid, updatingLiteDesktopFor == nil else {
+            refreshLiteDesktopSetup()
+            return
+        }
+        let enable = liteDesktopBox.state == .on
+        if (enable && current == .lite) || (!enable && current == .standard) {
+            refreshLiteDesktopSetup()
+            return
+        }
+        let prompt = NSAlert()
+        if enable {
+            prompt.messageText = "Enable Lite Desktop Mode for \(target)?"
+            prompt.informativeText = "This disables ~95 unused macOS consumer background services (Widgets, Siri, Spotlight indexers, iCloud, Wallpaper Aerials) and enables low-VRAM UI defaults strictly for \(target) with SIP enabled.\n\nYour main account (\(NSUserName())) is never modified. Full RAM savings take effect after \(target) signs out and back in."
+            prompt.addButton(withTitle: "Enable Lite Desktop")
+        } else {
+            prompt.messageText = "Restore Standard Desktop for \(target)?"
+            prompt.informativeText = "This re-enables all default macOS background services and UI settings for \(target). Changes take full effect after \(target) signs out and back in."
+            prompt.addButton(withTitle: "Restore Defaults")
+        }
+        prompt.addButton(withTitle: "Cancel")
+        guard prompt.runModal() == .alertFirstButtonReturn else {
+            refreshLiteDesktopSetup()
+            return
+        }
+        guard let command = LiteDesktopSetup.arguments(bundle: Bundle.main.bundleURL,
+                                                       target: target,
+                                                       invoker: NSUserName(),
+                                                       enable: enable) else {
+            refreshLiteDesktopSetup()
+            status.stringValue = "Lite Desktop script is missing. Open a complete RmacDP build."
+            return
+        }
+        updatingLiteDesktopFor = target
+        refreshLiteDesktopSetup()
+        status.stringValue = enable
+            ? "Waiting for administrator approval to enable Lite Desktop for \(target)…"
+            : "Waiting for administrator approval to restore defaults for \(target)…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            task.arguments = command
+            task.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            task.standardError = errors
+            let message: String
+            do {
+                try task.run()
+                let data = errors.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                if task.terminationStatus == 0 {
+                    message = enable
+                        ? "Lite Desktop enabled for \(target). Sign \(target) out and back in for full RAM savings."
+                        : "Standard desktop restored for \(target). Sign \(target) out and back in to restore all services."
+                } else if detail.contains("(-128)") {
+                    message = "Lite Desktop change cancelled."
+                } else {
+                    message = "Lite Desktop update failed. " + String(detail.prefix(220))
+                }
+            } catch {
+                message = "Couldn’t run Lite Desktop optimizer. " + error.localizedDescription
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.updatingLiteDesktopFor = nil
+                self.refreshLiteDesktopSetup()
+                self.status.stringValue = message
+            }
+        }
     }
 
     @objc private func showLogoutHelperHint() {
@@ -3454,6 +3610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let showSettings = launcherTabs.selectedSegment == 1
         connectTabStack?.isHidden = showSettings
         settingsTabStack?.isHidden = !showSettings
+        if showSettings { refreshLiteDesktopSetup() }
         fitExperimentalWindowHeight()
     }
 
@@ -3483,7 +3640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         guard !isOffConsole, let content = launcherContent else { return }
         content.layoutSubtreeIfNeeded()
         let fittedHeight = ceil(content.fittingSize.height) + 48
-        let targetHeight = max(380, min(fittedHeight, 700))
+        let targetHeight = max(380, min(fittedHeight, 800))
         let current = window.contentLayoutRect.size
         if abs(current.height - targetHeight) > 1 {
             window.setContentSize(NSSize(width: max(520, current.width), height: targetHeight))

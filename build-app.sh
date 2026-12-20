@@ -59,7 +59,7 @@ if [[ "${1:-}" == --system-node ]]; then system_node=true; shift; fi
 
 for f in Sources/Info.plist Sources/DesktopViewer.swift Sources/main.swift \
          Sources/remote-clicker.js Sources/viewer-relay.mjs \
-         install-logout-helper.sh Sources/rmacdp-logout; do
+         install-logout-helper.sh Sources/rmacdp-logout optimize-second-account.sh; do
   [[ -f "$f" ]] || die "missing source file: $f"
 done
 [[ -d Vendor/noVNC-ARD ]] || die "missing vendor directory: Vendor/noVNC-ARD"
@@ -110,6 +110,12 @@ mkdir -p "$setup_dir/Sources"
 cp install-logout-helper.sh "$setup_dir/install-logout-helper.sh"
 cp Sources/rmacdp-logout "$setup_dir/Sources/rmacdp-logout"
 chmod 0755 "$setup_dir/install-logout-helper.sh" "$setup_dir/Sources/rmacdp-logout"
+
+# --- bundled lite desktop optimizer ------------------------------------------
+lite_dir="$stage_app/Contents/Resources/LiteDesktop"
+mkdir -p "$lite_dir"
+cp optimize-second-account.sh "$lite_dir/optimize-second-account.sh"
+chmod 0755 "$lite_dir/optimize-second-account.sh"
 
 # --- bundled logout agent ----------------------------------------------------
 # Package the standalone agent as-is. It is rebuilt only when it is missing:

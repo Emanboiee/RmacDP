@@ -34,7 +34,7 @@ fi
 section 'Experimental launcher and independent logout agent'
 /usr/bin/swiftc -typecheck -D RMACDP_EXPERIMENTAL Sources/DesktopViewer.swift Sources/main.swift || fail 'Experimental Swift typecheck'
 /usr/bin/swiftc -typecheck Sources/LogoutAgent/main.swift || fail 'Logout agent Swift typecheck'
-for script in build-app.sh bundle-node.sh build-experimental.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh Sources/rmacdp-logout; do
+for script in build-app.sh bundle-node.sh build-experimental.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh optimize-second-account.sh Sources/rmacdp-logout; do
     /bin/bash -n "$script" || fail "$script syntax"
 done
 

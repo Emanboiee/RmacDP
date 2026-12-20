@@ -82,13 +82,16 @@ sudo rm -f "/Users/SHORT_NAME/Library/LaunchAgents/local.rmacdp.logout-agent.pli
 
 ## Optional: Lite Desktop mode (reduce 2nd-account RAM)
 
-On 8 GB Macs, a secondary macOS account boots 250+ background processes (Widgets, Siri, Apple Intelligence, iCloud, Photos, Spotlight, Continuity). Run `optimize-second-account.sh` to disable non-essential Apple consumer LaunchAgents **only for the second account** (works with SIP enabled, never touches your main account, 100% reversible):
+On 8 GB Macs, a secondary macOS account boots 250+ background processes (Widgets, Siri, Apple Intelligence, iCloud, Photos, Spotlight, Continuity).
+
+- **In RmacDP:** Select the second account on the **Connect** tab, open the **Settings** tab, and toggle **Lite Desktop Mode** under **Memory & Lite Desktop**. Approve the macOS administrator prompt, then sign the second account out and back in for the full ~700 MB–1 GB RAM/swap reduction. Uncheck it anytime to restore defaults.
+- **From Terminal:** You can also run `optimize-second-account.sh` directly (works with SIP enabled, never touches your main account, 100% reversible):
 
 ```bash
 sudo bash optimize-second-account.sh --apply SHORT_NAME
 ```
 
-Sign the second account out and back in for the full ~500 MB–1 GB RAM/swap reduction. To check status or revert everything later:
+To check status or revert everything from Terminal:
 
 ```bash
 bash optimize-second-account.sh --status SHORT_NAME

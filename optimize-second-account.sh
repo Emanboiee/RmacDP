@@ -127,8 +127,8 @@ RMACDP_LITE_AGENTS=(
 rmacdp_lite_usage() {
     cat <<'EOF'
 Usage:
-  sudo bash optimize-second-account.sh --apply <short_name> [--dry-run]
-  sudo bash optimize-second-account.sh --restore <short_name> [--dry-run]
+  sudo bash optimize-second-account.sh --apply <short_name> [--invoker <user>] [--dry-run]
+  sudo bash optimize-second-account.sh --restore <short_name> [--invoker <user>] [--dry-run]
   bash optimize-second-account.sh --status <short_name>
 
 Options:
@@ -188,17 +188,48 @@ rmacdp_lite_run() {
     fi
 }
 
+RMACDP_LITE_SUPPORT_DIR="/Library/Application Support/RmacDP"
+
+rmacdp_lite_marker_path() {
+    printf '%s/lite-desktop-%s\n' "$RMACDP_LITE_SUPPORT_DIR" "$1"
+}
+
+rmacdp_lite_write_marker() {
+    local target_uid="$1"
+    local count="$2"
+    local marker
+    marker=$(rmacdp_lite_marker_path "$target_uid")
+    if [[ "$DRY_RUN" == "1" ]]; then
+        printf '[dry-run] write marker %q\n' "$marker"
+        return 0
+    fi
+    install -d -o root -g wheel -m 0755 "$RMACDP_LITE_SUPPORT_DIR"
+    local tmp
+    tmp=$(mktemp "$RMACDP_LITE_SUPPORT_DIR/.lite-desktop.XXXXXX")
+    printf 'v1\nagents=%d\n' "$count" >"$tmp"
+    chown root:wheel "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$marker"
+}
+
+rmacdp_lite_remove_marker() {
+    local target_uid="$1"
+    local marker
+    marker=$(rmacdp_lite_marker_path "$target_uid")
+    rmacdp_lite_run rm -f "$marker"
+}
+
 rmacdp_lite_apply_defaults() {
     local target_name="$1"
     # Low-VRAM visual defaults scoped strictly to target_name.
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock mineffect -string scale
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock autohide-time-modifier -float 0
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false
-    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock mineffect -string scale || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock autohide-time-modifier -float 0 || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false || true
 }
 
 rmacdp_lite_restore_defaults() {
@@ -216,6 +247,7 @@ rmacdp_lite_restore_defaults() {
 rmacdp_lite_main() {
     local mode=""
     local target_name=""
+    local explicit_invoker=""
     DRY_RUN=0
 
     while (( $# > 0 )); do
@@ -227,6 +259,14 @@ rmacdp_lite_main() {
                 fi
                 mode="${1#--}"
                 target_name="$2"
+                shift 2
+                ;;
+            --invoker)
+                if [[ $# -lt 2 ]]; then
+                    rmacdp_lite_usage >&2
+                    return 2
+                fi
+                explicit_invoker="$2"
                 shift 2
                 ;;
             --dry-run)
@@ -250,6 +290,11 @@ rmacdp_lite_main() {
         return 2
     fi
 
+    if [[ -n "$explicit_invoker" ]] && ! rmacdp_lite_is_plain_short_name "$explicit_invoker"; then
+        printf 'refused: invalid invoker account name: %s\n' "$explicit_invoker" >&2
+        return 1
+    fi
+
     local target_uid
     target_uid=$(id -u "$target_name" 2>/dev/null || true)
     if [[ -z "$target_uid" ]]; then
@@ -257,23 +302,34 @@ rmacdp_lite_main() {
         return 1
     fi
 
-    local invoker_name="${SUDO_USER:-$(id -un)}"
+    local invoker_name="${explicit_invoker:-${SUDO_USER:-$(id -un)}}"
     local console_name
     console_name=$(rmacdp_lite_console_user)
     rmacdp_lite_validate_target "$target_name" "$target_uid" "$invoker_name" "$console_name"
 
     if [[ "$mode" == "status" ]]; then
-        local disabled_dump
-        disabled_dump=$(launchctl print-disabled "user/$target_uid" 2>/dev/null || true)
-        local count=0
-        local total=${#RMACDP_LITE_AGENTS[@]}
-        for label in "${RMACDP_LITE_AGENTS[@]}"; do
-            if printf '%s\n' "$disabled_dump" | grep -Fq "\"$label\" => disabled"; then
-                count=$((count + 1))
-            fi
-        done
-        printf 'Lite Desktop status for %s (UID %s): %d / %d bloat LaunchAgents disabled\n' \
-            "$target_name" "$target_uid" "$count" "$total"
+        local marker
+        marker=$(rmacdp_lite_marker_path "$target_uid")
+        local marker_state="inactive"
+        if [[ -f "$marker" && ! -L "$marker" ]]; then
+            marker_state="active"
+        fi
+        if [[ "$(id -u)" -eq 0 ]]; then
+            local disabled_dump
+            disabled_dump=$(launchctl print-disabled "user/$target_uid" 2>/dev/null || true)
+            local count=0
+            local total=${#RMACDP_LITE_AGENTS[@]}
+            for label in "${RMACDP_LITE_AGENTS[@]}"; do
+                if printf '%s\n' "$disabled_dump" | grep -Fq "\"$label\" => disabled"; then
+                    count=$((count + 1))
+                fi
+            done
+            printf 'Lite Desktop status for %s (UID %s): %s (%d / %d bloat LaunchAgents disabled)\n' \
+                "$target_name" "$target_uid" "$marker_state" "$count" "$total"
+        else
+            printf 'Lite Desktop status for %s (UID %s): %s\n' \
+                "$target_name" "$target_uid" "$marker_state"
+        fi
         return 0
     fi
 
@@ -295,11 +351,13 @@ rmacdp_lite_main() {
 
     if [[ "$mode" == "apply" ]]; then
         rmacdp_lite_apply_defaults "$target_name"
+        rmacdp_lite_write_marker "$target_uid" "$changed"
         printf 'Applied Lite Desktop mode to %s (UID %s): %d LaunchAgents disabled + low-VRAM defaults set.\n' \
             "$target_name" "$target_uid" "$changed"
         printf 'Sign %s out and back in for full memory savings to take effect.\n' "$target_name"
     else
         rmacdp_lite_restore_defaults "$target_name"
+        rmacdp_lite_remove_marker "$target_uid"
         printf 'Restored standard desktop mode for %s (UID %s): %d LaunchAgents re-enabled + defaults restored.\n' \
             "$target_name" "$target_uid" "$changed"
         printf 'Sign %s out and back in to restore all services.\n' "$target_name"
