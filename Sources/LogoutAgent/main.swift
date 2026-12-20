@@ -440,6 +440,221 @@ func terminateUserAppsBeforeLogout() {
     }
 }
 
+// BEGIN lite-desktop-reclaimer
+/// Reclaims RAM from idle, non-KeepAlive consumer macOS daemons and widget
+/// extensions inside an off-console secondary session when Lite Desktop Mode
+/// is enabled (`/Library/Application Support/RmacDP/lite-desktop-<uid>`).
+///
+/// macOS 26+ with SIP enabled resets `/System/Library/LaunchAgents` disabled
+/// overrides on sign-in, so this agent runs inside the secondary user's own
+/// session, sets per-user `pluginkit -e ignore` for widget/wallpaper plugins,
+/// and sends clean SIGTERM to strictly allowlisted non-essential bloat with an
+/// anti-respawn circuit breaker so nothing ever enters a respawn loop.
+final class LiteDesktopReclaimer {
+    static let supportDirectory = "/Library/Application Support/RmacDP"
+
+    static let ignoredPlugins: [String] = [
+        "com.apple.calendar.CalendarIntentsExtension",
+        "com.apple.iCal.CalendarWidgetExtension",
+        "com.apple.clock.WorldClockWidget",
+        "com.apple.findmy.FindMyWidgetItems",
+        "com.apple.findmy.FindMyWidgetPeople",
+        "com.apple.Home.HomeEnergyWidgets",
+        "com.apple.Home.HomeWidget.Interactive",
+        "com.apple.journal.widgets",
+        "com.apple.journal.widgets.secure",
+        "com.apple.MobileSMS.MessagesActionExtension",
+        "com.apple.Notes.WidgetExtension",
+        "com.apple.Photos.PhotosReliveWidget",
+        "com.apple.podcasts.widget",
+        "com.apple.reminders.WidgetExtension",
+        "com.apple.shortcuts.ShortcutsWidget",
+        "com.apple.stocks.widget",
+        "com.apple.tips.Widget",
+        "com.apple.VoiceMemos.RecordWidget",
+        "com.apple.VoiceMemos.VoiceMemosSettingsWidget",
+        "com.apple.weather.WeatherIntents",
+        "com.apple.weather.widget",
+        "com.apple.Batteries.BatteriesAvocadoWidgetExtension",
+        "com.apple.PeopleViewService.PeopleWidget-macOS",
+        "com.apple.ScreenTimeWidgetApplication.ScreenTimeWidgetExtension",
+        "com.apple.ScreenTimeWidgetApplication.ScreenTimeWidgetIntentsExtension",
+        "com.apple.lighthouse.BiomeSELFIngestor",
+        "com.apple.siri.GMSSELFIngestor",
+        "com.apple.lighthouse.IFTelemetrySELFIngestor",
+        "com.apple.lighthouse.IFTranscriptSELFIngestor",
+        "com.apple.wallpaper.extension.aerials",
+        "com.apple.speech.MacinTalkFramework.MacinTalkAUSP",
+        "com.apple.speech.MacinTalkFramework.WardaSynthesizer",
+        "com.apple.mobiletimer-framework.MobileTimerIntents",
+        "com.apple.Safari.SafariLinkExtension",
+        "com.apple.Safari.SafariWidgetExtension",
+        "com.apple.ax.KonaTTSSupport.KonaSynthesizer",
+        "com.apple.ax.MauiTTSSupport.MauiAUSP",
+        "com.apple.texttospeech.SiriAUSP",
+    ]
+
+    static let reclaimableExecutables: Set<String> = [
+        "AMPArtworkAgent", "AMPLibraryAgent", "APFSUserAgent",
+        "AddressBookSourceSync", "BackgroundShortcutRunner", "BiomeAgent",
+        "CallHistoryPluginHelper", "CallHistorySyncHelper", "ContextStoreAgent",
+        "CoreLocationAgent", "EscrowSecurityAlert", "ModelCatalogAgent",
+        "ProtectedCloudKeySyncing", "SafariBookmarksSyncAgent", "ScreenTimeAgent",
+        "SidecarRelay", "Siri", "SoftwareUpdateNotificationManager",
+        "Spotlight", "StatusKitAgent", "adprivacyd", "akd", "amsaccountsd",
+        "amsengagementd", "appleaccountd", "appstoreagent", "assistant_service",
+        "assistantd", "biomesyncd", "bird", "calaccessd", "callservicesd",
+        "cdpd", "chronod", "cloudd", "cloudphotod", "com.apple.Safari.History",
+        "commerce", "contactsd", "corespotlightd", "destinationd",
+        "diagnosticextensionsd", "donotdisturbd", "duetexpertd", "financed",
+        "findmydevice-user-agent", "findmylocateagent", "followupd", "gamed",
+        "generativeexperiencesd", "helpd", "homed", "identityservicesd",
+        "imagent", "intelligenceplatformd", "itunescloudd", "knowledge-agent",
+        "linkd", "maild", "managedappdistributionagent", "managedcorespotlightd",
+        "mdbulkimport", "mdworker_shared", "mediaanalysisd", "mediaremoteagent",
+        "mlhostd", "newsd", "parsec-fbf", "parsecd", "passd", "photoanalysisd",
+        "photolibraryd", "proactiveeventtracker", "promotedcontentd", "rapportd",
+        "remindd", "replayd", "replicatord", "routined", "searchpartyuseragent",
+        "siriactionsd", "siriinferenced", "siriknowledged", "sirittsd",
+        "spotlightknowledged", "spotlightknowledged.updater", "stickersd",
+        "stocksd", "studentd", "suggestd", "syncdefaultsd", "tipsd",
+        "transparencyd", "triald", "voicememod", "weatherd",
+        "BatteriesAvocadoWidgetExtension", "BiomeSELFIngestor",
+        "CalendarIntentsExtension", "CalendarWidgetExtension",
+        "FindMyWidgetItems", "FindMyWidgetPeople", "GMSSELFIngestor",
+        "HomeEnergyWidgetsExtension", "HomeWidget", "IFTelemetrySELFIngestor",
+        "IFTranscriptSELFIngestor", "JournalWidgets", "JournalWidgetsSecure",
+        "KonaSynthesizer", "MacinTalkAUSP", "MauiAUSP",
+        "MessagesActionExtension", "MobileTimerIntents",
+        "PeopleWidget_macOSExtension", "PhotosReliveWidget", "PodcastsWidget",
+        "RecordWidgetExtension", "RemindersWidgetExtension",
+        "SafariLinkExtension", "SafariWidgetExtension",
+        "ScreenTimeWidgetExtension", "ScreenTimeWidgetIntentsExtension",
+        "ShortcutsWidgetExtension", "SiriAUSP", "StocksWidget",
+        "TipsWidgetExtension", "VoiceMemosSettingsWidgetExtension",
+        "WallpaperAerialsExtension", "WardaSynthesizer", "WeatherIntents",
+        "WeatherWidget", "WorldClockWidget", "com.apple.Notes.WidgetExtension",
+    ]
+
+    let uid: uid_t
+    let supportDirectory: String
+    private var pluginsConfigured = false
+    private var signaledNames = Set<String>()
+    private(set) var skippedRespawners = Set<String>()
+    private var nextRunAt: Date
+    private var running = false
+    private let queue = DispatchQueue(label: "local.rmacdp.lite-reclaimer", qos: .utility)
+
+    init(uid: uid_t = getuid(),
+         supportDirectory: String = LiteDesktopReclaimer.supportDirectory,
+         initialDelay: TimeInterval = 18) {
+        self.uid = uid
+        self.supportDirectory = supportDirectory
+        self.nextRunAt = Date().addingTimeInterval(initialDelay)
+    }
+
+    static func currentSessionIsOffConsole() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (session["kCGSSessionOnConsoleKey"] as? Bool) == false
+    }
+
+    static func isEnabled(for uid: uid_t = getuid(),
+                          supportDirectory: String = supportDirectory) -> Bool {
+        guard uid >= 501 else { return false }
+        let marker = "\(supportDirectory)/lite-desktop-\(uid)"
+        var st = stat()
+        return lstat(marker, &st) == 0
+            && st.st_uid == 0
+            && (st.st_mode & S_IFMT) == S_IFREG
+            && (st.st_mode & 0o022) == 0
+    }
+
+    static func parseProcessList(_ output: String) -> [(pid: pid_t, executable: String)] {
+        var result: [(pid: pid_t, executable: String)] = []
+        for raw in output.split(separator: "\n") {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2, let pid = pid_t(String(parts[0])), pid > 1 else { continue }
+            let comm = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            let base = (comm as NSString).lastPathComponent
+            guard !base.isEmpty else { continue }
+            result.append((pid: pid, executable: base))
+        }
+        return result
+    }
+
+    /// Selects strictly allowlisted bloat PIDs while blacklisting any executable
+    /// that respawned after a prior SIGTERM so nothing ever loops.
+    func selectTargets(from processes: [(pid: pid_t, executable: String)],
+                       selfPID: pid_t = getpid()) -> [(pid: pid_t, executable: String)] {
+        var seenInPass = Set<String>()
+        var targets: [(pid: pid_t, executable: String)] = []
+        for proc in processes {
+            guard proc.pid != selfPID,
+                  Self.reclaimableExecutables.contains(proc.executable) else { continue }
+            if skippedRespawners.contains(proc.executable) { continue }
+            if signaledNames.contains(proc.executable) {
+                skippedRespawners.insert(proc.executable)
+                continue
+            }
+            targets.append(proc)
+            seenInPass.insert(proc.executable)
+        }
+        signaledNames.formUnion(seenInPass)
+        return targets
+    }
+
+    func tick(isOffConsole: Bool, now: Date = Date()) {
+        guard isOffConsole, !running, now >= nextRunAt else { return }
+        guard Self.isEnabled(for: uid, supportDirectory: supportDirectory) else {
+            nextRunAt = now.addingTimeInterval(60)
+            return
+        }
+        running = true
+        nextRunAt = now.addingTimeInterval(180)
+        let shouldConfigurePlugins = !pluginsConfigured
+        queue.async { [weak self] in
+            guard let self else { return }
+            if shouldConfigurePlugins {
+                for bid in Self.ignoredPlugins {
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+                    task.arguments = ["-e", "ignore", "-i", bid]
+                    task.standardOutput = FileHandle.nullDevice
+                    task.standardError = FileHandle.nullDevice
+                    try? task.run()
+                    task.waitUntilExit()
+                }
+            }
+            let ps = Process()
+            ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+            ps.arguments = ["-U", "\(self.uid)", "-o", "pid=,comm="]
+            let out = Pipe()
+            ps.standardOutput = out
+            ps.standardError = FileHandle.nullDevice
+            var output = ""
+            if (try? ps.run()) != nil {
+                output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                ps.waitUntilExit()
+            }
+            let processes = Self.parseProcessList(output)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if shouldConfigurePlugins { self.pluginsConfigured = true }
+                let targets = self.selectTargets(from: processes)
+                for target in targets {
+                    _ = Darwin.kill(target.pid, SIGTERM)
+                }
+                self.running = false
+            }
+        }
+    }
+}
+// END lite-desktop-reclaimer
+
+let liteReclaimer = LiteDesktopReclaimer()
+
 agent.onBeforeLogout = { terminateUserAppsBeforeLogout() }
 if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
     var compileErr: NSDictionary?
@@ -471,6 +686,7 @@ if requestDirFD >= 0 {
 // Reuse the existing poll. A virtual login may become a direct login later.
 let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
     agent.poll()
+    liteReclaimer.tick(isOffConsole: LiteDesktopReclaimer.currentSessionIsOffConsole())
     consent.offerSetup(readiness: agent.lastReadiness ?? .unknown)
 }
 timer.tolerance = 0.1

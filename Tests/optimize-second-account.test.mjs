@@ -7,8 +7,10 @@ import { join } from 'node:path';
 
 const scriptPath = new URL('../optimize-second-account.sh', import.meta.url).pathname;
 const mainPath = new URL('../Sources/main.swift', import.meta.url).pathname;
+const agentPath = new URL('../Sources/LogoutAgent/main.swift', import.meta.url).pathname;
 const source = readFileSync(scriptPath, 'utf8');
 const mainSource = readFileSync(mainPath, 'utf8');
+const agentSource = readFileSync(agentPath, 'utf8');
 
 function between(text, start, end) {
     const a = text.indexOf(start);
@@ -149,6 +151,75 @@ print(applyArgs[1])
         // Verify the AppleScript source parses cleanly with osacompile without running it.
         const scptOut = join(dir, 'check.scpt');
         execFileSync('/usr/bin/osacompile', ['-o', scptOut, '-e', appleScript]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('reclaim allowlist and LiteDesktopReclaimer protect core apps and prevent respawn loops', () => {
+    const exes = runLib('printf "%s\\n" "${RMACDP_LITE_RECLAIM_EXES[@]}"').trim().split('\n');
+    const plugins = runLib('printf "%s\\n" "${RMACDP_LITE_PLUGINS[@]}"').trim().split('\n');
+    assert.ok(exes.length >= 100, `expected >= 100 reclaimable executables, got ${exes.length}`);
+    assert.ok(plugins.length >= 30, `expected >= 30 ignored plugins, got ${plugins.length}`);
+    assert.equal(new Set(exes).size, exes.length, 'no duplicate reclaimable executables');
+    assert.equal(new Set(plugins).size, plugins.length, 'no duplicate plugin bundle IDs');
+
+    const protectedExes = [
+        'Finder', 'Dock', 'WindowManager', 'ControlCenter', 'NotificationCenter',
+        'WallpaperAgent', 'SystemUIServer', 'ScreensharingAgent', 'SSMenuAgent',
+        'loginwindow', 'RobloxPlayer', 'Revolution Macro', 'RmacDP', 'sharingd',
+        'axassetsd', 'universalaccessd', 'tccd', 'secd', 'trustd', 'cfprefsd',
+    ];
+    for (const p of protectedExes) {
+        assert.ok(!exes.includes(p), `protected process ${p} must never be in reclaim list`);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'rmacdp-reclaimer-'));
+    try {
+        const harness = join(dir, 'reclaim.swift');
+        const bin = join(dir, 'reclaim');
+        writeFileSync(harness, `
+import Foundation
+import CoreGraphics
+import Darwin
+${between(agentSource, '// BEGIN lite-desktop-reclaimer', '// END lite-desktop-reclaimer')}
+
+let sample = """
+  50010 /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+  50069 /System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent
+  50113 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight
+  50260 /Applications/Roblox.app/Contents/MacOS/RobloxPlayer
+  50723 /System/Applications/Weather.app/Contents/PlugIns/WeatherWidget.appex/Contents/MacOS/WeatherWidget
+  50999 /usr/local/libexec/rmacdp-logout-agent/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent
+"""
+let parsed = LiteDesktopReclaimer.parseProcessList(sample)
+precondition(parsed.count == 6)
+
+let reclaimer = LiteDesktopReclaimer(uid: 504, supportDirectory: ${JSON.stringify(dir)}, initialDelay: 0)
+precondition(!LiteDesktopReclaimer.isEnabled(for: 504, supportDirectory: ${JSON.stringify(dir)}))
+
+// First pass selects Spotlight and WeatherWidget, never Finder/Screensharing/Roblox/self.
+let first = reclaimer.selectTargets(from: parsed, selfPID: 50999)
+precondition(first.map(\\.executable) == ["Spotlight", "WeatherWidget"])
+
+// Second pass: Spotlight respawned with a new PID -> circuit breaker blacklists it;
+// chronod is new -> selected once.
+let secondInput: [(pid: pid_t, executable: String)] = [
+    (60001, "Spotlight"),
+    (60002, "chronod"),
+]
+let second = reclaimer.selectTargets(from: secondInput, selfPID: 50999)
+precondition(second.map(\\.executable) == ["chronod"])
+precondition(reclaimer.skippedRespawners.contains("Spotlight"))
+
+// Third pass: neither Spotlight nor chronod is signaled again.
+let third = reclaimer.selectTargets(from: [(70001, "Spotlight"), (70002, "chronod")], selfPID: 50999)
+precondition(third.isEmpty)
+precondition(reclaimer.skippedRespawners.contains("chronod"))
+print("OK")
+`);
+        execFileSync('/usr/bin/swiftc', [harness, '-o', bin]);
+        assert.equal(execFileSync(bin, [], { encoding: 'utf8' }).trim(), 'OK');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

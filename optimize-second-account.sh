@@ -124,6 +124,192 @@ RMACDP_LITE_AGENTS=(
     com.apple.icdd
 )
 
+# ExtensionKit / PlugInKit consumer extensions (Widgets, Wallpaper Aerials,
+# Siri/Lighthouse telemetry ingestors, Speech synthesizers, App Intents).
+# `pluginkit -e ignore` is per-user, SIP-compatible, and persists across logins.
+RMACDP_LITE_PLUGINS=(
+    com.apple.calendar.CalendarIntentsExtension
+    com.apple.iCal.CalendarWidgetExtension
+    com.apple.clock.WorldClockWidget
+    com.apple.findmy.FindMyWidgetItems
+    com.apple.findmy.FindMyWidgetPeople
+    com.apple.Home.HomeEnergyWidgets
+    com.apple.Home.HomeWidget.Interactive
+    com.apple.journal.widgets
+    com.apple.journal.widgets.secure
+    com.apple.MobileSMS.MessagesActionExtension
+    com.apple.Notes.WidgetExtension
+    com.apple.Photos.PhotosReliveWidget
+    com.apple.podcasts.widget
+    com.apple.reminders.WidgetExtension
+    com.apple.shortcuts.ShortcutsWidget
+    com.apple.stocks.widget
+    com.apple.tips.Widget
+    com.apple.VoiceMemos.RecordWidget
+    com.apple.VoiceMemos.VoiceMemosSettingsWidget
+    com.apple.weather.WeatherIntents
+    com.apple.weather.widget
+    com.apple.Batteries.BatteriesAvocadoWidgetExtension
+    com.apple.PeopleViewService.PeopleWidget-macOS
+    com.apple.ScreenTimeWidgetApplication.ScreenTimeWidgetExtension
+    com.apple.ScreenTimeWidgetApplication.ScreenTimeWidgetIntentsExtension
+    com.apple.lighthouse.BiomeSELFIngestor
+    com.apple.siri.GMSSELFIngestor
+    com.apple.lighthouse.IFTelemetrySELFIngestor
+    com.apple.lighthouse.IFTranscriptSELFIngestor
+    com.apple.wallpaper.extension.aerials
+    com.apple.speech.MacinTalkFramework.MacinTalkAUSP
+    com.apple.speech.MacinTalkFramework.WardaSynthesizer
+    com.apple.mobiletimer-framework.MobileTimerIntents
+    com.apple.Safari.SafariLinkExtension
+    com.apple.Safari.SafariWidgetExtension
+    com.apple.ax.KonaTTSSupport.KonaSynthesizer
+    com.apple.ax.MauiTTSSupport.MauiAUSP
+    com.apple.texttospeech.SiriAUSP
+)
+
+# Strictly non-KeepAlive consumer bloat executables safe to send clean SIGTERM
+# inside the secondary account's off-console session. Never includes core macOS
+# UI (Finder, Dock, WindowManager, ControlCenter, NotificationCenter,
+# WallpaperAgent), Screen Sharing, Accessibility, RmacDP, or user apps.
+RMACDP_LITE_RECLAIM_EXES=(
+    AMPArtworkAgent
+    AMPLibraryAgent
+    APFSUserAgent
+    AddressBookSourceSync
+    BackgroundShortcutRunner
+    BiomeAgent
+    CallHistoryPluginHelper
+    CallHistorySyncHelper
+    ContextStoreAgent
+    CoreLocationAgent
+    EscrowSecurityAlert
+    ModelCatalogAgent
+    ProtectedCloudKeySyncing
+    SafariBookmarksSyncAgent
+    ScreenTimeAgent
+    SidecarRelay
+    Siri
+    SoftwareUpdateNotificationManager
+    Spotlight
+    StatusKitAgent
+    adprivacyd
+    akd
+    amsaccountsd
+    amsengagementd
+    appleaccountd
+    appstoreagent
+    assistant_service
+    assistantd
+    biomesyncd
+    bird
+    calaccessd
+    callservicesd
+    cdpd
+    chronod
+    cloudd
+    cloudphotod
+    com.apple.Safari.History
+    commerce
+    contactsd
+    corespotlightd
+    destinationd
+    diagnosticextensionsd
+    donotdisturbd
+    duetexpertd
+    financed
+    findmydevice-user-agent
+    findmylocateagent
+    followupd
+    gamed
+    generativeexperiencesd
+    helpd
+    homed
+    identityservicesd
+    imagent
+    intelligenceplatformd
+    itunescloudd
+    knowledge-agent
+    linkd
+    maild
+    managedappdistributionagent
+    managedcorespotlightd
+    mdbulkimport
+    mdworker_shared
+    mediaanalysisd
+    mediaremoteagent
+    mlhostd
+    newsd
+    parsec-fbf
+    parsecd
+    passd
+    photoanalysisd
+    photolibraryd
+    proactiveeventtracker
+    promotedcontentd
+    rapportd
+    remindd
+    replayd
+    replicatord
+    routined
+    searchpartyuseragent
+    siriactionsd
+    siriinferenced
+    siriknowledged
+    sirittsd
+    spotlightknowledged
+    spotlightknowledged.updater
+    stickersd
+    stocksd
+    studentd
+    suggestd
+    syncdefaultsd
+    tipsd
+    transparencyd
+    triald
+    voicememod
+    weatherd
+    # Running Widget / Wallpaper Aerials / Telemetry / Speech .appex executables
+    BatteriesAvocadoWidgetExtension
+    BiomeSELFIngestor
+    CalendarIntentsExtension
+    CalendarWidgetExtension
+    FindMyWidgetItems
+    FindMyWidgetPeople
+    GMSSELFIngestor
+    HomeEnergyWidgetsExtension
+    HomeWidget
+    IFTelemetrySELFIngestor
+    IFTranscriptSELFIngestor
+    JournalWidgets
+    JournalWidgetsSecure
+    KonaSynthesizer
+    MacinTalkAUSP
+    MauiAUSP
+    MessagesActionExtension
+    MobileTimerIntents
+    PeopleWidget_macOSExtension
+    PhotosReliveWidget
+    PodcastsWidget
+    RecordWidgetExtension
+    RemindersWidgetExtension
+    SafariLinkExtension
+    SafariWidgetExtension
+    ScreenTimeWidgetExtension
+    ScreenTimeWidgetIntentsExtension
+    ShortcutsWidgetExtension
+    SiriAUSP
+    StocksWidget
+    TipsWidgetExtension
+    VoiceMemosSettingsWidgetExtension
+    WallpaperAerialsExtension
+    WardaSynthesizer
+    WeatherIntents
+    WeatherWidget
+    WorldClockWidget
+    com.apple.Notes.WidgetExtension
+)
+
 rmacdp_lite_usage() {
     cat <<'EOF'
 Usage:
@@ -256,13 +442,15 @@ rmacdp_lite_remove_marker() {
 
 rmacdp_lite_apply_defaults() {
     local target_name="$1"
-    # Low-VRAM visual defaults scoped strictly to target_name.
+    # Low-VRAM visual defaults and desktop widget hiding scoped strictly to target_name.
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock mineffect -string scale 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock autohide-time-modifier -float 0 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager StandardHideWidgets -bool true 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager StageManagerHideWidgets -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false 2>/dev/null || true
 }
@@ -275,8 +463,46 @@ rmacdp_lite_restore_defaults() {
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.dock mineffect 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.dock autohide-time-modifier 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager GloballyEnabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager StandardHideWidgets 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager StageManagerHideWidgets 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Siri StatusMenuVisible 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.assistant.support "Assistant Enabled" 2>/dev/null || true
+}
+
+rmacdp_lite_configure_plugins() {
+    local target_name="$1"
+    local election="$2" # ignore | use
+    local bid
+    for bid in "${RMACDP_LITE_PLUGINS[@]}"; do
+        rmacdp_lite_run sudo -u "$target_name" /usr/bin/pluginkit -e "$election" -i "$bid" 2>/dev/null || true
+    done
+}
+
+rmacdp_lite_is_reclaimable_exe() {
+    local base="$1"
+    local candidate
+    for candidate in "${RMACDP_LITE_RECLAIM_EXES[@]}"; do
+        if [[ "$base" == "$candidate" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+rmacdp_lite_reclaim_now() {
+    local target_name="$1"
+    local target_uid="$2"
+    local signaled=0
+    local pid comm base
+    while read -r pid comm; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        base="${comm##*/}"
+        if rmacdp_lite_is_reclaimable_exe "$base"; then
+            rmacdp_lite_run kill -TERM "$pid" 2>/dev/null || true
+            signaled=$((signaled + 1))
+        fi
+    done < <(ps -U "$target_uid" -o pid=,comm= 2>/dev/null || true)
+    printf '%d\n' "$signaled"
 }
 
 rmacdp_lite_main() {
@@ -386,15 +612,18 @@ rmacdp_lite_main() {
 
     if [[ "$mode" == "apply" ]]; then
         rmacdp_lite_apply_defaults "$target_name"
+        rmacdp_lite_configure_plugins "$target_name" ignore
         rmacdp_lite_write_marker "$target_uid" "$changed"
-        printf 'Applied Lite Desktop mode to %s (UID %s): %d LaunchAgents disabled + low-VRAM defaults set.\n' \
-            "$target_name" "$target_uid" "$changed"
-        printf 'Sign %s out and back in for full memory savings to take effect.\n' "$target_name"
+        local reclaimed
+        reclaimed=$(rmacdp_lite_reclaim_now "$target_name" "$target_uid")
+        printf 'Applied Lite Desktop mode to %s (UID %s): %d plugins ignored, %d bloat processes reclaimed, low-VRAM defaults set.\n' \
+            "$target_name" "$target_uid" "${#RMACDP_LITE_PLUGINS[@]}" "$reclaimed"
     else
         rmacdp_lite_restore_defaults "$target_name"
+        rmacdp_lite_configure_plugins "$target_name" use
         rmacdp_lite_remove_marker "$target_uid"
-        printf 'Restored standard desktop mode for %s (UID %s): %d LaunchAgents re-enabled + defaults restored.\n' \
-            "$target_name" "$target_uid" "$changed"
+        printf 'Restored standard desktop mode for %s (UID %s): %d plugins re-enabled and defaults restored.\n' \
+            "$target_name" "$target_uid" "${#RMACDP_LITE_PLUGINS[@]}"
         printf 'Sign %s out and back in to restore all services.\n' "$target_name"
     fi
 }
