@@ -300,7 +300,9 @@ rmacdp_lite_remove_marker() {
 
 rmacdp_lite_apply_defaults() {
     local target_name="$1"
-    # Low-VRAM visual defaults and desktop widget hiding scoped strictly to target_name.
+    # Low-VRAM visual defaults, desktop widget hiding, and disabling Apple
+    # Intelligence, Siri, Dictation, Spotlight suggestions, Handoff, AirDrop,
+    # and AirPlay Receiver — scoped strictly to target_name.
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.dock launchanim -bool false 2>/dev/null || true
@@ -309,8 +311,23 @@ rmacdp_lite_apply_defaults() {
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager GloballyEnabled -bool false 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager StandardHideWidgets -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager StageManagerHideWidgets -bool true 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.WindowManager EnableStandardClickToShowDesktop -bool false 2>/dev/null || true
+    # Siri, Dictation, and Apple Intelligence off
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri StatusMenuVisible -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri SuggestionsEnabled -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri VoiceTriggerUserEnabled -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Siri UserHasDeclinedEnable -bool true 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Assistant Enabled" -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.assistant.support "Dictation Enabled" -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.siri.generativeassistantsettings isEnabled -bool false 2>/dev/null || true
+    # Spotlight menu & lookup suggestions off
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.Spotlight "NSStatusItem VisibleCC Item-0" -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.lookup.shared LookupSuggestionsDisabled -bool true 2>/dev/null || true
+    # Handoff, Continuity, AirDrop, and AirPlay Receiver off
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.coreservices.useractivityd ActivityAdvertisingAllowed -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.coreservices.useractivityd ActivityReceivingAllowed -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.controlcenter AirplayRecieverEnabled -bool false 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults write com.apple.sharingd DiscoverableMode -string Off 2>/dev/null || true
 }
 
 rmacdp_lite_restore_defaults() {
@@ -323,8 +340,34 @@ rmacdp_lite_restore_defaults() {
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager GloballyEnabled 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager StandardHideWidgets 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager StageManagerHideWidgets 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.WindowManager EnableStandardClickToShowDesktop 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Siri StatusMenuVisible 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Siri SuggestionsEnabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Siri VoiceTriggerUserEnabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Siri UserHasDeclinedEnable 2>/dev/null || true
     rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.assistant.support "Assistant Enabled" 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.assistant.support "Dictation Enabled" 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.siri.generativeassistantsettings isEnabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.Spotlight "NSStatusItem VisibleCC Item-0" 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.lookup.shared LookupSuggestionsDisabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.coreservices.useractivityd ActivityAdvertisingAllowed 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.coreservices.useractivityd ActivityReceivingAllowed 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.controlcenter AirplayRecieverEnabled 2>/dev/null || true
+    rmacdp_lite_run sudo -u "$target_name" defaults delete com.apple.sharingd DiscoverableMode 2>/dev/null || true
+}
+
+rmacdp_lite_set_solid_wallpaper() {
+    local target_name="$1"
+    local target_uid="$2"
+    local wp="/System/Library/Desktop Pictures/Solid Colors/Black.png"
+    [[ -f "$wp" ]] || return 0
+    if [[ "$DRY_RUN" == "1" ]]; then
+        printf '[dry-run] set solid wallpaper for %s -> %s\n' "$target_name" "$wp"
+        return 0
+    fi
+    launchctl asuser "$target_uid" sudo -u "$target_name" /usr/bin/osascript \
+        -e 'tell application "System Events" to set picture of every desktop to "/System/Library/Desktop Pictures/Solid Colors/Black.png"' \
+        >/dev/null 2>&1 || true
 }
 
 rmacdp_lite_configure_plugins() {
@@ -584,6 +627,7 @@ rmacdp_lite_main() {
 
     if [[ "$mode" == "apply" ]]; then
         rmacdp_lite_apply_defaults "$target_name"
+        rmacdp_lite_set_solid_wallpaper "$target_name" "$target_uid"
         rmacdp_lite_configure_plugins "$target_name" ignore
         rmacdp_lite_write_marker "$target_uid" "$changed"
         local reclaimed
