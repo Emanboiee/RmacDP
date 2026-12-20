@@ -168,148 +168,6 @@ RMACDP_LITE_PLUGINS=(
     com.apple.texttospeech.SiriAUSP
 )
 
-# Strictly non-KeepAlive consumer bloat executables safe to send clean SIGTERM
-# inside the secondary account's off-console session. Never includes core macOS
-# UI (Finder, Dock, WindowManager, ControlCenter, NotificationCenter,
-# WallpaperAgent), Screen Sharing, Accessibility, RmacDP, or user apps.
-RMACDP_LITE_RECLAIM_EXES=(
-    AMPArtworkAgent
-    AMPLibraryAgent
-    APFSUserAgent
-    AddressBookSourceSync
-    BackgroundShortcutRunner
-    BiomeAgent
-    CallHistoryPluginHelper
-    CallHistorySyncHelper
-    ContextStoreAgent
-    CoreLocationAgent
-    EscrowSecurityAlert
-    ModelCatalogAgent
-    ProtectedCloudKeySyncing
-    SafariBookmarksSyncAgent
-    ScreenTimeAgent
-    SidecarRelay
-    Siri
-    SoftwareUpdateNotificationManager
-    Spotlight
-    StatusKitAgent
-    adprivacyd
-    akd
-    amsaccountsd
-    amsengagementd
-    appleaccountd
-    appstoreagent
-    assistant_service
-    assistantd
-    biomesyncd
-    bird
-    calaccessd
-    callservicesd
-    cdpd
-    chronod
-    cloudd
-    cloudphotod
-    com.apple.Safari.History
-    commerce
-    contactsd
-    corespotlightd
-    destinationd
-    diagnosticextensionsd
-    donotdisturbd
-    duetexpertd
-    financed
-    findmydevice-user-agent
-    findmylocateagent
-    followupd
-    gamed
-    generativeexperiencesd
-    helpd
-    homed
-    identityservicesd
-    imagent
-    intelligenceplatformd
-    itunescloudd
-    knowledge-agent
-    linkd
-    maild
-    managedappdistributionagent
-    managedcorespotlightd
-    mdbulkimport
-    mdworker_shared
-    mediaanalysisd
-    mediaremoteagent
-    mlhostd
-    newsd
-    parsec-fbf
-    parsecd
-    passd
-    photoanalysisd
-    photolibraryd
-    proactiveeventtracker
-    promotedcontentd
-    rapportd
-    remindd
-    replayd
-    replicatord
-    routined
-    searchpartyuseragent
-    siriactionsd
-    siriinferenced
-    siriknowledged
-    sirittsd
-    spotlightknowledged
-    spotlightknowledged.updater
-    stickersd
-    stocksd
-    studentd
-    suggestd
-    syncdefaultsd
-    tipsd
-    transparencyd
-    triald
-    voicememod
-    weatherd
-    # Running Widget / Wallpaper Aerials / Telemetry / Speech .appex executables
-    BatteriesAvocadoWidgetExtension
-    BiomeSELFIngestor
-    CalendarIntentsExtension
-    CalendarWidgetExtension
-    FindMyWidgetItems
-    FindMyWidgetPeople
-    GMSSELFIngestor
-    HomeEnergyWidgetsExtension
-    HomeWidget
-    IFTelemetrySELFIngestor
-    IFTranscriptSELFIngestor
-    JournalWidgets
-    JournalWidgetsSecure
-    KonaSynthesizer
-    MacinTalkAUSP
-    MauiAUSP
-    MessagesActionExtension
-    MobileTimerIntents
-    PeopleWidget_macOSExtension
-    PhotosReliveWidget
-    PodcastsWidget
-    RecordWidgetExtension
-    RemindersWidgetExtension
-    SafariLinkExtension
-    SafariWidgetExtension
-    ScreenTimeWidgetExtension
-    ScreenTimeWidgetIntentsExtension
-    ShortcutsWidgetExtension
-    SiriAUSP
-    StocksWidget
-    TipsWidgetExtension
-    VoiceMemosSettingsWidgetExtension
-    WallpaperAerialsExtension
-    WardaSynthesizer
-    WeatherIntents
-    WeatherWidget
-    WorldClockWidget
-    com.apple.Notes.WidgetExtension
-)
-
 rmacdp_lite_usage() {
     cat <<'EOF'
 Usage:
@@ -478,11 +336,96 @@ rmacdp_lite_configure_plugins() {
     done
 }
 
-rmacdp_lite_is_reclaimable_exe() {
-    local base="$1"
-    local candidate
-    for candidate in "${RMACDP_LITE_RECLAIM_EXES[@]}"; do
-        if [[ "$base" == "$candidate" ]]; then
+# Protected core macOS executables that Lite Desktop must NEVER terminate.
+# Any non-Apple process (outside /System/Library, /System/Applications,
+# /usr/libexec, /usr/sbin) is also unconditionally protected.
+RMACDP_LITE_PROTECTED_EXES=(
+    AirPlayUIAgent
+    AccessibilityUIServer
+    AssetCacheLocatorService
+    AudioComponentRegistrar
+    CommCenter
+    ControlCenter
+    ControlStrip
+    CoreLocationAgent
+    CoreServicesUIAgent
+    CursorUIViewService
+    Dock
+    Finder
+    FolderActionsDispatcher
+    GamePolicyAgent
+    LocalAuthentication
+    MTLCompilerService
+    NotificationCenter
+    OSDUIHelper
+    PowerChime
+    SSMenuAgent
+    ScreensharingAgent
+    SecurityAgent
+    SystemUIServer
+    Terminal
+    TextInputMenuAgent
+    TextInputSwitcher
+    UserEventAgent
+    VTDecoderXPCService
+    ViewBridgeAuxiliary
+    WallpaperAgent
+    WiFiAgent
+    WindowManager
+    accountsd
+    akd
+    axassetsd
+    cfprefsd
+    containermanagerd
+    coreaudiod
+    corespeechd
+    ctkd
+    diagnostics_agent
+    distnoted
+    fontd
+    icdd
+    iconservicesagent
+    imklaunchagent
+    loginwindow
+    lsd
+    mediaremoteagent
+    networkserviceproxy
+    nsurlsessiond
+    pboard
+    pbs
+    pkd
+    secd
+    secinitd
+    sharedfilelistd
+    sharingd
+    talagentd
+    tccd
+    trustd
+    universalaccessd
+    usernoted
+    com.apple.dock.extra
+)
+
+rmacdp_lite_is_protected_proc() {
+    local full="$1"
+    local base="${full##*/}"
+    # Only ever target Apple system binaries; all user/3rd-party apps are protected.
+    case "$full" in
+        /System/Library/*|/System/Applications/*|/usr/libexec/*|/usr/sbin/*) ;;
+        *) return 0 ;;
+    esac
+    # Path/name safety substrings: never touch core graphics, input, audio,
+    # security, networking, accessibility, Screen Sharing, WebKit, or RmacDP.
+    local lower
+    lower=$(printf '%s' "$full" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        *accessibility*|*screensharing*|*webkit*|*audio*|*security*|*keychain*|*cryptotoken*|*inputmethod*|*textinput*|*loginwindow*|*rmacdp*|*metal*|*opengl*|*skylight*|*windowserver*|*cfnetwork*|*coregraphics*|*hid*|*bluetooth*)
+            return 0
+            ;;
+    esac
+    local p
+    for p in "${RMACDP_LITE_PROTECTED_EXES[@]}"; do
+        if [[ "$base" == "$p" ]]; then
             return 0
         fi
     done
@@ -492,17 +435,46 @@ rmacdp_lite_is_reclaimable_exe() {
 rmacdp_lite_reclaim_now() {
     local target_name="$1"
     local target_uid="$2"
-    local signaled=0
-    local pid comm base
+    local pids=()
+    local pid comm
     while read -r pid comm; do
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        base="${comm##*/}"
-        if rmacdp_lite_is_reclaimable_exe "$base"; then
-            rmacdp_lite_run kill -TERM "$pid" 2>/dev/null || true
-            signaled=$((signaled + 1))
+        (( pid > 1 )) || continue
+        if ! rmacdp_lite_is_protected_proc "$comm"; then
+            pids+=("$pid")
         fi
     done < <(ps -U "$target_uid" -o pid=,comm= 2>/dev/null || true)
-    printf '%d\n' "$signaled"
+
+    local count=${#pids[@]}
+    if (( count == 0 )); then
+        printf '0\n'
+        return 0
+    fi
+
+    # Step 1: Clean SIGTERM to all targeted idle Apple consumer daemons/.appex.
+    for pid in "${pids[@]}"; do
+        rmacdp_lite_run kill -TERM "$pid" 2>/dev/null || true
+    done
+
+    # Step 2: Wait briefly, then 1-shot SIGKILL only the exact same PIDs that
+    # ignored SIGTERM (e.g. EnableTransactions ka=False daemons like sirittsd,
+    # duetexpertd, BiomeAgent). Never loops.
+    if [[ "$DRY_RUN" != "1" ]]; then
+        sleep 0.8
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                local current_comm
+                current_comm=$(ps -p "$pid" -o uid=,comm= 2>/dev/null || true)
+                local current_uid="${current_comm%% *}"
+                current_comm="${current_comm#* }"
+                current_uid="${current_uid// /}"
+                if [[ "$current_uid" == "$target_uid" ]] && ! rmacdp_lite_is_protected_proc "$current_comm"; then
+                    kill -KILL "$pid" 2>/dev/null || true
+                fi
+            fi
+        done
+    fi
+    printf '%d\n' "$count"
 }
 
 rmacdp_lite_main() {

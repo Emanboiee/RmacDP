@@ -494,47 +494,42 @@ final class LiteDesktopReclaimer {
         "com.apple.texttospeech.SiriAUSP",
     ]
 
-    static let reclaimableExecutables: Set<String> = [
-        "AMPArtworkAgent", "AMPLibraryAgent", "APFSUserAgent",
-        "AddressBookSourceSync", "BackgroundShortcutRunner", "BiomeAgent",
-        "CallHistoryPluginHelper", "CallHistorySyncHelper", "ContextStoreAgent",
-        "CoreLocationAgent", "EscrowSecurityAlert", "ModelCatalogAgent",
-        "ProtectedCloudKeySyncing", "SafariBookmarksSyncAgent", "ScreenTimeAgent",
-        "SidecarRelay", "Siri", "SoftwareUpdateNotificationManager",
-        "Spotlight", "StatusKitAgent", "adprivacyd", "akd", "amsaccountsd",
-        "amsengagementd", "appleaccountd", "appstoreagent", "assistant_service",
-        "assistantd", "biomesyncd", "bird", "calaccessd", "callservicesd",
-        "cdpd", "chronod", "cloudd", "cloudphotod", "com.apple.Safari.History",
-        "commerce", "contactsd", "corespotlightd", "destinationd",
-        "diagnosticextensionsd", "donotdisturbd", "duetexpertd", "financed",
-        "findmydevice-user-agent", "findmylocateagent", "followupd", "gamed",
-        "generativeexperiencesd", "helpd", "homed", "identityservicesd",
-        "imagent", "intelligenceplatformd", "itunescloudd", "knowledge-agent",
-        "linkd", "maild", "managedappdistributionagent", "managedcorespotlightd",
-        "mdbulkimport", "mdworker_shared", "mediaanalysisd", "mediaremoteagent",
-        "mlhostd", "newsd", "parsec-fbf", "parsecd", "passd", "photoanalysisd",
-        "photolibraryd", "proactiveeventtracker", "promotedcontentd", "rapportd",
-        "remindd", "replayd", "replicatord", "routined", "searchpartyuseragent",
-        "siriactionsd", "siriinferenced", "siriknowledged", "sirittsd",
-        "spotlightknowledged", "spotlightknowledged.updater", "stickersd",
-        "stocksd", "studentd", "suggestd", "syncdefaultsd", "tipsd",
-        "transparencyd", "triald", "voicememod", "weatherd",
-        "BatteriesAvocadoWidgetExtension", "BiomeSELFIngestor",
-        "CalendarIntentsExtension", "CalendarWidgetExtension",
-        "FindMyWidgetItems", "FindMyWidgetPeople", "GMSSELFIngestor",
-        "HomeEnergyWidgetsExtension", "HomeWidget", "IFTelemetrySELFIngestor",
-        "IFTranscriptSELFIngestor", "JournalWidgets", "JournalWidgetsSecure",
-        "KonaSynthesizer", "MacinTalkAUSP", "MauiAUSP",
-        "MessagesActionExtension", "MobileTimerIntents",
-        "PeopleWidget_macOSExtension", "PhotosReliveWidget", "PodcastsWidget",
-        "RecordWidgetExtension", "RemindersWidgetExtension",
-        "SafariLinkExtension", "SafariWidgetExtension",
-        "ScreenTimeWidgetExtension", "ScreenTimeWidgetIntentsExtension",
-        "ShortcutsWidgetExtension", "SiriAUSP", "StocksWidget",
-        "TipsWidgetExtension", "VoiceMemosSettingsWidgetExtension",
-        "WallpaperAerialsExtension", "WardaSynthesizer", "WeatherIntents",
-        "WeatherWidget", "WorldClockWidget", "com.apple.Notes.WidgetExtension",
+    static let protectedExecutables: Set<String> = [
+        "AirPlayUIAgent", "AccessibilityUIServer", "AssetCacheLocatorService",
+        "AudioComponentRegistrar", "CommCenter", "ControlCenter", "ControlStrip",
+        "CoreLocationAgent", "CoreServicesUIAgent", "CursorUIViewService",
+        "Dock", "Finder", "FolderActionsDispatcher", "GamePolicyAgent",
+        "LocalAuthentication", "MTLCompilerService", "NotificationCenter",
+        "OSDUIHelper", "PowerChime", "SSMenuAgent", "ScreensharingAgent",
+        "SecurityAgent", "SystemUIServer", "Terminal", "TextInputMenuAgent",
+        "TextInputSwitcher", "UserEventAgent", "VTDecoderXPCService",
+        "ViewBridgeAuxiliary", "WallpaperAgent", "WiFiAgent", "WindowManager",
+        "accountsd", "akd", "axassetsd", "cfprefsd", "containermanagerd",
+        "coreaudiod", "corespeechd", "ctkd", "diagnostics_agent", "distnoted",
+        "fontd", "icdd", "iconservicesagent", "imklaunchagent", "loginwindow",
+        "lsd", "mediaremoteagent", "networkserviceproxy", "nsurlsessiond",
+        "pboard", "pbs", "pkd", "secd", "secinitd", "sharedfilelistd",
+        "sharingd", "talagentd", "tccd", "trustd", "universalaccessd",
+        "usernoted", "com.apple.dock.extra",
     ]
+
+    static let protectedPathSubstrings: [String] = [
+        "accessibility", "screensharing", "webkit", "audio", "security",
+        "keychain", "cryptotoken", "inputmethod", "textinput", "loginwindow",
+        "rmacdp", "metal", "opengl", "skylight", "windowserver", "cfnetwork",
+        "coregraphics", "hid", "bluetooth",
+    ]
+
+    static let appleSystemPrefixes: [String] = [
+        "/System/Library/", "/System/Applications/", "/usr/libexec/", "/usr/sbin/",
+    ]
+
+    static func isProtectedProcess(path: String, executable: String) -> Bool {
+        guard appleSystemPrefixes.contains(where: { path.hasPrefix($0) }) else { return true }
+        if protectedExecutables.contains(executable) { return true }
+        let lower = path.lowercased()
+        return protectedPathSubstrings.contains(where: { lower.contains($0) })
+    }
 
     let uid: uid_t
     let supportDirectory: String
@@ -569,8 +564,8 @@ final class LiteDesktopReclaimer {
             && (st.st_mode & 0o022) == 0
     }
 
-    static func parseProcessList(_ output: String) -> [(pid: pid_t, executable: String)] {
-        var result: [(pid: pid_t, executable: String)] = []
+    static func parseProcessList(_ output: String) -> [(pid: pid_t, path: String, executable: String)] {
+        var result: [(pid: pid_t, path: String, executable: String)] = []
         for raw in output.split(separator: "\n") {
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
@@ -579,20 +574,21 @@ final class LiteDesktopReclaimer {
             let comm = String(parts[1]).trimmingCharacters(in: .whitespaces)
             let base = (comm as NSString).lastPathComponent
             guard !base.isEmpty else { continue }
-            result.append((pid: pid, executable: base))
+            result.append((pid: pid, path: comm, executable: base))
         }
         return result
     }
 
-    /// Selects strictly allowlisted bloat PIDs while blacklisting any executable
-    /// that respawned after a prior SIGTERM so nothing ever loops.
-    func selectTargets(from processes: [(pid: pid_t, executable: String)],
-                       selfPID: pid_t = getpid()) -> [(pid: pid_t, executable: String)] {
+    /// Selects strictly non-core Apple system processes owned by this account
+    /// while blacklisting any executable that respawned after a prior signal so
+    /// nothing ever enters a respawn loop.
+    func selectTargets(from processes: [(pid: pid_t, path: String, executable: String)],
+                       selfPID: pid_t = getpid()) -> [(pid: pid_t, path: String, executable: String)] {
         var seenInPass = Set<String>()
-        var targets: [(pid: pid_t, executable: String)] = []
+        var targets: [(pid: pid_t, path: String, executable: String)] = []
         for proc in processes {
             guard proc.pid != selfPID,
-                  Self.reclaimableExecutables.contains(proc.executable) else { continue }
+                  !Self.isProtectedProcess(path: proc.path, executable: proc.executable) else { continue }
             if skippedRespawners.contains(proc.executable) { continue }
             if signaledNames.contains(proc.executable) {
                 skippedRespawners.insert(proc.executable)
@@ -646,7 +642,23 @@ final class LiteDesktopReclaimer {
                 for target in targets {
                     _ = Darwin.kill(target.pid, SIGTERM)
                 }
-                self.running = false
+                guard !targets.isEmpty else {
+                    self.running = false
+                    return
+                }
+                // One-shot SIGKILL fallback for ka=False EnableTransactions
+                // daemons that ignore SIGTERM (e.g. sirittsd, duetexpertd).
+                self.queue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self else { return }
+                    for target in targets {
+                        if Darwin.kill(target.pid, 0) == 0 {
+                            _ = Darwin.kill(target.pid, SIGKILL)
+                        }
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.running = false
+                    }
+                }
             }
         }
     }

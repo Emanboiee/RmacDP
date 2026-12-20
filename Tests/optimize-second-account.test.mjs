@@ -156,22 +156,35 @@ print(applyArgs[1])
     }
 });
 
-test('reclaim allowlist and LiteDesktopReclaimer protect core apps and prevent respawn loops', () => {
-    const exes = runLib('printf "%s\\n" "${RMACDP_LITE_RECLAIM_EXES[@]}"').trim().split('\n');
+test('protect-list reclaim and LiteDesktopReclaimer protect core/user apps and prevent respawn loops', () => {
     const plugins = runLib('printf "%s\\n" "${RMACDP_LITE_PLUGINS[@]}"').trim().split('\n');
-    assert.ok(exes.length >= 100, `expected >= 100 reclaimable executables, got ${exes.length}`);
     assert.ok(plugins.length >= 30, `expected >= 30 ignored plugins, got ${plugins.length}`);
-    assert.equal(new Set(exes).size, exes.length, 'no duplicate reclaimable executables');
     assert.equal(new Set(plugins).size, plugins.length, 'no duplicate plugin bundle IDs');
 
-    const protectedExes = [
-        'Finder', 'Dock', 'WindowManager', 'ControlCenter', 'NotificationCenter',
-        'WallpaperAgent', 'SystemUIServer', 'ScreensharingAgent', 'SSMenuAgent',
-        'loginwindow', 'RobloxPlayer', 'Revolution Macro', 'RmacDP', 'sharingd',
-        'axassetsd', 'universalaccessd', 'tccd', 'secd', 'trustd', 'cfprefsd',
+    const protectedPaths = [
+        '/Applications/Roblox.app/Contents/MacOS/RobloxPlayer',
+        '/Applications/Revolution Macro.app/Contents/MacOS/Revolution Macro',
+        '/usr/local/libexec/rmacdp-logout-agent/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent',
+        '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder',
+        '/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock',
+        '/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent',
+        '/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent',
+        '/System/Library/PrivateFrameworks/AccessibilitySharedSupport.framework/Versions/A/Resources/axassetsd',
+        '/usr/libexec/sharingd',
     ];
-    for (const p of protectedExes) {
-        assert.ok(!exes.includes(p), `protected process ${p} must never be in reclaim list`);
+    for (const p of protectedPaths) {
+        const res = runLib('if rmacdp_lite_is_protected_proc "$1"; then echo protected; else echo target; fi', [p]).trim();
+        assert.equal(res, 'protected', `must protect ${p}`);
+    }
+    const targetPaths = [
+        '/System/Library/PrivateFrameworks/SiriTTSService.framework/sirittsd',
+        '/System/Library/PrivateFrameworks/IntelligencePlatformCompute.framework/Versions/A/XPCServices/IntelligencePlatformComputeService.xpc/Contents/MacOS/IntelligencePlatformComputeService',
+        '/System/Applications/Weather.app/Contents/PlugIns/WeatherWidget.appex/Contents/MacOS/WeatherWidget',
+        '/usr/libexec/duetexpertd',
+    ];
+    for (const p of targetPaths) {
+        const res = runLib('if rmacdp_lite_is_protected_proc "$1"; then echo protected; else echo target; fi', [p]).trim();
+        assert.equal(res, 'target', `should reclaim ${p}`);
     }
 
     const dir = mkdtempSync(join(tmpdir(), 'rmacdp-reclaimer-'));
@@ -190,30 +203,35 @@ let sample = """
   50113 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight
   50260 /Applications/Roblox.app/Contents/MacOS/RobloxPlayer
   50723 /System/Applications/Weather.app/Contents/PlugIns/WeatherWidget.appex/Contents/MacOS/WeatherWidget
+  50800 /System/Library/PrivateFrameworks/IntelligencePlatformCompute.framework/Versions/A/XPCServices/IntelligencePlatformComputeService.xpc/Contents/MacOS/IntelligencePlatformComputeService
   50999 /usr/local/libexec/rmacdp-logout-agent/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent
 """
 let parsed = LiteDesktopReclaimer.parseProcessList(sample)
-precondition(parsed.count == 6)
+precondition(parsed.count == 7)
 
 let reclaimer = LiteDesktopReclaimer(uid: 504, supportDirectory: ${JSON.stringify(dir)}, initialDelay: 0)
 precondition(!LiteDesktopReclaimer.isEnabled(for: 504, supportDirectory: ${JSON.stringify(dir)}))
 
-// First pass selects Spotlight and WeatherWidget, never Finder/Screensharing/Roblox/self.
+// First pass selects Spotlight, WeatherWidget, IntelligencePlatformComputeService;
+// never Finder, ScreensharingAgent, Roblox, or self.
 let first = reclaimer.selectTargets(from: parsed, selfPID: 50999)
-precondition(first.map(\\.executable) == ["Spotlight", "WeatherWidget"])
+precondition(first.map(\\.executable) == ["Spotlight", "WeatherWidget", "IntelligencePlatformComputeService"])
 
 // Second pass: Spotlight respawned with a new PID -> circuit breaker blacklists it;
 // chronod is new -> selected once.
-let secondInput: [(pid: pid_t, executable: String)] = [
-    (60001, "Spotlight"),
-    (60002, "chronod"),
+let secondInput: [(pid: pid_t, path: String, executable: String)] = [
+    (60001, "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight", "Spotlight"),
+    (60002, "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod", "chronod"),
 ]
 let second = reclaimer.selectTargets(from: secondInput, selfPID: 50999)
 precondition(second.map(\\.executable) == ["chronod"])
 precondition(reclaimer.skippedRespawners.contains("Spotlight"))
 
 // Third pass: neither Spotlight nor chronod is signaled again.
-let third = reclaimer.selectTargets(from: [(70001, "Spotlight"), (70002, "chronod")], selfPID: 50999)
+let third = reclaimer.selectTargets(from: [
+    (70001, "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight", "Spotlight"),
+    (70002, "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod", "chronod"),
+], selfPID: 50999)
 precondition(third.isEmpty)
 precondition(reclaimer.skippedRespawners.contains("chronod"))
 print("OK")
