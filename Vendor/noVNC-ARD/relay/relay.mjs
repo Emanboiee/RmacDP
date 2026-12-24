@@ -58,8 +58,10 @@ const OP_CLOSE = 0x8;
 const OP_PING = 0x9;
 const OP_PONG = 0xA;
 
-// Largest client message accepted on the TCP bridge
-const MAX_TCP_MESSAGE = 16 * 1024 * 1024;
+// Largest client message accepted on the TCP bridge. RFB client→server
+// messages are small (pointer/key/clipboard); keeping the frame cap tight
+// bounds the relay's heap under its 48 MiB V8 limit.
+export const MAX_TCP_MESSAGE = 2 * 1024 * 1024;
 // One channel byte and the largest possible UDP datagram
 const MAX_MEDIA_MESSAGE = 1 + 65535;
 // Media is real time: when the media client is this far behind, new datagrams
@@ -133,8 +135,9 @@ class FrameReader {
         if (this.stopped) return;
         this.chunks.push(chunk);
         this.have += chunk.length;
-        // Chunks are joined only once enough bytes are held, so a large frame
-        // arriving in many pieces is copied a bounded number of times.
+        // Coalesce only when the frame header is present and the whole frame
+        // has arrived. A frame split into many small pieces then costs one
+        // copy instead of one copy per piece.
         while (!this.stopped && this.have >= this.need) {
             const buf = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.have);
             const used = this._frame(buf);
@@ -142,6 +145,14 @@ class FrameReader {
             const rest = buf.subarray(used);
             this.chunks = rest.length ? [rest] : [];
             this.have = rest.length;
+        const unparsed = this.have;
+        // A valid masked frame can be headerLength (up to 14) + maxMessage.
+        if (unparsed > this.maxMessage + 14) {
+            this._fail(1009, 'Message too big');
+        } else if (this.chunks.length > 64) {
+            // Bound per-chunk bookkeeping before the frame header can be read.
+            this.chunks = [Buffer.concat(this.chunks, unparsed)];
+        }
         }
     }
 

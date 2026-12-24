@@ -13,7 +13,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { startRelay } from '../Vendor/noVNC-ARD/relay/relay.mjs';
+import { startRelay, MAX_TCP_MESSAGE } from '../Vendor/noVNC-ARD/relay/relay.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -42,13 +42,16 @@ async function waitFor(check, ms = 2000) {
 }
 
 // A stand-in for the Mac: accepts TCP connections and echoes what it gets.
-async function startMockTarget() {
+async function startMockTarget(onData) {
     const sockets = new Set();
     const server = net.createServer(socket => {
         sockets.add(socket);
         socket.on('close', () => sockets.delete(socket));
         socket.on('error', () => {});
-        socket.on('data', data => socket.write(data));
+        socket.on('data', data => {
+            if (onData) onData(data);
+            socket.write(data);
+        });
     });
     await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -299,3 +302,5 @@ test('relay authToken gates HTTP and WebSocket upgrades with an HttpOnly cookie'
         await target.close();
     }
 });
+
+

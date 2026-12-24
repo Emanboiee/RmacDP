@@ -2416,7 +2416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var relay: Relay?
     private var port: NWEndpoint.Port?
     private var probe: NWConnection?
-    private var consoleDisplayMonitor: Timer?
+    private var consoleDisplayMonitor: DispatchSourceTimer?
     private var memoryPressureMonitor: DispatchSourceMemoryPressure?
     private var builtInDisplayGuard = BuiltInDisplayGuard()
 
@@ -3570,8 +3570,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let data = PasswordVault.seal(dict) else { return }
-        try? data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // Create the temporary file with 0600 from the start. Data.write(.atomic)
+        // uses the process umask (usually 0644), briefly exposing ciphertext to
+        // other users before a separate chmod could run.
+        let temporary = dir.appendingPathComponent(".passwords.\(getpid()).\(UInt32.random(in: 0...UInt32.max)).tmp")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return }
+        defer { unlink(temporary.path) }
+        let written = data.withUnsafeBytes { raw -> Int in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(descriptor, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return -1
+                }
+                offset += n
+            }
+            return offset
+        }
+        guard written == data.count, fsync(descriptor) == 0 else {
+            close(descriptor)
+            return
+        }
+        guard close(descriptor) == 0, rename(temporary.path, url.path) == 0 else { return }
     }
 
     private func loadSavedPassword(for accountName: String) {
@@ -3616,6 +3638,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         if showSettings { refreshLiteDesktopSetup() }
         fitExperimentalWindowHeight()
     }
+    /// Debounces password-vault writes while the user types. Each write derives
+    /// a fresh HKDF key and performs an atomic rename, so doing it per keystroke
+    /// blocks the main thread and stores partial passwords.
+    private var passwordSaveTimer: Timer?
+    private var pendingPasswordSave: (account: String, password: String)?
+    private static let passwordSaveDelay: TimeInterval = 0.6
+
+    private func schedulePasswordSave(_ password: String, for account: String) {
+        pendingPasswordSave = (account, password)
+        passwordSaveTimer?.invalidate()
+        passwordSaveTimer = Timer.scheduledTimer(withTimeInterval: Self.passwordSaveDelay, repeats: false) { [weak self] _ in
+            self?.flushPendingPasswordSave()
+        }
+    }
+
+    private func flushPendingPasswordSave() {
+        passwordSaveTimer?.invalidate()
+        passwordSaveTimer = nil
+        guard let pending = pendingPasswordSave else { return }
+        pendingPasswordSave = nil
+        savePassword(pending.password, for: pending.account)
+    }
+
 
     private var prewarmAccountTask: Task<Void, Never>?
     private var lastPrewarmAt = Date.distantPast
@@ -3662,16 +3707,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 passwordField.stringValue = val
             }
             if !username.isEmpty {
+                    passwordSaveTimer?.invalidate()
+                    passwordSaveTimer = nil
+                    pendingPasswordSave = nil
                 if val.isEmpty {
                     deletePassword(for: username)
                 } else {
-                    savePassword(val, for: username)
+                    schedulePasswordSave(val, for: username)
                 }
             }
             return
         }
 #endif
         updateConnectButton()
+        if let pending = pendingPasswordSave, username != pending.account {
+            flushPendingPasswordSave()
+        }
 #if RMACDP_EXPERIMENTAL
         loadSavedPassword(for: username)
         refreshLogoutSetup()
@@ -3681,6 +3732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     func comboBoxSelectionDidChange(_ notification: Notification) {
         DispatchQueue.main.async {
             self.updateConnectButton()
+            self.flushPendingPasswordSave()
 #if RMACDP_EXPERIMENTAL
             self.loadSavedPassword(for: self.username)
             self.refreshLogoutSetup()
@@ -4086,10 +4138,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     nonisolated private let verifiedLogoutLogCache = VerifiedLogoutLogCache()
 
     private typealias ReadOnlyCommandResult = (status: Int32, output: String)
+    /// Short-lived memo of the live session commands used by both the fixed
+    /// resolution guard and the logout completion watch. A connect runs the
+    /// guard twice and the watch polls every second; without this cache each
+    /// pass spawns `who`, `launchctl print`, and `ps` again.
+    private final class LiveSessionCommandCache: @unchecked Sendable {
+        private struct Entry {
+            let userID: uid_t
+            let includePID: Bool
+            let recordedAt: Date
+            let result: (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?)
+        }
+        private let lock = NSLock()
+        private var entry: Entry?
+        private static let ttl: TimeInterval = 1.5
+
+        func get(userID: uid_t, includePID: Bool, now: Date = Date()) -> (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry, entry.userID == userID, entry.includePID == includePID,
+                  now.timeIntervalSince(entry.recordedAt) <= Self.ttl else { return nil }
+            return entry.result
+        }
+
+        func set(userID: uid_t, includePID: Bool,
+                 result: (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?),
+                 now: Date = Date()) {
+            lock.lock()
+            entry = Entry(userID: userID, includePID: includePID, recordedAt: now, result: result)
+            lock.unlock()
+        }
+    }
+
+    nonisolated private let liveSessionCommandCache = LiveSessionCommandCache()
+
 
     /// Runs `who`, `launchctl print gui/<uid>`, and `ps` concurrently.
     nonisolated private func collectLiveSessionCommands(
         userID: uid_t, includePID: Bool
+        if let cached = liveSessionCommandCache.get(userID: userID, includePID: includePID) {
+            return cached
+        }
     ) async -> (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?) {
         let fmt = includePID ? "uid=,pid=,comm=" : "uid=,comm="
         async let who = Task.detached(priority: .userInitiated) {
@@ -4101,7 +4190,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         async let processTable = Task.detached(priority: .userInitiated) {
             Self.runReadOnlyCommand("/bin/ps", ["-axo", fmt])
         }.value
-        return await (who, domain, processTable)
+        let result = await (who, domain, processTable)
+        liveSessionCommandCache.set(userID: userID, includePID: includePID, result: result)
+        return result
     }
 
     /// Reads every live source once. Read-only commands only; a failure stays
@@ -4288,7 +4379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         attempt.watching = true
         logoutAttempts[userID] = attempt
         refreshSignOut()
-        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
                 return
@@ -4642,6 +4733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         terminationTimer?.invalidate()
         terminationTimer = nil
         for timer in logoutCompletionTimers.values { timer.invalidate() }
+        flushPendingPasswordSave()
         logoutCompletionTimers.removeAll()
         logoutAttempts.removeAll()
 #endif
@@ -4739,27 +4831,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 initial, isOffConsole: false, hasDualViewer: true))
         }
 #endif
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        // Sample off the main thread: CGGetOnlineDisplayList and
+        // CGSessionCopyCurrentDictionary are WindowServer IPC and must not
+        // add main-thread jitter to input-tap draining. The guard only needs
+        // two consecutive not-active readings, so 0.5 s keeps the same
+        // ~1 s safety bound while halving wakeups.
+        let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "rmacdp.display-monitor", qos: .utility))
+        source.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        source.setEventHandler { [weak self] in
             guard let self else { return }
             let state = self.currentBuiltInDisplayState()
             let offConsole = self.isOffConsole
-            switch self.builtInDisplayGuard.observe(state, isOffConsole: offConsole) {
-            case .disconnect:
-                // A safety disconnect keeps every account signed in.
-                self.disconnectViewers(loggingOut: false)
-                self.window.deminiaturize(nil)
-                self.window.makeKeyAndOrderFront(nil)
-                self.status.stringValue = "Disconnected because macOS deactivated your built-in display."
-            case .none:
-                break
-            }
+            let action = self.builtInDisplayGuard.observe(state, isOffConsole: offConsole)
 #if RMACDP_EXPERIMENTAL
-            self.handleDualDisplayGuard(self.dualDisplayFailureGuard.observe(
-                state, isOffConsole: offConsole, hasDualViewer: self.hasDualViewer))
+            let dualAction = self.dualDisplayFailureGuard.observe(
+                state, isOffConsole: offConsole, hasDualViewer: self.hasDualViewer)
+#endif
+            guard action == .disconnect
+#if RMACDP_EXPERIMENTAL
+                  || dualAction != .none
+#endif
+            else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if action == .disconnect {
+                    // A safety disconnect keeps every account signed in.
+                    self.disconnectViewers(loggingOut: false)
+                    self.window.deminiaturize(nil)
+                    self.window.makeKeyAndOrderFront(nil)
+                    self.status.stringValue = "Disconnected because macOS deactivated your built-in display."
+                }
+#if RMACDP_EXPERIMENTAL
+                self.handleDualDisplayGuard(dualAction)
+            }
 #endif
         }
-        consoleDisplayMonitor = timer
-        RunLoop.main.add(timer, forMode: .common)
+        consoleDisplayMonitor = source
+        source.resume()
     }
 
     /// Warns on elevated memory pressure and disconnects every viewer on
@@ -4818,6 +4926,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                                  _ arguments: [String]) -> (status: Int32, output: String)? {
         Self.runReadOnlyCommand(path, arguments)
     }
+    /// Upper bound on diagnostic command output (1 MiB). These are read-only
+    /// evidence commands; an unbounded `launchctl print` or `log show` can
+    /// otherwise allocate multi-megabyte Swift strings on every poll.
+    nonisolated private static let maxReadOnlyOutputBytes = 1024 * 1024
+
 
     nonisolated private static func runReadOnlyCommand(_ path: String,
                                  _ arguments: [String]) -> (status: Int32, output: String)? {
@@ -4832,7 +4945,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         } catch {
             return nil
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let handle = pipe.fileHandleForReading
+        var data = Data()
+        data.reserveCapacity(16 * 1024)
+        while data.count <= Self.maxReadOnlyOutputBytes {
+            let chunk = handle.availableData
+            if chunk.isEmpty { break }
+            data.append(chunk)
+        }
+        if data.count > Self.maxReadOnlyOutputBytes {
+            data = data.prefix(Self.maxReadOnlyOutputBytes)
+            process.terminate()
+        }
         process.waitUntilExit()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
@@ -4931,18 +5055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let owner = FixedResolutionGuard.consoleOwner(
             consoleUserName: session?[kCGSessionUserNameKey as String] as? String,
             currentUserName: NSUserName())
-        async let whoTask = Task.detached(priority: .userInitiated) {
-            Self.runReadOnlyCommand("/usr/bin/who", [])
-        }.value
-        async let domainTask = Task.detached(priority: .userInitiated) {
-            Self.runReadOnlyCommand("/bin/launchctl", ["print", "gui/\(userID)"])
-        }.value
-        async let processTableTask = Task.detached(priority: .userInitiated) {
-            // Only the executable name is needed. Keep every UID, including
-            // other users' loginwindows, without materializing full paths.
-            Self.runReadOnlyCommand("/bin/ps", ["-axo", "uid=,ucomm="])
-        }.value
-        let (who, domain, tableResult) = await (whoTask, domainTask, processTableTask)
+        let (who, domain, tableResult) = await collectLiveSessionCommands(userID: userID, includePID: false)
         let processTable = tableResult?.status == 0 ? tableResult : nil
         let consoleEntries = consoleSessionEntries()
         let consoleOwner = consoleDeviceOwnerUID()
@@ -5150,6 +5263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 return
             }
             preparingViewer = nil
+            self.flushPendingPasswordSave()
             let timing = viewer.timing
             let enteredPassword = self.username == username ? currentPassword : ""
             if !enteredPassword.isEmpty {
@@ -5252,17 +5366,6 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     // Legacy launch agent. The virtual-display feature is gone; idle quietly so an
     // already-loaded job does not open a window or touch any display.
     RunLoop.main.run()
-} else if CommandLine.arguments.dropFirst().first == "--relay-only" {
-    let port = CommandLine.arguments.dropFirst(2).first.flatMap(NWEndpoint.Port.init) ?? .any
-    let relay = try Relay(port: port)
-    relay.start(onReady: { port in
-        print(port.rawValue)
-        fflush(stdout)
-    }, onError: { error in
-        FileHandle.standardError.write(Data("\(error)\n".utf8))
-        exit(1)
-    })
-    withExtendedLifetime(relay) { dispatchMain() }
 } else {
     let app = NSApplication.shared
     let delegate = AppDelegate()
