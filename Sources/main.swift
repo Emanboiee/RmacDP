@@ -2283,10 +2283,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         checkboxWithTitle: "Forward system shortcuts in viewer (F1–F12, ⌘Tab, ⌥Tab, ⌃Tab…)",
         target: self, action: #selector(updateLaunchOptions)
     )
-    private lazy var preferThousandsBox = NSButton(
-        checkboxWithTitle: "Prefer 16-bit color at all resolutions",
-        target: self, action: #selector(updateLaunchOptions)
-    )
     private lazy var autoSyncClipboardBox = NSButton(
         checkboxWithTitle: "Auto-sync Mac clipboard when focusing viewer",
         target: self, action: #selector(updateLaunchOptions)
@@ -2408,6 +2404,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                                                  target: self, action: #selector(updateLaunchOptions))
     private lazy var logOutOnClose = NSButton(checkboxWithTitle: "Log the account out when the viewer closes",
                                               target: self, action: #selector(updateLaunchOptions))
+    // Declared outside the experimental block so the color-mode lock in
+    // updateConnectButton applies in both builds, even though the Settings tab
+    // that displays it is experimental-only.
+    private lazy var preferThousandsBox = NSButton(
+        checkboxWithTitle: "Prefer 16-bit color at all resolutions",
+        target: self, action: #selector(updateLaunchOptions)
+    )
 #if RMACDP_EXPERIMENTAL
     private let inputShield = ForeignInputShield()
     private var viewerKeyMonitor: Any?
@@ -3823,21 +3826,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let ready = port != nil && probe == nil && !openingViewer
         let name = username
         let differentAccount = !name.isEmpty && name.caseInsensitiveCompare(NSUserName()) != .orderedSame
+        let busy = probe != nil || openingViewer
+        let pickersEnabled = !busy && desktopViewers.isEmpty
         connect.title = differentAccount && name.count <= 18 ? "Connect to \(name)" : "Connect"
 #if RMACDP_EXPERIMENTAL
         let shieldReady = inputShield.isActive
         connect.isEnabled = ready && differentAccount && shieldReady
         reconnect.isEnabled = ready && lastAccount != nil && shieldReady
-        let busy = probe != nil || openingViewer
         if busy {
             busySpinner.startAnimation(nil)
         } else {
             busySpinner.stopAnimation(nil)
         }
-        let pickersEnabled = !busy && desktopViewers.isEmpty
         experimentalCountPicker.isEnabled = pickersEnabled
         experimentalFirstPicker.isEnabled = pickersEnabled
         experimentalSecondPicker.isEnabled = pickersEnabled
+        setupAction.isEnabled = pickersEnabled && logoutAttempts.isEmpty && installingLogoutFor == nil
+        relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
+#else
+        connect.isEnabled = ready && differentAccount
+        reconnect.isEnabled = ready && lastAccount != nil
+#endif
         // The color mode is negotiated when a viewer loads, so a live viewer
         // keeps the mode it was created with. Lock the checkbox while one is
         // open or connecting so its state always matches what is running.
@@ -3847,12 +3856,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         } else {
             preferThousandsBox.toolTip = "Disconnect the viewer before changing the color mode."
         }
-        setupAction.isEnabled = pickersEnabled && logoutAttempts.isEmpty && installingLogoutFor == nil
-        relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
-#else
-        connect.isEnabled = ready && differentAccount
-        reconnect.isEnabled = ready && lastAccount != nil
-#endif
     }
 
     private func startRelay(preferredPort: NWEndpoint.Port) {

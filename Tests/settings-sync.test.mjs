@@ -26,12 +26,31 @@ function between(source, startMarker, endMarker) {
     return source.slice(start, end);
 }
 
+// 0 means the line is compiled in both builds; 1 means only inside one branch.
+function preprocessorDepthAt(source, needle) {
+    const lines = source.split(/\r?\n/);
+    let depth = 0;
+    for (const line of lines) {
+        if (line.includes(needle)) return depth;
+        if (/^\s*#if\b/.test(line)) depth++;
+        else if (/^\s*#endif\b/.test(line)) depth--;
+    }
+    return -1;
+}
+
 test('preferThousands is locked while a viewer is open or connecting', () => {
     const update = between(main, 'private func updateConnectButton() {',
         'private func startRelay(');
+    assert.match(update, /let busy = probe != nil \|\| openingViewer/);
     assert.match(update, /let pickersEnabled = !busy && desktopViewers\.isEmpty/);
     assert.match(update, /preferThousandsBox\.isEnabled = pickersEnabled/);
     assert.match(update, /Disconnect the viewer before changing the color mode\./);
+});
+
+test('the color-mode declaration and lock are outside the experimental #if', () => {
+    assert.equal(preprocessorDepthAt(main, 'private lazy var preferThousandsBox = NSButton('), 0);
+    assert.equal(preprocessorDepthAt(main, 'preferThousandsBox.isEnabled = pickersEnabled'), 0);
+    assert.equal(preprocessorDepthAt(main, 'Disconnect the viewer before changing the color mode.'), 0);
 });
 
 test('stopping a viewer refreshes the controls it locked', () => {
