@@ -11,6 +11,11 @@
 import * as Log from '../util/logging.js';
 import Inflator from "../inflator.js";
 
+// RGBA scratch kept between rectangles. A full-screen palette or copy
+// rectangle is megabytes; keeping it for the session would pin that much
+// for the decoder, so bigger ones get a temporary buffer.
+const SCRATCH_RETAIN_MAX = 1024 * 1024;
+
 export default class TightDecoder {
     constructor() {
         this._ctl = null;
@@ -165,7 +170,7 @@ export default class TightDecoder {
             this._zlibs[streamId].setInput(null);
         }
 
-        let rgbx = new Uint8Array(width * height * 4);
+        let rgbx = this._getScratchBuffer(width * height * 4);
         for (let i = 0, j = 0; i < width * height * 4; i += 4, j += 3) {
             rgbx[i]     = data[j];
             rgbx[i + 1] = data[j + 1];
@@ -310,7 +315,7 @@ export default class TightDecoder {
             this._zlibs[streamId].setInput(null);
         }
 
-        let rgbx = new Uint8Array(4 * width * height);
+        let rgbx = this._getScratchBuffer(4 * width * height);
 
         let rgbxIndex = 0, dataIndex = 0;
         let left = new Uint8Array(3);
@@ -385,6 +390,7 @@ export default class TightDecoder {
     }
 
     _getScratchBuffer(size) {
+        if (size > SCRATCH_RETAIN_MAX) return new Uint8Array(size);
         if (!this._scratchBuffer || (this._scratchBuffer.length < size)) {
             this._scratchBuffer = new Uint8Array(size);
         }

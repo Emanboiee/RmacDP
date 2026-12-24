@@ -665,6 +665,13 @@ export default class Display {
                     }
                     break;
                 case 'frame':
+                    if (a.frame.failed) {
+                        // The decoder gave up on this frame (reset, error or
+                        // eviction): drop it instead of waiting for a picture
+                        // that will never arrive.
+                        this._closeQueuedFrame(a);
+                        break;
+                    }
                     if (a.frame.ready) {
                         // The encoded frame may be larger than the rect due to
                         // limitations of the encoder, so we need to crop the

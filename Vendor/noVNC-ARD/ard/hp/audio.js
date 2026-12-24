@@ -9,6 +9,11 @@ import { AudioReorder, AUDIO_FRAME_SAMPLES } from './rtp-audio.js';
 // Never fill more than this many missing frames with silence at once.
 const MAX_CONCEALED_FRAMES = 50;
 
+// Frames waiting for the decoder. One second of sound (100 frames) is far
+// more than decode latency needs; if decoding stalls or fails, older frames
+// are dropped instead of letting the queue grow without bound.
+const MAX_QUEUED_FRAMES = 100;
+
 export class AudioPipeline {
     /*
      * The decoder and the sink are created here unless given (tests give
@@ -42,7 +47,7 @@ export class AudioPipeline {
         this._queue = [];
         this._busy = false;
         this._closed = false;
-        this.stats = { frames: 0, concealed: 0 };
+        this.stats = { frames: 0, concealed: 0, dropped: 0, decodeErrors: 0 };
         this._reorder = new AudioReorder({ onFrame: f => this._onFrame(f) });
         this._epoch = 0;
     }
@@ -59,6 +64,10 @@ export class AudioPipeline {
 
     _onFrame(frame) {
         this._queue.push(frame);
+        while (this._queue.length > MAX_QUEUED_FRAMES) {
+            this._queue.shift();
+            this.stats.dropped++;
+        }
         if (!this._busy) this._run();
     }
 
@@ -72,31 +81,42 @@ export class AudioPipeline {
     }
 
     // Decode what has queued up, one batch at a time, strictly in order.
+    // `_busy` is always cleared, even when the decoder throws: otherwise
+    // every later frame would queue for ever with nothing consuming it.
     async _run() {
         this._busy = true;
-        while (this._queue.length && !this._closed) {
-            const batch = this._queue;
-            this._queue = [];
-            const epoch = this._epoch;
-            const decoded = await this._decoder.decode(batch.map(f => f.data));
-            if (this._closed) break;
-            // The stream restarted while this batch was decoding: it is old.
-            if (epoch !== this._epoch) continue;
+        try {
+            while (this._queue.length && !this._closed) {
+                const batch = this._queue;
+                this._queue = [];
+                const epoch = this._epoch;
+                let decoded;
+                try {
+                    decoded = await this._decoder.decode(batch.map(f => f.data));
+                } catch (e) {
+                    this.stats.decodeErrors++;
+                    continue;
+                }
+                if (this._closed) break;
+                // The stream restarted while this batch was decoding: it is old.
+                if (epoch !== this._epoch) continue;
 
-            // Silence stands in for frames that never arrived, before the
-            // sound that follows them.
-            const lost = Math.min(batch.reduce((n, f) => n + f.lost, 0), MAX_CONCEALED_FRAMES);
-            for (let i = 0; i < lost; i++) {
-                this._sink.push(new Float32Array(AUDIO_FRAME_SAMPLES), new Float32Array(AUDIO_FRAME_SAMPLES));
-            }
-            this.stats.concealed += lost;
+                // Silence stands in for frames that never arrived, before the
+                // sound that follows them.
+                const lost = Math.min(batch.reduce((n, f) => n + f.lost, 0), MAX_CONCEALED_FRAMES);
+                for (let i = 0; i < lost; i++) {
+                    this._sink.push(new Float32Array(AUDIO_FRAME_SAMPLES), new Float32Array(AUDIO_FRAME_SAMPLES));
+                }
+                this.stats.concealed += lost;
 
-            for (const pcm of decoded) {
-                this._sink.push(pcm.left, pcm.right);
+                for (const pcm of decoded) {
+                    this._sink.push(pcm.left, pcm.right);
+                }
+                this.stats.frames += decoded.length;
             }
-            this.stats.frames += decoded.length;
+        } finally {
+            this._busy = false;
         }
-        this._busy = false;
     }
 
     setMuted(muted) {

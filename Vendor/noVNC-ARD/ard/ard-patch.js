@@ -108,6 +108,11 @@ const ARD_CURSOR_MAX_BYTES = 4 * 1024 * 1024;
 const ARD_CURSOR_MAX_DIM = 512;
 const ARD_CURSOR_MAX_PIXELS = ARD_CURSOR_MAX_DIM * ARD_CURSOR_MAX_DIM;
 
+// A clipboard is text, and the size the server declares drives the inflate
+// output allocation. Refuse more than this instead of allocating whatever a
+// broken or hostile server asks for.
+const ARD_CLIPBOARD_MAX_BYTES = 8 * 1024 * 1024;
+
 // ===== Save original methods =====
 
 const _origNegotiateSecurity = RFB.prototype._negotiateSecurity;
@@ -761,6 +766,11 @@ RFB.prototype._ardHandleServerClipboard = function () {
 
     if (compressedSize > 0) {
         const compData = this._sock.rQshiftBytes(compressedSize);
+        if (uncompSize > ARD_CLIPBOARD_MAX_BYTES) {
+            Log.Warn("ARD: ServerClipboard too large (" + uncompSize +
+                     " bytes uncompressed), skipping");
+            return true;
+        }
         try {
             const inflator = new Inflator();
             inflator.setInput(compData);
