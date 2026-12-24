@@ -1141,6 +1141,7 @@ export default class RFB extends EventTargetMixin {
         // for a single yield. The queued message becomes a no-op because
         // _messageResumeRun was cleared.
         this._messageResumePending = false;
+        this._messageResumeChannelPending = false;
         this._messageResumeRun = null;
         if (this._messageResumeTimer !== null) {
             clearTimeout(this._messageResumeTimer);
