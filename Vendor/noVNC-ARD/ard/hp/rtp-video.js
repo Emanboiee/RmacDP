@@ -21,6 +21,8 @@
 import { seqDelta, extendSeq } from './seq.js';
 
 const MAX_BUFFERED = 512;       // pictures collecting or waiting; more means the stream is lost
+const MAX_PICTURE_BYTES = 8 * 1024 * 1024;      // one picture's RTP payload budget
+const MAX_BUFFERED_BYTES = 64 * 1024 * 1024;    // all buffered picture data budget
 
 const TYPE_AGGREGATION = 48;
 const TYPE_FRAGMENT = 49;
@@ -146,6 +148,7 @@ export class VideoAssembler {
         this._stallMs = stallMs;
 
         this._pictures = new Map();     // unwrapped DON → picture collecting or waiting
+        this._bufferedBytes = 0;        // RTP payload / Annex B bytes held in _pictures
         this._ref = null;               // first wire DON seen; unwrap reference until the start
         this._first = null;             // DON of the first key picture
         this._next = null;              // next DON to emit; null until the first key picture
@@ -216,13 +219,13 @@ export class VideoAssembler {
 
         let pic = this._pictures.get(don);
         if (!pic) {
-            pic = { don, stripe, frame, count, parts: new Map(), data: null, key: false, doneAt: 0 };
+            pic = { don, stripe, frame, count, parts: new Map(), data: null, key: false, doneAt: 0, bytes: 0 };
             this._pictures.set(don, pic);
         } else if (pic.stripe !== stripe || pic.count !== count) {
             stats.malformed++;
             return;
         }
-        if (pic.parts.has(seq)) {
+        if (pic.data !== null || pic.parts.has(seq)) {
             stats.duplicates++;
             return;
         }
@@ -230,7 +233,16 @@ export class VideoAssembler {
             stats.malformed++;
             return;
         }
+        const partBytes = payload ? payload.length : 0;
+        if (pic.bytes + partBytes > MAX_PICTURE_BYTES) {
+            this._bufferedBytes = Math.max(0, this._bufferedBytes - pic.bytes);
+            this._pictures.delete(don);
+            stats.malformed++;
+            return;
+        }
         pic.parts.set(seq, part);
+        pic.bytes += partBytes;
+        this._bufferedBytes += partBytes;
         if (pic.parts.size < pic.count) return;
 
         const built = assemble(inSequenceOrder(pic.parts));
@@ -239,9 +251,14 @@ export class VideoAssembler {
             stats.malformed++;
             return;
         }
+        // Release the per-packet payload references now that the Annex B copy exists.
+        this._bufferedBytes = Math.max(0, this._bufferedBytes - pic.bytes);
+        pic.parts.clear();
         pic.data = built.data;
         pic.key = built.key;
         pic.doneAt = nowMs;
+        pic.bytes = built.data.byteLength;
+        this._bufferedBytes += pic.bytes;
 
         if (this._next === null && pic.key) this._start(pic);
         this._emit();
@@ -264,6 +281,7 @@ export class VideoAssembler {
         const kept = new Map();
         for (const pic of this._pictures.values()) {
             if (pic.don < start) {
+                this._bufferedBytes = Math.max(0, this._bufferedBytes - pic.bytes);
                 this.stats.discarded++;
                 continue;
             }
@@ -280,6 +298,7 @@ export class VideoAssembler {
             const pic = this._pictures.get(this._next);
             if (!pic || pic.data === null) return;
             this._pictures.delete(pic.don);
+            this._bufferedBytes = Math.max(0, this._bufferedBytes - pic.bytes);
             this._next++;
             this.stats.pictures++;
             this._onPicture({
@@ -291,7 +310,8 @@ export class VideoAssembler {
     _checkStall(nowMs) {
         if (this._stalled) return;
 
-        let stall = this._pictures.size > MAX_BUFFERED;
+        let stall = this._pictures.size > MAX_BUFFERED ||
+            this._bufferedBytes > MAX_BUFFERED_BYTES;
         if (!stall && this._next !== null) {
             // The expected picture is not complete, so every complete picture
             // held here is a later one waiting for it
@@ -311,6 +331,7 @@ export class VideoAssembler {
 
         this._stalled = true;
         const buffered = this._pictures.size;
+        this._bufferedBytes = 0;
         this._pictures.clear();
         this._onStall({ expectedDon: this._next, buffered });
     }
@@ -329,9 +350,10 @@ export class VideoAssembler {
         }
         if (keyDon === null) return false;
 
-        for (const don of this._pictures.keys()) {
+        for (const [don, pic] of this._pictures) {
             if (don < keyDon) {
                 this._pictures.delete(don);
+                this._bufferedBytes = Math.max(0, this._bufferedBytes - pic.bytes);
                 this.stats.skipped++;
             }
         }

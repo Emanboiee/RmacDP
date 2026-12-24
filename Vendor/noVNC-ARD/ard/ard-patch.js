@@ -101,6 +101,13 @@ import {
 // session ends.
 const ardDisplaySwitchTimeoutMs = 10000;
 
+// Bound the server-driven cursor cache so large or many CursorAlpha updates
+// cannot pin unbounded RGBA buffers in the viewer.
+const ARD_CURSOR_MAX_ENTRIES = 32;
+const ARD_CURSOR_MAX_BYTES = 4 * 1024 * 1024;
+const ARD_CURSOR_MAX_DIM = 512;
+const ARD_CURSOR_MAX_PIXELS = ARD_CURSOR_MAX_DIM * ARD_CURSOR_MAX_DIM;
+
 // ===== Save original methods =====
 
 const _origNegotiateSecurity = RFB.prototype._negotiateSecurity;
@@ -204,6 +211,7 @@ RFB.prototype._negotiateProtocolVersion = function () {
 
             // Cursor
             this._ardCursorCache = new Map();
+            this._ardCursorCacheBytes = 0;
             this._ardCursorVisible = true;
             this._ardCurrentCursorId = -1;
 
@@ -1289,6 +1297,11 @@ RFB.prototype._ardHandleCursorAlpha = function () {
     if (cursorId >= 1000 && dataSize > 0) {
         // New cursor: decompress zlib (w*h*4 BGRX + w*h alpha)
         const compData = this._sock.rQshiftBytes(dataSize);
+        if (!(w > 0 && h > 0 && w <= ARD_CURSOR_MAX_DIM && h <= ARD_CURSOR_MAX_DIM &&
+              w * h <= ARD_CURSOR_MAX_PIXELS)) {
+            Log.Warn("ARD: CursorAlpha — refusing oversized cursor " + w + "x" + h);
+            return true;
+        }
         try {
             const expectedSize = w * h * 5; // 4 BGRX + 1 alpha per pixel
             const inflator = new Inflator();
@@ -1305,7 +1318,22 @@ RFB.prototype._ardHandleCursorAlpha = function () {
                 rgba[i * 4 + 3] = raw[bgrxLen + i]; // A from alpha plane
             }
 
-            this._ardCursorCache.set(cursorId, { rgba, hotx, hoty, w, h });
+            const previous = this._ardCursorCache.get(cursorId);
+            if (previous) {
+                this._ardCursorCache.delete(cursorId);
+                this._ardCursorCacheBytes -= previous.bytes;
+            }
+            const entry = { rgba, hotx, hoty, w, h, bytes: rgba.byteLength + 64 };
+            this._ardCursorCache.set(cursorId, entry);
+            this._ardCursorCacheBytes += entry.bytes;
+            while (this._ardCursorCache.size > ARD_CURSOR_MAX_ENTRIES ||
+                   this._ardCursorCacheBytes > ARD_CURSOR_MAX_BYTES) {
+                const oldest = this._ardCursorCache.keys().next().value;
+                if (oldest === undefined) break;
+                const old = this._ardCursorCache.get(oldest);
+                this._ardCursorCache.delete(oldest);
+                this._ardCursorCacheBytes -= old.bytes;
+            }
             this._ardCurrentCursorId = cursorId;
 
             if (this._ardHideLocalCursorInHp()) {
@@ -1322,6 +1350,11 @@ RFB.prototype._ardHandleCursorAlpha = function () {
     } else if (cursorId >= 1000 && dataSize === 0) {
         // Set cached cursor
         const cached = this._ardCursorCache.get(cursorId);
+        if (cached) {
+            // Refresh recency for the bounded cache.
+            this._ardCursorCache.delete(cursorId);
+            this._ardCursorCache.set(cursorId, cached);
+        }
         if (this._ardHideLocalCursorInHp()) {
             this._canvas.style.cursor = 'none';
         } else if (cached && this._ardCursorVisible) {

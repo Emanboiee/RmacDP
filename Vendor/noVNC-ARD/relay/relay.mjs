@@ -110,7 +110,7 @@ export function frameHeader(opcode, length) {
 
 // Turns the bytes a client sends into whole messages and control frames.
 // Frames may arrive split across chunks or several to a chunk.
-class FrameReader {
+export class FrameReader {
     constructor(maxMessage, { onMessage, onControl, onError }) {
         this.maxMessage = maxMessage;
         this.onMessage = onMessage;     // (opcode, Buffer) a whole data message
@@ -143,7 +143,9 @@ class FrameReader {
             const used = this._frame(buf);
             if (this.stopped) return;
             const rest = buf.subarray(used);
-            this.chunks = rest.length ? [rest] : [];
+            // Copy a small tail out of a large coalesced buffer so the rest of
+            // the multi-megabyte allocation can be collected immediately.
+            this.chunks = rest.length ? [(rest.length * 4 < buf.length) ? Buffer.from(rest) : rest] : [];
             this.have = rest.length;
         }
         const unparsed = this.have;
@@ -216,7 +218,9 @@ class FrameReader {
         this.fragmentsLength += payload.length;
         if (this.fragmentsLength > this.maxMessage) return this._fail(1009, 'Message too big');
         if (!fin) {
-            this.fragments.push(payload);
+            // Copy the fragment so it does not pin the whole socket read
+            // buffer while the rest of the message is still arriving.
+            this.fragments.push(Buffer.from(payload));
             return 0;
         }
         let message = payload;
