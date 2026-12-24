@@ -93,7 +93,7 @@ before(() => {
     fs.mkdirSync(home, { recursive: true });
 
     fs.mkdirSync(path.join(copy, 'Sources'), { recursive: true });
-    for (const ent of ['RmacDP.entitlements.plist', 'LogoutAgent.entitlements.plist']) {
+    for (const ent of ['RmacDP.entitlements.plist', 'LogoutAgent.entitlements.plist', 'Node.entitlements.plist']) {
         fs.copyFileSync(path.join(repository, 'Sources', ent), path.join(copy, 'Sources', ent));
     }
     for (const file of ['build-app.sh', 'build-experimental.sh', 'build-logout-agent.sh', 'signing-identity.sh']) {
@@ -204,10 +204,27 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
     const signingLog = readLog(codesignLog);
     assert.match(signingLog, /--options runtime --entitlements .*RmacDP\.entitlements\.plist --sign - /,
                  'the outer app must sign with hardened runtime and entitlements');
-    assert.match(signingLog, /--options runtime --sign - [^\n]*Helpers[\\/]RmacDP Logout Agent\.app/,
-                 'nested helper apps are signed before the outer bundle');
+    assert.match(signingLog, /--options runtime --entitlements .*LogoutAgent\.entitlements\.plist --sign - [^\n]*Helpers[\\/]RmacDP Logout Agent\.app/,
+                 'nested helper apps keep their apple-events entitlements');
     assert.doesNotMatch(signingLog, /--force --sign - [^\n]*--options runtime/,
                         'every codesign call goes through hardened runtime');
+});
+
+test('bundled node signs with allow-jit only via rmacdp_sign_bundle', () => {
+    resetLogs();
+    const bundle = path.join(root, 'manual-bundle', 'RmacDP.app');
+    fs.mkdirSync(path.join(bundle, 'Contents', 'MacOS'), { recursive: true });
+    writeExecutable(path.join(bundle, 'Contents', 'MacOS', 'node'), '#!/bin/sh\nexit 0\n');
+    const result = spawnSync('/bin/bash', ['-c',
+        'source "$1"; rmacdp_sign_bundle "-" "$2" "$1/Sources/RmacDP.entitlements.plist"',
+        'bash', path.join(copy, 'signing-identity.sh'), bundle], {
+        env: { ...process.env, RMACDP_CODESIGN: path.join(bin, 'codesign'), CODESIGN_LOG: codesignLog },
+        encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const log = readLog(codesignLog);
+    assert.match(log, /--options runtime --entitlements .*Node\.entitlements\.plist --sign - [^\n]*MacOS[\\/]node/);
+    assert.doesNotMatch(log.split('\n').find(l => l.endsWith('MacOS/node')) || '', /RmacDP\.entitlements\.plist/);
 });
 
 test('a missing agent is built once and bundled', () => {

@@ -57,7 +57,7 @@ if [[ "${1:-}" == --system-node ]]; then system_node=true; shift; fi
 [[ "$app_path" != "$stable_app" ]] || die "refusing to build over the stable app"
 [[ "$app_path" == "$PWD/dist/RmacDP.app" ]] || die "unexpected install target: $app_path"
 
-for f in Sources/Info.plist Sources/RmacDP.entitlements.plist Sources/LogoutAgent.entitlements.plist \
+for f in Sources/Info.plist Sources/RmacDP.entitlements.plist Sources/LogoutAgent.entitlements.plist Sources/Node.entitlements.plist \
          Sources/DesktopViewer.swift Sources/main.swift \
          Sources/remote-clicker.js Sources/viewer-relay.mjs \
          install-logout-helper.sh Sources/rmacdp-logout optimize-second-account.sh; do

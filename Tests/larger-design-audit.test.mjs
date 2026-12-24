@@ -173,6 +173,11 @@ test('S7: builds sign with hardened runtime and minimal entitlements', () => {
     assert.doesNotMatch(appEntitlements, /disable-library-validation|allow-dyld-environment-variables/);
     assert.match(agentEntitlements, /com\.apple\.security\.automation\.apple-events<\/key>\s*<true\/>/);
     assert.doesNotMatch(agentEntitlements, /allow-jit/);
+    const nodeEntitlements = readFileSync(join(root, 'Sources', 'Node.entitlements.plist'), 'utf8');
+    assert.match(nodeEntitlements, /com\.apple\.security\.cs\.allow-jit<\/key>\s*<true\/>/);
+    assert.doesNotMatch(nodeEntitlements, /apple-events|disable-library-validation|allow-unsigned-executable-memory/);
+    assert.match(signing, /LogoutAgent\.entitlements\.plist/);
+    assert.match(signing, /Node\.entitlements\.plist/);
 
     assert.match(signing, /rmacdp_sign_bundle\(\)/);
     assert.match(signing, /--options runtime/);
