@@ -81,7 +81,7 @@ test('Paste stays enabled while connected and not hibernated', () => {
 
     const paste = between(viewerSource, '@objc func pasteClipboardToRemote() {',
                           '/// Invokes a private single-BOOL WebKit setter');
-    assert.match(paste, /guard !stopped, connectionUp, !webViewHibernated else \{ return \}/);
+    assert.match(paste, /guard !stopped, connectionUp, !webViewHibernated, !viewOnlyLocked else \{ return \}/);
 });
 
 test('viewer shortcuts stay enabled unless hibernated', () => {

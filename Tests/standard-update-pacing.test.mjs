@@ -832,6 +832,7 @@ function makeConnectHarness() {
         ardReconnectAttempt: 0,
         ardReconnectCredentials: null,
         ardInitialControlMode: 0,
+        ardInputLocked: false,
         ardAutoSelectDisplay: true,
         showArdDisplaySelect: true,
     };
@@ -846,6 +847,7 @@ describe('embedded identity wiring', () => {
 
         h.UI.connect(new Event('connect'));
         strictEqual(h.rfb._ardEmbeddedViewer, true);
+        strictEqual(h.rfb._ardInputLocked, false);
         deepStrictEqual(h.applied, [true],
                         'the session choice already sees the latch');
 

@@ -192,6 +192,10 @@ RFB.prototype._negotiateProtocolVersion = function () {
             // Low-RAM hibernation owns the local viewOnly gate while this is
             // set: control-mode changes must not re-open input behind it.
             this._ardPauseViewOnly = this._ardPauseViewOnly ?? false;
+            // View Only from the titlebar: the user locked local input. Local
+            // only, like the hibernation pause, so forwarded macro input keeps
+            // running, and it survives control-mode and display changes.
+            this._ardInputLocked = this._ardInputLocked ?? false;
             this._ardDisplaySwitchTimeoutMs =
                 this._ardDisplaySwitchTimeoutMs ?? ardDisplaySwitchTimeoutMs;
             this._ardRemoteUser = '';
@@ -1724,9 +1728,10 @@ Object.defineProperty(RFB.prototype, 'ardControlMode', {
         }
         this._ardControlMode = mode;
         // Low-RAM hibernation owns viewOnly until it is released; a mode
-        // change must not re-open local input behind it.
+        // change must not re-open local input behind it. View Only keeps the
+        // local gate closed the same way.
         if (!this._ardPauseViewOnly) {
-            this._viewOnly = (mode === 0);
+            this._viewOnly = (mode === 0) || !!this._ardInputLocked;
         }
         if (this._rfbConnectionState === 'connected' && this._rfbAppleARD) {
             this._ardServerControlMode = mode;
@@ -2571,6 +2576,14 @@ RFB.prototype._buildEncryptedKeyPayload = function (keysym, down) {
     // bytes 12-13: keycode (0 — no physical keycode in this context)
     // bytes 14-15: unicode (0)
     return buf;
+};
+
+// View Only and hibernation pause: a click on the picture must not move
+// focus into the viewer's hidden keyboard input while local input is locked.
+const _origFocusCanvas = RFB.prototype._focusCanvas;
+RFB.prototype._focusCanvas = function (event) {
+    if (this._viewOnly) { return; }
+    return _origFocusCanvas.call(this, event);
 };
 
 // Patch sendKey — intercept for EncryptedEvent when applicable

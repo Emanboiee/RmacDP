@@ -623,7 +623,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 #if RMACDP_EXPERIMENTAL
             // A dropped (or re-established) connection invalidates any pending
             // hibernation request and refreshes titlebar availability.
-            if !connectionUp { resetIdleHibernationAttempt() } else { updateTitlebarButtons() }
+            if !connectionUp { resetIdleHibernationAttempt() } else {
+                applyViewOnlyLock()
+                updateTitlebarButtons()
+            }
 #endif
         }
     }
@@ -709,6 +712,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         return URLSession(configuration: cfg)
     }()
     private var pasteClipboardButton: NSButton?
+    private var viewOnlyLockButton: NSButton?
     /// Minutes of human inactivity (with the viewer unfocused, or minimized for
     /// at least 1 minute) after which WebKit auto-hibernates. 0 disables it.
     private var idleHibernateSetting: Int = IdleHibernationPolicy.defaultIdleMinutes
@@ -734,6 +738,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var lastSyncedPasteboardCount = -1
     var preferThousands = false
     var autoSyncClipboard = false
+    /// View Only lock: blocks this viewer's local mouse, scrolling and keyboard
+    /// so a click cannot interrupt a macro running in the other account. Local
+    /// only, like the hibernation pause, so forwarded macro input keeps
+    /// running. Remembered across sessions.
+    private(set) var viewOnlyLocked = UserDefaults.standard.bool(forKey: "viewOnlyLock")
     var onFocusChanged: ((Bool) -> Void)?
     /// Bumped by every hibernation request, wake, reset, and disconnect. An
     /// asynchronous page or relay answer only applies when it belongs to the
@@ -1214,6 +1223,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         queryItems = LaunchQualityDefault.queryItems(base: queryItems,
                                                      request: experimentalRequest,
                                                      preferThousands: preferThousands)
+        // Start locked instead of leaving a gap before the first page call.
+        if viewOnlyLocked { queryItems.append(URLQueryItem(name: "inputLocked", value: "true")) }
 #endif
         address.queryItems = queryItems
         guard let url = address.url else { return false }
@@ -1683,6 +1694,29 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         window.addTitlebarAccessoryViewController(pasteAccessory)
         pasteClipboardButton = pasteBtn
 
+        let lockBtn = NSButton(title: "", target: self, action: #selector(toggleViewOnlyLock))
+        lockBtn.bezelStyle = .texturedRounded
+        lockBtn.controlSize = .small
+        lockBtn.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        lockBtn.imagePosition = .imageLeading
+        lockBtn.toolTip = "View Only ignores your clicks, scrolling and typing in this window. The macro keeps running."
+        lockBtn.setAccessibilityIdentifier("rmacdp.viewOnlyLock")
+        let lockWidths = [false, true].map { locked -> CGFloat in
+            applyViewOnlyButtonContent(lockBtn, locked: locked)
+            return lockBtn.intrinsicContentSize.width
+        }
+        applyViewOnlyButtonContent(lockBtn, locked: viewOnlyLocked)
+        let lockContainer = NSView(frame: NSRect(
+            x: 0, y: 0,
+            width: ViewerTitlebarLayout.containerWidth(buttonWidths: lockWidths),
+            height: ViewerTitlebarLayout.height))
+        ViewerTitlebarLayout.install(button: lockBtn, in: lockContainer)
+        let lockAccessory = NSTitlebarAccessoryViewController()
+        lockAccessory.view = lockContainer
+        lockAccessory.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(lockAccessory)
+        viewOnlyLockButton = lockBtn
+
         let disconnectBtn = NSButton(title: "Disconnect", target: self, action: #selector(disconnectFromTitlebar))
         disconnectBtn.bezelStyle = .texturedRounded
         disconnectBtn.controlSize = .small
@@ -1709,9 +1743,38 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         window.performClose(nil)
     }
 
+    private func applyViewOnlyButtonContent(_ button: NSButton, locked: Bool) {
+        let title = locked ? "Take Control" : "View Only"
+        button.title = title
+        button.image = NSImage(systemSymbolName: locked ? "cursorarrow" : "eye",
+                               accessibilityDescription: title)
+        button.contentTintColor = locked ? .systemOrange : nil
+        button.setAccessibilityLabel(title)
+    }
+
+    @objc private func toggleViewOnlyLock() {
+        viewOnlyLocked.toggle()
+        UserDefaults.standard.set(viewOnlyLocked, forKey: "viewOnlyLock")
+        if let button = viewOnlyLockButton {
+            applyViewOnlyButtonContent(button, locked: viewOnlyLocked)
+        }
+        applyViewOnlyLock()
+        updateTitlebarButtons()
+    }
+
+    /// Gives the page the current View Only lock. Also sent on every
+    /// connection and after the page loads, so a recreated WebView on wake
+    /// starts locked again.
+    private func applyViewOnlyLock() {
+        guard !stopped, !webViewHibernated, let webView else { return }
+        webView.evaluateJavaScript(
+            "window.__rmacdpSetInputLocked && window.__rmacdpSetInputLocked(\(viewOnlyLocked));",
+            completionHandler: nil)
+    }
+
     var acceptsViewerShortcuts: Bool {
         NSApp.isActive && window.isKeyWindow && connectionUp && !webViewHibernated && !stopped
-            && frameSeen && !waitingForUser
+            && frameSeen && !waitingForUser && !viewOnlyLocked
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -1857,7 +1920,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     @objc func pasteClipboardToRemote() {
-        guard !stopped, connectionUp, !webViewHibernated else { return }
+        guard !stopped, connectionUp, !webViewHibernated, !viewOnlyLocked else { return }
         syncLocalClipboardToRemote(force: true) { [weak self] in
             guard let self, !self.stopped, self.connectionUp else { return }
             // Brief delay so ARD delivers the clipboard packet before Cmd+V.
@@ -1870,7 +1933,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     private func updateTitlebarButtons() {
-        pasteClipboardButton?.isEnabled = !stopped && connectionUp && !webViewHibernated
+        pasteClipboardButton?.isEnabled = !stopped && connectionUp && !webViewHibernated && !viewOnlyLocked
+        // The lock can be toggled while hibernated or disconnected; the state
+        // is re-applied when the page loads or the connection comes up.
+        viewOnlyLockButton?.isEnabled = !stopped
         disconnectTitlebarButton?.isEnabled = !stopped
         if window.isKeyWindow {
             onFocusChanged?(acceptsViewerShortcuts)
@@ -2260,6 +2326,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         queryItems = LaunchQualityDefault.queryItems(base: queryItems,
                                                      request: nil,
                                                      preferThousands: preferThousands)
+        // Re-apply View Only after the WebView is recreated on wake.
+        if viewOnlyLocked { queryItems.append(URLQueryItem(name: "inputLocked", value: "true")) }
         address.queryItems = queryItems
         if let url = address.url {
             expectedURL = url
@@ -2503,6 +2571,9 @@ enum LogoutDelivery {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         if expectedURL != nil { timing?.mark(.pageReady) }
+#if RMACDP_EXPERIMENTAL
+        applyViewOnlyLock()
+#endif
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
