@@ -1614,9 +1614,9 @@ struct ForeignInputTranslator {
 /// RmacDP's RFB connection into that account's remote desktop viewer. Because
 /// Apple's ScreensharingAgent injects RFB events with `kCGSessionEventTap`,
 /// forwarded events stay inside the remote session and never loop back.
+final class ForeignInputShield {
     /// Upper bound on waiting for CGEvent.tapCreate before returning to the UI.
     private static let startTimeout: TimeInterval = 0.5
-final class ForeignInputShield {
     private let stateLock = NSLock()
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -5203,11 +5203,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 preparingViewer = try DesktopViewer.prepare(username: username, relayPort: port.rawValue,
                                                             timing: timing)
             } catch {
+                status.stringValue = error.localizedDescription
                 endConnecting()
                 return
-                status.stringValue = error.localizedDescription
-            startProbe()
             }
+            startProbe()
         }
 #else
         startProbe()
