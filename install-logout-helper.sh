@@ -318,8 +318,18 @@ helper_source_owner=$(stat -f '%u' "$helper_source" 2>/dev/null) || die "Cannot 
 if [ "$helper_source_owner" != 0 ] && [ "$helper_source_owner" != "$resolved_sudo_uid" ]; then
     die "The helper source is owned by another account: $helper_source"
 fi
-case "$(stat -f '%Lp' "$helper_source" 2>/dev/null)" in
-    *[2367]*) die "The helper source is group/world writable: $helper_source" ;;
+helper_source_mode=$(stat -f '%Lp' "$helper_source" 2>/dev/null) || die "Cannot read the mode of $helper_source"
+# stat -f '%Lp' prints the octal permission bits (755, 4755, ...). Only the
+# group and other write bits are unsafe: the owner bits are expected to be
+# 7xx for an executable helper and must not be rejected.
+case "$helper_source_mode" in
+    [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
+    *) die "Unexpected mode for the helper source: $helper_source" ;;
+esac
+helper_source_rwx=${helper_source_mode#"${helper_source_mode%???}"}
+case "$helper_source_rwx" in
+    [0-7][0-7][2367]|[0-7][2367][0-7])
+        die "The helper source is group/world writable: $helper_source" ;;
 esac
 rmacdp_bundle_root=$(cd "$repo_dir/../.." && pwd)
 /usr/bin/codesign --verify --deep --strict "$rmacdp_bundle_root" >/dev/null 2>&1 || \

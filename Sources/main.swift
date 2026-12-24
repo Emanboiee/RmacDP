@@ -1622,6 +1622,7 @@ final class ForeignInputShield {
     private var runLoopSource: CFRunLoopSource?
     private var tapRunLoop: CFRunLoop?
     private var tapThread: Thread?
+    private var cancelled = false
     private let currentUID = getuid()
     private var prompted = false
     private var translator = ForeignInputTranslator()
@@ -1816,6 +1817,15 @@ final class ForeignInputShield {
                 return
             }
 
+            stateLock.lock()
+            let isCancelled = self.cancelled
+            stateLock.unlock()
+            if isCancelled {
+                CFMachPortInvalidate(created)
+                ready.signal()
+                return
+            }
+
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
             let runLoop = CFRunLoopGetCurrent()
             CFRunLoopAddSource(runLoop, source, .commonModes)
@@ -1844,6 +1854,7 @@ final class ForeignInputShield {
         let started = isActive
         if !started {
             stateLock.lock()
+            self.cancelled = true
             tapThread = nil
             stateLock.unlock()
             if promptForAccessibility && !prompted {
@@ -2055,7 +2066,39 @@ final class ForeignInputShield {
             var pending = pendingByUID[uid] ?? []
             pending.append(contentsOf: encoded)
             if pending.count > Self.maxPendingForeignEventsPerUID {
-                pending.removeFirst(pending.count - Self.maxPendingForeignEventsPerUID)
+                // Dropping arbitrary oldest events can split a press/release
+                // pair and leave a remote key or button stuck down. Prefer to
+                // drop motion-only mouse events; if the queue is still over
+                // the cap, drop oldest complete release/press-safe pairs.
+                let overflow = pending.count - Self.maxPendingForeignEventsPerUID
+                var dropIndices: Set<Int> = []
+                for i in 0..<min(overflow, pending.count) {
+                    if pending[i].contains("\"kind\":\"mouse\"") && !pending[i].contains("\"mask\":0") {
+                        dropIndices.insert(i)
+                    }
+                }
+                if !dropIndices.isEmpty {
+                    pending = pending.enumerated().compactMap { dropIndices.contains($0.offset) ? nil : $0.element }
+                }
+                if pending.count > Self.maxPendingForeignEventsPerUID {
+                    // Only drop from the front in releases-first pairs: remove
+                    // a key-up together with its preceding key-down when both
+                    // are still buffered, otherwise drop the oldest event.
+                    var excess = pending.count - Self.maxPendingForeignEventsPerUID
+                    var i = 0
+                    while i < pending.count && excess > 0 {
+                        let isUp = pending[i].contains("\"down\":false")
+                        let isMouseUp = pending[i].contains("\"kind\":\"mouse\"") && pending[i].contains("\"mask\":0")
+                        if (isUp || isMouseUp) && i > 0 && pending[i - 1].contains("\"down\":true") {
+                            pending.removeSubrange((i - 1)...i)
+                            excess -= 2
+                            i = max(0, i - 1)
+                        } else {
+                            pending.removeFirst()
+                            excess -= 1
+                        }
+                    }
+                }
             }
             pendingByUID[uid] = pending
             if !drainScheduled {
@@ -2134,6 +2177,7 @@ final class ForeignInputShield {
     func stop() {
         setFocusedViewerUID(nil)
         stateLock.lock()
+        cancelled = true
         let releases = translator.drainAllReleaseEvents()
         pendingByUID.removeAll()
         drainScheduled = false

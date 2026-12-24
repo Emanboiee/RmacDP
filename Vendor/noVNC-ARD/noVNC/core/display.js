@@ -439,7 +439,7 @@ export default class Display {
         if (this._renderQ.length !== 0 && !fromQueue) {
             const newArr = new Uint8Array(width * height * 4);
             newArr.set(new Uint8Array(arr.buffer, arr.byteOffset + offset,
-                                      arr.byteOffset + offset + newArr.length));
+                                      newArr.length));
             this._renderQPush({
                 'type': 'blit',
                 'data': newArr,

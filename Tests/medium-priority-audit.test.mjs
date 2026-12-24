@@ -45,15 +45,50 @@ const { default: Display } = await import(
 test('S2: installer validates helper source ownership and bundle signature', () => {
     assert.ok(installer.includes("helper_source_owner=$(stat -f '%u' \"$helper_source\" 2>/dev/null)"));
     assert.ok(installer.includes('[ "$helper_source_owner" != 0 ] && [ "$helper_source_owner" != "$resolved_sudo_uid" ]'));
-    assert.match(installer, /\*\[2367\]\*\) die "The helper source is group\/world writable/);
+    assert.ok(installer.includes("helper_source_mode=$(stat -f '%Lp' \"$helper_source\" 2>/dev/null)"));
+    // Only group/other write bits are rejected; owner 7xx modes must pass.
+    assert.match(installer, /\[0-7\]\[0-7\]\[2367\]\|\[0-7\]\[2367\]\[0-7\]\)/);
+    assert.doesNotMatch(installer, /\*\[2367\]\*\)/);
     assert.match(installer, /\/usr\/bin\/codesign --verify --deep --strict "\$rmacdp_bundle_root"/);
 });
 
-test('S5: relay cookie is short-lived and uses __Host- on secure origins', () => {
+test('S2: helper source mode check accepts 755/700/644 and refuses group/other write', () => {
+    const shell = spawnSync('/bin/sh', ['-c', 'exit 0']);
+    if (shell.status !== 0) return; // POSIX sh unavailable on this host
+    const start = installer.indexOf('helper_source_mode=');
+    const end = installer.indexOf('rmacdp_bundle_root=', start);
+    assert.ok(start > 0 && end > start, 'mode check block not found in installer');
+    const snippet = installer.slice(start, end);
+    const script = `die() { printf '%s\\n' "$1" >&2; exit 1; }\n`
+        + `helper_source=/tmp/rmacdp-logout\n`
+        + `stat() { printf '%s\\n' "$TEST_MODE"; }\n`
+        + `${snippet}\necho accepted\n`;
+    const run = (mode) => spawnSync('/bin/sh', ['-c', script], {
+        env: { ...process.env, TEST_MODE: mode }, encoding: 'utf8',
+    });
+    for (const mode of ['755', '700', '644', '750', '4755']) {
+        const result = run(mode);
+        assert.equal(result.status, 0, `mode ${mode} must be accepted: ${result.stderr}`);
+        assert.match(result.stdout, /accepted/);
+    }
+    for (const mode of ['775', '757', '664', '602', '666', '777', '4777']) {
+        const result = run(mode);
+        assert.notEqual(result.status, 0, `mode ${mode} must be refused`);
+        assert.match(result.stderr, /group\/world writable/);
+    }
+});
+
+test('S5: relay cookie is short-lived and WebSocket URLs carry relayToken', () => {
     assert.match(relay, /const RELAY_COOKIE = '__Host-rmacdp_relay'/);
     assert.match(relay, /const RELAY_COOKIE_MAX_AGE = 3600/);
     assert.match(relay, /Max-Age=\$\{RELAY_COOKIE_MAX_AGE\}/);
     assert.match(relay, /name === RELAY_COOKIE \|\| name === RELAY_COOKIE_LEGACY/);
+    const ui = readFileSync(join(root, 'Vendor/noVNC-ARD/noVNC/app/ui.js'), 'utf8');
+    assert.match(ui, /new URLSearchParams\(window\.location\.search\)\.get\('relayToken'\)/);
+    assert.match(ui, /url\.searchParams\.set\('relayToken', relayToken\)/);
+    const html = readFileSync(join(root, 'Vendor/noVNC-ARD/ard.html'), 'utf8');
+    assert.match(html, /_ardUrlParams\.get\('relayToken'\)/);
+    assert.match(html, /probeUrl\.searchParams\.set\('probe', '1'\)/);
 });
 
 test('P4/P5: shield start is bounded and Screen Sharing probe runs off main', () => {
@@ -67,7 +102,8 @@ test('P4/P5: shield start is bounded and Screen Sharing probe runs off main', ()
 
 test('R5: foreign event JSON is formatted directly and pending batches are bounded', () => {
     assert.match(main, /private static let maxPendingForeignEventsPerUID = 2048/);
-    assert.match(main, /pending\.removeFirst\(pending\.count - Self\.maxPendingForeignEventsPerUID\)/);
+    assert.match(main, /if pending\.count > Self\.maxPendingForeignEventsPerUID \{\r?\n\s*\/\/ Dropping arbitrary oldest events/);
+    assert.match(main, /pending\[i\]\.contains\("\\"kind\\":\\"mouse\\""\)/);
     const json = main.slice(main.indexOf('func jsonString() -> String? {'),
         main.indexOf('struct ForeignInputTranslator'));
     assert.doesNotMatch(json, /JSONSerialization/);
