@@ -269,3 +269,34 @@ test('ARD cursor cache and HP VideoSink stripe tracking are bounded in source', 
     assert.match(sink, /const MAX_PENDING_STRIPES = 512;/);
     assert.match(sink, /while \(this\._stripeOf\.size >= MAX_PENDING_STRIPES\)/);
 });
+
+test('Dropping queued blits counts drops and requests a full refresh once per stall', async () => {
+    const { default: Display } = await import(fileUrl('Vendor/noVNC-ARD/noVNC/core/display.js'));
+    const view = new Display(makeCanvas());
+    view._maxRenderQBlitBytes = 64;
+    let refreshes = 0;
+    view._requestFullRefreshCallback = () => { refreshes++; };
+
+    // Hold the queue behind an unloaded image barrier.
+    view._renderQPush({ type: 'img', img: { complete: false, addEventListener() {} },
+        x: 0, y: 0, width: 1, height: 1 });
+    const pixels = new Uint8Array(64);
+    for (let i = 0; i < 6; i++) {
+        view.blitImage(0, 0, 2, 2, pixels, 0, false);
+    }
+    assert.ok(view._renderQBlitBytes <= 64);
+    assert.ok(view._droppedRenderQBlits > 0, 'drops are counted');
+    assert.equal(refreshes, 1, 'one full refresh requested for the stall');
+    assert.equal(view._fullRefreshPending, true);
+
+    // Additional blits while still stalled do not spam refreshes.
+    view.blitImage(0, 0, 2, 2, pixels, 0, false);
+    assert.equal(refreshes, 1);
+    assert.ok(view._droppedRenderQBlits > 0);
+
+    // A new render pass clears the pending flag so future stalls can refresh.
+    view._scanRenderQ();
+    assert.equal(view._fullRefreshPending, false);
+    view.blitImage(0, 0, 2, 2, pixels, 0, false);
+    assert.equal(refreshes, 2, 'a later stall can request another refresh');
+});

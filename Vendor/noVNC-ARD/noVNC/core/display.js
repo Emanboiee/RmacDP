@@ -27,6 +27,11 @@ export default class Display {
         this._renderQFrames = 0;
         this._maxRenderQFrames = 16;
         this._flushPromise = null;
+        // Optional hook installed by RFB so dropping queued blits can ask
+        // for a non-incremental full framebuffer refresh.
+        this._requestFullRefreshCallback = null;
+        this._fullRefreshPending = false;
+        this._droppedRenderQBlits = 0;
 
         // the full frame buffer (logical canvas) size
         this._fbWidth = 0;
@@ -456,7 +461,6 @@ export default class Display {
                 'width': width,
                 'height': height,
             });
-            this._trimRenderQBlits();
         } else {
             // NB(directxman12): arr must be an Type Array view
             let data = new Uint8ClampedArray(arr.buffer,
@@ -552,12 +556,34 @@ export default class Display {
 
     /// Drop the oldest queued blits when an image/video decode stalls the
     /// queue, so stale rectangles cannot accumulate unbounded RGBA buffers.
+    /// Count and report drops so frame loss is diagnosable, and ask the server
+    /// for a full refresh after trimming blits (partial updates cannot repair
+    /// a canvas that missed a blit).
     _trimRenderQBlits() {
+        let dropped = 0;
         while (this._renderQBlitBytes > this._maxRenderQBlitBytes) {
             const index = this._renderQ.findIndex(a => a.type === 'blit');
             if (index < 0) break;
             const [removed] = this._renderQ.splice(index, 1);
             this._renderQBlitBytes -= removed.data.length;
+            dropped++;
+        }
+        if (dropped > 0) {
+            this._droppedRenderQBlits = (this._droppedRenderQBlits || 0) + dropped;
+            if (typeof Log !== 'undefined' && Log.Warn) {
+                Log.Warn(`Display: dropped ${dropped} queued blit(s) under memory pressure (total ${this._droppedRenderQBlits})`);
+            }
+            this._requestFullRefresh();
+        }
+    }
+
+    _requestFullRefresh() {
+        if (this._fullRefreshPending || !this._requestFullRefreshCallback) return;
+        this._fullRefreshPending = true;
+        try {
+            this._requestFullRefreshCallback();
+        } catch (e) {
+            this._fullRefreshPending = false;
         }
     }
 
@@ -600,6 +626,7 @@ export default class Display {
     }
 
     _scanRenderQ() {
+        this._fullRefreshPending = false;
         let ready = true;
         while (ready && this._renderQ.length > 0) {
             const a = this._renderQ[0];
