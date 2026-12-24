@@ -75,7 +75,7 @@ test('R3: idle hibernation policy and viewer wiring', () => {
     assert.match(viewer, /var idleHibernateMinutes: Int \{[\s\S]*?IdleHibernationPolicy\.normalizedIdleMinutes\(newValue\)/);
     assert.match(viewer, /func windowDidMiniaturize\(/);
     assert.match(viewer, /func windowDidDeminiaturize\(/);
-    assert.match(viewer, /self\.autoHibernated = wantPaused && autoHibernate/);
+    assert.match(viewer, /autoHibernated = true\s*hibernationGeneration \+= 1/);
     assert.match(viewer, /autoHibernated = false\s*wakeFromHibernation\(\)/);
     assert.match(viewer, /private func beginIdleHibernation\(\)/);
     assert.match(viewer, /beginIdleHibernation\(\)/);
