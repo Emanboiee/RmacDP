@@ -722,7 +722,11 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         self.initialUsername = username
 #endif
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        // Persist viewer-side settings (noVNC's panel, Natural scrolling, the
+        // local-cursor and session choices) across viewer windows and the
+        // Pause Video WebKit recreation. The viewer stores them in
+        // localStorage, which a non-persistent store would discard.
+        configuration.websiteDataStore = .default()
         if let json = try? JSONEncoder().encode(username),
            let literal = String(data: json, encoding: .utf8) {
             configuration.userContentController.addUserScript(WKUserScript(
@@ -2078,7 +2082,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         connectionPhase = .connecting
 
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        // Same persistent store as the initial viewer so settings chosen in
+        // the noVNC panel survive Pause Video / Resume.
+        configuration.websiteDataStore = .default()
         if let json = try? JSONEncoder().encode(initialUsername),
            let literal = String(data: json, encoding: .utf8) {
             configuration.userContentController.addUserScript(WKUserScript(

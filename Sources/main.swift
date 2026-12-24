@@ -2822,7 +2822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let sessionHeading = NSTextField(labelWithString: "Session & Power")
         sessionHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         sessionHeading.textColor = .systemTeal
-        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically and apply immediately.")
+        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically. Keep awake and logout apply immediately; minimize launcher applies to the next viewer.")
         sessionHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         sessionHint.textColor = .secondaryLabelColor
         let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose, sessionHint], tint: .systemTeal)
@@ -2833,7 +2833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let memoryCard = makeTintedCard(views: [memoryHeading, liteDesktopBox, liteDesktopHint], tint: .systemGreen)
 
         let colorHint = NSTextField(wrappingLabelWithString:
-            "Requests compressed pixels for native decoding on the next connection. Gradients may show banding.")
+            "Requests compressed pixels for native decoding. Applies on the next connection; disconnect the viewer to change it. Gradients may show banding.")
         colorHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         colorHint.textColor = .secondaryLabelColor
         let colorCard = makeTintedCard(views: [preferThousandsBox, colorHint], tint: .systemIndigo)
@@ -3838,6 +3838,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         experimentalCountPicker.isEnabled = pickersEnabled
         experimentalFirstPicker.isEnabled = pickersEnabled
         experimentalSecondPicker.isEnabled = pickersEnabled
+        // The color mode is negotiated when a viewer loads, so a live viewer
+        // keeps the mode it was created with. Lock the checkbox while one is
+        // open or connecting so its state always matches what is running.
+        preferThousandsBox.isEnabled = pickersEnabled
+        if pickersEnabled {
+            preferThousandsBox.toolTip = nil
+        } else {
+            preferThousandsBox.toolTip = "Disconnect the viewer before changing the color mode."
+        }
         setupAction.isEnabled = pickersEnabled && logoutAttempts.isEmpty && installingLogoutFor == nil
         relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
 #else
@@ -4000,6 +4009,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             consoleDisplayMonitor = nil
             builtInDisplayGuard = BuiltInDisplayGuard()
         }
+        // Closing the last viewer unlocks controls that only apply to a new
+        // connection, such as the color mode checkbox.
+        updateConnectButton()
         updateConnectionStatus()
     }
 
