@@ -33,6 +33,8 @@ test('optimize-second-account.sh has valid bash syntax and refuses unsafe target
         ['daemon', '1', 'owner', 'owner', false],
         ['owner', '501', 'owner', 'other', false],
         ['owner', '501', 'other', 'owner', false],
+        ['Owner', '501', 'owner', 'other', false],
+        ['OWNER', '501', 'other', 'owner', false],
         ['bad name', '504', 'owner', 'owner', false],
         ['-flag', '504', 'owner', 'owner', false],
         ['macro', '500', 'owner', 'owner', false],
@@ -208,6 +210,20 @@ let sample = """
 """
 let parsed = LiteDesktopReclaimer.parseProcessList(sample)
 precondition(parsed.count == 7)
+precondition(LiteDesktopReclaimer.processMatches("504 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight", uid: 504, path: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight"))
+precondition(!LiteDesktopReclaimer.processMatches("501 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight", uid: 504, path: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight"))
+precondition(!LiteDesktopReclaimer.processMatches("504 /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", uid: 504, path: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight"))
+precondition(!LiteDesktopReclaimer.processMatches("", uid: 504, path: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight"))
+// The live ps column and parseProcessList must name the same full path.
+let selfLine = LiteDesktopReclaimer.currentProcessLine(pid: getpid()) ?? ""
+let selfParts = selfLine.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+precondition(selfParts.count == 2)
+precondition(uid_t(String(selfParts[0])) == getuid())
+let selfPath = String(selfParts[1]).trimmingCharacters(in: .whitespaces)
+precondition(!selfPath.isEmpty)
+precondition(LiteDesktopReclaimer.processMatches(selfLine, uid: getuid(), path: selfPath))
+let parsedSelf = LiteDesktopReclaimer.parseProcessList("\\(getpid()) \\(selfPath)")
+precondition(parsedSelf.count == 1 && parsedSelf[0].path == selfPath)
 
 let reclaimer = LiteDesktopReclaimer(uid: 504, supportDirectory: ${JSON.stringify(dir)}, initialDelay: 0)
 precondition(!LiteDesktopReclaimer.isEnabled(for: 504, supportDirectory: ${JSON.stringify(dir)}))

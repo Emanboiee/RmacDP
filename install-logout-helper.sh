@@ -111,7 +111,11 @@ rmacdp_agent_target_allowed() {
     invoker=$2
     [ -n "$target" ] || return 1
     [ "$target" != 'root' ] || return 1
-    [ "$target" != "$invoker" ] || return 1
+    # Account lookups are case-insensitive on macOS; a case variant must not
+    # turn the installing account into an allowed target.
+    target_key=$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')
+    invoker_key=$(printf '%s' "$invoker" | tr '[:upper:]' '[:lower:]')
+    [ "$target_key" != "$invoker_key" ] || return 1
     return 0
 }
 
@@ -283,6 +287,7 @@ if [ "$mode" = 'agent' ]; then
     esac
     target_uid=$(id -u "$target_name" 2>/dev/null) || die "Unknown account: $target_name"
     [ "$target_uid" -ne 0 ] || die 'Refusing to install a logout agent for root.'
+    [ "$target_uid" -ne "$resolved_sudo_uid" ] || die "Refusing to install the logout agent for the invoking account: $target_name."
     target_home=$(/usr/bin/dscl . -read "/Users/$target_name" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2 }')
     [ -n "$target_home" ] || die "Cannot read the home directory for $target_name."
     case "$target_home" in

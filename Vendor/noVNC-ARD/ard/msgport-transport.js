@@ -24,6 +24,10 @@ let pendingPort = null;
 let portWaiter = null;
 
 window.addEventListener('message', (ev) => {
+    // Only the embedding parent may hand over the transport. Without this a
+    // page that can reach this window (opener, another frame) could inject its
+    // own MessagePort as the VNC byte pipe.
+    if (window.parent === window || ev.source !== window.parent) return;
     if (!ev.data || ev.data.type !== 'lb-vnc-port') return;
     const port = ev.ports && ev.ports[0];
     if (!port) return;

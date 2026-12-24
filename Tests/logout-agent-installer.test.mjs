@@ -115,6 +115,8 @@ test('the agent target cannot be root or the installing account', () => {
     assert.equal(runShell(drivers.target, ['test', 'owner']), 'allowed');
     assert.equal(runShell(drivers.target, ['root', 'owner']), 'refused');
     assert.equal(runShell(drivers.target, ['owner', 'owner']), 'refused');
+    assert.equal(runShell(drivers.target, ['OWNER', 'owner']), 'refused');
+    assert.equal(runShell(drivers.target, ['Owner', 'owner']), 'refused');
     assert.equal(runShell(drivers.target, ['', 'owner']), 'refused');
 });
 

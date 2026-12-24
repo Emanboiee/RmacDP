@@ -1660,6 +1660,10 @@ final class ForeignInputShield {
     var onForwardBatch: ((uid_t, String) -> Void)?
     /// Invoked on the main queue when ⌘V is pressed inside a focused viewer.
     var onPasteShortcut: ((uid_t) -> Void)?
+    /// Invoked on the main queue after the event tap stops (for example when
+    /// Accessibility is revoked or the tap is disabled), so the launcher can
+    /// stop showing a shield state that is no longer true.
+    var onStop: (() -> Void)?
 
     func setFocusedViewerUID(_ uid: uid_t?) {
         stateLock.lock()
@@ -2184,6 +2188,10 @@ final class ForeignInputShield {
         let activeTap = tap
         let source = runLoopSource
         let runLoop = tapRunLoop
+        // Only an installed tap counts as having been active. Reading onStop
+        // under the lock also avoids racing a concurrent start()/stop().
+        let hadActiveTap = activeTap != nil
+        let stopHandler = onStop
         tap = nil
         runLoopSource = nil
         tapRunLoop = nil
@@ -2200,6 +2208,9 @@ final class ForeignInputShield {
                 CFRunLoopRemoveSource(runLoop, source, .commonModes)
             }
             CFRunLoopStop(runLoop)
+        }
+        if hadActiveTap, let stopHandler {
+            DispatchQueue.main.async { stopHandler() }
         }
     }
 }
@@ -2787,6 +2798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             guard let viewer = self?.desktopViewers[userID], viewer.acceptsViewerShortcuts else { return }
             viewer.pasteClipboardToRemote()
         }
+        inputShield.onStop = { [weak self] in self?.handleInputShieldStopped() }
         // The event tap consumes system shortcuts before AppKit. Events sent
         // directly to our window can bypass that tap, so handle those here.
         viewerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
@@ -2989,6 +3001,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let symbol = active ? "shield.fill" : "shield.slash.fill"
         shieldBadge.image = NSImage(systemSymbolName: symbol, accessibilityDescription: shieldBadge.title)
         shieldBadge.contentTintColor = active ? .systemGreen : .systemRed
+    }
+
+    /// The tap stopped after it had been active (Accessibility revoked, or
+    /// WindowServer disabled it). Refresh every control that depends on the
+    /// shield instead of leaving a stale "Shield On" badge and a live Connect
+    /// button.
+    private func handleInputShieldStopped() {
+        updateShieldBadge()
+        updateConnectButton()
+        refreshSetupStatus()
+        // Never clobber a logout, connect, or install message that is already
+        // in progress; only an idle launcher gets the shield notice.
+        guard desktopViewers.isEmpty, logoutAttempts.isEmpty, probe == nil,
+              !openingViewer, installingLogoutFor == nil else { return }
+        status.stringValue = "Input shield stopped. Grant Accessibility and relaunch RmacDP before connecting."
     }
 
     private func makeExperimentalHeroHeader(title: NSTextField, instructions: NSTextField) -> NSStackView {
@@ -3540,6 +3567,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             }
             return (dict, needsMigration)
         }
+
+        /// Account names are compared case-insensitively everywhere else, so
+        /// the vault keeps one canonical key per account regardless of how the
+        /// short name was typed.
+        static func accountKey(_ name: String) -> String {
+            name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
     }
 
     /// Stores the 32-byte password-vault master secret in the user's login
@@ -3771,18 +3805,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private func loadSavedPassword(for accountName: String) {
-        let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        let key = PasswordVault.accountKey(accountName)
+        guard !key.isEmpty else {
             setCurrentPassword("")
             return
         }
-        let saved = readSavedPasswords()[trimmed] ?? ""
-        setCurrentPassword(saved)
+        let saved = readSavedPasswords()
+        let password = saved[key] ?? saved.first { $0.key.lowercased() == key }?.value ?? ""
+        setCurrentPassword(password)
     }
 
     private func savePassword(_ password: String, for accountName: String) {
-        let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !password.isEmpty else { return }
+        let key = PasswordVault.accountKey(accountName)
+        guard !key.isEmpty, !password.isEmpty else { return }
         var dict: [String: String]
         switch readSavedPasswordsResult() {
         case .loaded(let existing):
@@ -3796,13 +3831,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             // Never overwrite a Keychain-protected vault with a degraded one.
             return
         }
-        dict[trimmed] = password
+        // Drop any legacy mixed-case entry for the same account so one account
+        // never has two saved passwords that disagree only by case.
+        for existing in Array(dict.keys) where existing.lowercased() == key {
+            dict.removeValue(forKey: existing)
+        }
+        dict[key] = password
         writeSavedPasswords(dict)
     }
 
     private func deletePassword(for accountName: String) {
-        let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let key = PasswordVault.accountKey(accountName)
+        guard !key.isEmpty else { return }
         // Refuse to re-seal a V1 vault without a Keychain key: saving would
         // otherwise silently keep the weak hardware-UUID encryption.
         guard PasswordKeychain.masterKey() != nil else {
@@ -3810,8 +3850,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return
         }
         guard case .loaded(var dict) = readSavedPasswordsResult() else { return }
-        dict.removeValue(forKey: trimmed)
-        writeSavedPasswords(dict)
+        var changed = false
+        for existing in Array(dict.keys) where existing.lowercased() == key {
+            dict.removeValue(forKey: existing)
+            changed = true
+        }
+        if changed { writeSavedPasswords(dict) }
     }
 
     @objc private func launcherTabChanged() {
@@ -5312,6 +5356,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func openViewer(username: String) {
         guard let port, probe == nil, !openingViewer else { return }
 #if RMACDP_EXPERIMENTAL
+        // The Connect button is disabled without the shield, but the tap can
+        // stop after that button was last refreshed. Never connect without it:
+        // foreign macro input would reach the local desktop.
+        guard inputShield.isActive else {
+            status.stringValue = "Grant Accessibility to activate the input shield before connecting."
+            updateShieldBadge()
+            updateConnectButton()
+            return
+        }
         status.toolTip = nil
         let timing = SignInTiming()
 #endif

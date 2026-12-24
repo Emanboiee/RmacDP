@@ -579,6 +579,32 @@ final class LiteDesktopReclaimer {
         return result
     }
 
+    /// Reads `ps -p PID -o uid=,comm=` for one process. Used only to re-check a
+    /// target's identity before the delayed SIGKILL fallback.
+    static func currentProcessLine(pid: pid_t) -> String? {
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-p", "\(pid)", "-o", "uid=,comm="]
+        let out = Pipe()
+        ps.standardOutput = out
+        ps.standardError = FileHandle.nullDevice
+        do { try ps.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// True only when a `ps -p PID -o uid=,comm=` line still names the same
+    /// user and executable path selected before the grace period. A recycled
+    /// PID must never be force-killed.
+    static func processMatches(_ line: String, uid: uid_t, path: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, let liveUID = uid_t(String(parts[0])) else { return false }
+        let livePath = String(parts[1]).trimmingCharacters(in: .whitespaces)
+        return liveUID == uid && livePath == path
+    }
+
     /// Selects strictly non-core Apple system processes owned by this account
     /// while blacklisting any executable that respawned after a prior signal so
     /// nothing ever enters a respawn loop.
@@ -651,9 +677,12 @@ final class LiteDesktopReclaimer {
                 self.queue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                     guard let self else { return }
                     for target in targets {
-                        if Darwin.kill(target.pid, 0) == 0 {
-                            _ = Darwin.kill(target.pid, SIGKILL)
-                        }
+                        guard Darwin.kill(target.pid, 0) == 0 else { continue }
+                        // The PID may have exited and been reused during the
+                        // grace period. Re-verify uid and path before SIGKILL.
+                        let live = Self.currentProcessLine(pid: target.pid) ?? ""
+                        guard Self.processMatches(live, uid: self.uid, path: target.path) else { continue }
+                        _ = Darwin.kill(target.pid, SIGKILL)
                     }
                     DispatchQueue.main.async { [weak self] in
                         self?.running = false

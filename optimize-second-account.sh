@@ -194,6 +194,7 @@ rmacdp_lite_validate_target() {
     local target_uid="${2:-}"
     local invoker_name="${3:-}"
     local console_name="${4:-}"
+    local target_key invoker_key console_key
 
     if ! rmacdp_lite_is_plain_short_name "$target_name"; then
         printf 'refused: invalid short account name: %s\n' "$target_name" >&2
@@ -207,11 +208,16 @@ rmacdp_lite_validate_target() {
         printf 'refused: target UID must be a regular macOS user (>= 501), got %s\n' "$target_uid" >&2
         return 1
     fi
-    if [[ -n "$invoker_name" && "$target_name" == "$invoker_name" ]]; then
+    # macOS account lookups are case-insensitive. Compare folded names so a
+    # different-case spelling cannot bypass the invoker/console protections.
+    target_key=$(printf '%s' "$target_name" | tr '[:upper:]' '[:lower:]')
+    invoker_key=$(printf '%s' "$invoker_name" | tr '[:upper:]' '[:lower:]')
+    console_key=$(printf '%s' "$console_name" | tr '[:upper:]' '[:lower:]')
+    if [[ -n "$invoker_key" && "$target_key" == "$invoker_key" ]]; then
         printf 'refused: target account %s is the invoking user\n' "$target_name" >&2
         return 1
     fi
-    if [[ -n "$console_name" && "$target_name" == "$console_name" ]]; then
+    if [[ -n "$console_key" && "$target_key" == "$console_key" ]]; then
         printf 'refused: target account %s currently owns the physical display\n' "$target_name" >&2
         return 1
     fi
@@ -570,6 +576,12 @@ rmacdp_lite_main() {
         printf 'refused: invalid invoker account name: %s\n' "$explicit_invoker" >&2
         return 1
     fi
+    # Validate the name before handing it to id, so a leading dash can never be
+    # read as an option.
+    if ! rmacdp_lite_is_plain_short_name "$target_name"; then
+        printf 'refused: invalid short account name: %s\n' "$target_name" >&2
+        return 1
+    fi
 
     local target_uid
     target_uid=$(id -u "$target_name" 2>/dev/null || true)
@@ -582,6 +594,19 @@ rmacdp_lite_main() {
     local console_name
     console_name=$(rmacdp_lite_console_user)
     rmacdp_lite_validate_target "$target_name" "$target_uid" "$invoker_name" "$console_name"
+    # Also compare resolved UIDs: a name spelling or alias must not turn the
+    # invoking or console account into a valid target.
+    local invoker_uid console_uid
+    invoker_uid=$(id -u "$invoker_name" 2>/dev/null || true)
+    console_uid=$(id -u "$console_name" 2>/dev/null || true)
+    if [[ -n "$invoker_uid" && "$invoker_uid" == "$target_uid" ]]; then
+        printf 'refused: target account %s is the invoking user\n' "$target_name" >&2
+        return 1
+    fi
+    if [[ -n "$console_uid" && "$console_uid" == "$target_uid" ]]; then
+        printf 'refused: target account %s currently owns the physical display\n' "$target_name" >&2
+        return 1
+    fi
 
     if [[ "$mode" == "status" ]]; then
         local marker
