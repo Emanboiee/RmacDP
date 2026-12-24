@@ -173,8 +173,8 @@ export default class RFB extends EventTargetMixin {
         this._messageResumePending = false;
         this._messageResumeTimer = null;
         this._messageResumeRun = null;
-        this._messageResumeChannelPending = false;
         this._messageResumeChannel = null;
+        this._messageResumeChannelPending = false;
         this._messagePacingActive = false;
         this._messageTurnStart = 0;
         this._messageTurnBudget = null;
@@ -665,7 +665,7 @@ export default class RFB extends EventTargetMixin {
         }
         clearTimeout(this._resizeTimeout);
         clearTimeout(this._mouseMoveTimer);
-        this._cancelMessageResume();
+        this._disposeMessageResumeChannel();
         this._decodedRect = null;
         for (const decoder of Object.values(this._decoders)) decoder.dispose?.();
         document.removeEventListener(
@@ -1104,8 +1104,8 @@ export default class RFB extends EventTargetMixin {
         const run = () => {
             this._messageResumePending = false;
             this._messageResumeRun = null;
-            this._messageResumeChannelPending = false;
             this._messageResumeTimer = null;
+            this._messageResumeChannelPending = false;
             if (this._rfbConnectionState === 'connected') {
                 this._handleMessage();
             }
@@ -1141,12 +1141,22 @@ export default class RFB extends EventTargetMixin {
         // for a single yield. The queued message becomes a no-op because
         // _messageResumeRun was cleared.
         this._messageResumePending = false;
-        this._messageResumeChannelPending = false;
         this._messageResumeRun = null;
+        this._messageResumeChannelPending = false;
         if (this._messageResumeTimer !== null) {
             clearTimeout(this._messageResumeTimer);
             this._messageResumeTimer = null;
             this._messageResumeChannelPending = false;
+        }
+    }
+
+    _disposeMessageResumeChannel() {
+        this._cancelMessageResume();
+        if (this._messageResumeChannel !== null) {
+            this._messageResumeChannel.port1.onmessage = null;
+            try { this._messageResumeChannel.port1.close(); } catch (e) {}
+            try { this._messageResumeChannel.port2.close(); } catch (e) {}
+            this._messageResumeChannel = null;
         }
     }
 

@@ -232,6 +232,21 @@ precondition(migrated.passwords == secret && migrated.migrated)
 // reopen a sealed vault using one.
 precondition(PasswordVault.seal(secret, machineID: "", uid: 501) == nil)
 precondition(PasswordVault.open(sealed, machineID: "", uid: 501) == nil)
+
+// V2 Keychain master-key envelopes never open with the hardware-UUID key.
+let master = Data((0..<32).map { UInt8($0 + 1) })
+let otherMaster = Data((0..<32).map { UInt8($0 + 33) })
+let v2 = PasswordVault.seal(secret, masterKey: master)!
+precondition(String(decoding: v2, as: UTF8.self).hasPrefix("RMACDP-ENC-V2\n"))
+let v2Opened = PasswordVault.open(v2, machineID: "MAC-UUID-B", uid: 502, masterKey: master)!
+precondition(v2Opened.passwords == secret && !v2Opened.migrated)
+precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501) == nil)
+precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501, masterKey: otherMaster) == nil)
+precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501, masterKey: Data([1,2,3])) == nil)
+
+// V1 ciphertext flags migration when the Keychain master key is available.
+let v1Migrated = PasswordVault.open(sealed, machineID: "MAC-UUID-A", uid: 501, masterKey: master)!
+precondition(v1Migrated.passwords == secret && v1Migrated.migrated)
 `;
     execFileSync('swift', ['-'], { input, encoding: 'utf8' });
 });

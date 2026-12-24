@@ -9,6 +9,10 @@ setup="$contents/Resources/LogoutSetup"
 executable="$contents/MacOS/RmacDP"
 for bundle in "$app" "$agent"; do
     /usr/bin/codesign --verify --deep --strict "$bundle"
+    /usr/bin/codesign -d --verbose=2 --entitlements - "$bundle" 2>&1 \
+        | grep -q 'com.apple.security.automation.apple-events'
+    /usr/bin/codesign -d --verbose=4 "$bundle" 2>&1 \
+        | grep -q 'flags=.*runtime'
 done
 test "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = local.rmacdp.experimental
 test "$(plutil -extract CFBundleIdentifier raw "$agent/Contents/Info.plist")" = local.rmacdp.logout-agent

@@ -44,7 +44,8 @@ fi
 printf 'signing %s with: %s\n' "$app" "$sign_label"
 
 "$swiftc" -target arm64-apple-macos13.0 -O Sources/LogoutAgent/main.swift -o "$out/MacOS/RmacDP Logout Agent"
-"$codesign" --force --sign "$sign_identity" "$stage/$app"
+plutil -lint "$PWD/Sources/LogoutAgent.entitlements.plist" >/dev/null
+"$codesign" --force --options runtime --entitlements "$PWD/Sources/LogoutAgent.entitlements.plist" --sign "$sign_identity" "$stage/$app"
 "$codesign" --verify --deep --strict "$stage/$app"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
 mv "$stage/$app" "$app"

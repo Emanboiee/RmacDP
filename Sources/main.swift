@@ -1317,9 +1317,9 @@ enum ForeignInputEvent: Equatable {
     case mouse(x: Int, y: Int, mask: Int)
     case key(keysym: UInt32, down: Bool)
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
+
     /// Sorted-key JSON equivalents without Foundation dictionary/serialization
     /// allocation on the CGEventTap hot path. All fields are integers or Bool.
-
     func jsonString() -> String? {
         switch self {
         case .mouse(let x, let y, let mask):
@@ -2052,12 +2052,12 @@ final class ForeignInputShield {
             self.onForwardBatch?(uid, payload)
         }
     }
+
     /// Cap pending JSON events per UID while the main queue is busy. Mouse
     /// motion can arrive faster than WebKit can consume it; keeping the newest
     /// events (and always reaching main for a drain) avoids unbounded heap
     /// growth on the CGEventTap thread.
     private static let maxPendingForeignEventsPerUID = 2048
-
 
     private func enqueueForeignEvent(type: CGEventType, event: CGEvent, uid: uid_t) {
         let shouldScheduleDrain: Bool
@@ -2346,6 +2346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     )
     private lazy var autoSyncClipboardBox = NSButton(
         checkboxWithTitle: "Auto-sync Mac clipboard when focusing viewer",
+        target: self, action: #selector(updateLaunchOptions)
+    )
+    private lazy var idleHibernateBox = NSButton(
+        checkboxWithTitle: "Auto-pause idle viewer video to save RAM (15 min, wakes on focus)",
         target: self, action: #selector(updateLaunchOptions)
     )
     private lazy var liteDesktopBox = NSButton(
@@ -2777,6 +2781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
         preferThousandsBox.state = defaults.bool(forKey: "preferThousands") ? .on : .off
         autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? false) ? .on : .off
+        idleHibernateBox.state = (defaults.object(forKey: "idleAutoHibernate") as? Bool ?? true) ? .on : .off
         inputShield.onForwardBatch = { [weak self] userID, jsonArrayPayload in
             self?.desktopViewers[userID]?.forwardForeignInputBatch(jsonArrayPayload)
         }
@@ -2887,7 +2892,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let memoryHeading = NSTextField(labelWithString: "Memory & Lite Desktop")
         memoryHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         memoryHeading.textColor = .systemGreen
-        let memoryCard = makeTintedCard(views: [memoryHeading, liteDesktopBox, liteDesktopHint], tint: .systemGreen)
+        let memoryCard = makeTintedCard(views: [memoryHeading, liteDesktopBox, liteDesktopHint, idleHibernateBox], tint: .systemGreen)
 
         let colorHint = NSTextField(wrappingLabelWithString:
             "Requests compressed pixels for native decoding on the next connection. Gradients may show banding.")
@@ -3429,13 +3434,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     // BEGIN password-vault
-    /// Encrypts saved account passwords at rest with AES-256-GCM using a key
-    /// derived via HKDF-SHA256 from this Mac's hardware UUID, the current user's
-    /// UID, and a random per-write salt embedded in the file header.
+    /// Encrypts saved account passwords at rest with AES-256-GCM. V2 envelopes
+    /// derive the per-write key via HKDF-SHA256 from a 32-byte master secret
+    /// held in the macOS Keychain (not readable from hardware UUID alone), plus
+    /// a random salt in the file header. V1 envelopes (hardware UUID + UID)
+    /// are still accepted for reading and migrate to V2 on the next write.
     enum PasswordVault {
-        private static let magic = Data("RMACDP-ENC-V1\n".utf8)
+        private static let magicV1 = Data("RMACDP-ENC-V1\n".utf8)
+        private static let magicV2 = Data("RMACDP-ENC-V2\n".utf8)
         private static let saltLength = 32
-        private static let info = Data("local.rmacdp.password-store.v1".utf8)
+        private static let infoV1 = Data("local.rmacdp.password-store.v1".utf8)
+        private static let infoV2 = Data("local.rmacdp.password-store.v2".utf8)
 
         static func machineUUID() -> String {
             let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
@@ -3454,20 +3463,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return HKDF<SHA256>.deriveKey(
                 inputKeyMaterial: ikm,
                 salt: salt,
-                info: info,
+                info: infoV1,
                 outputByteCount: 32
             )
         }
 
-        static func seal(_ dict: [String: String], machineID: String = machineUUID(), uid: uid_t = getuid()) -> Data? {
-            guard !machineID.isEmpty,
-                  let plaintext = try? JSONEncoder().encode(dict) else { return nil }
+        static func deriveKey(masterKey: Data, salt: Data) -> SymmetricKey {
+            HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: masterKey),
+                salt: salt,
+                info: infoV2,
+                outputByteCount: 32
+            )
+        }
+
+        private static func randomSalt() -> Data? {
             var saltBytes = [UInt8](repeating: 0, count: saltLength)
             guard SecRandomCopyBytes(kSecRandomDefault, saltBytes.count, &saltBytes) == errSecSuccess else {
                 return nil
             }
-            let salt = Data(saltBytes)
-            let key = deriveKey(machineID: machineID, uid: uid, salt: salt)
+            return Data(saltBytes)
+        }
+
+        static func seal(_ dict: [String: String], machineID: String = machineUUID(),
+                         uid: uid_t = getuid(), masterKey: Data? = nil) -> Data? {
+            guard masterKey?.count == 32 || (masterKey == nil && !machineID.isEmpty),
+                  let plaintext = try? JSONEncoder().encode(dict),
+                  let salt = randomSalt() else { return nil }
+            let magic: Data
+            let key: SymmetricKey
+            if let masterKey, masterKey.count == 32 {
+                magic = magicV2
+                key = deriveKey(masterKey: masterKey, salt: salt)
+            } else {
+                magic = magicV1
+                key = deriveKey(machineID: machineID, uid: uid, salt: salt)
+            }
             guard let box = try? AES.GCM.seal(plaintext, using: key),
                   let combined = box.combined else { return nil }
             var out = Data()
@@ -3477,27 +3508,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return out
         }
 
-        /// Decrypts a sealed vault, or falls back to decoding a legacy plaintext
-        /// JSON file (returning `migrated = true` so the caller rewrites it encrypted).
-        static func open(_ data: Data, machineID: String = machineUUID(), uid: uid_t = getuid()) -> (passwords: [String: String], migrated: Bool)? {
-            guard !machineID.isEmpty else { return nil }
-            if data.starts(with: magic) {
-                let body = data.dropFirst(magic.count)
-                guard body.count > saltLength else { return nil }
-                let salt = Data(body.prefix(saltLength))
-                let combined = Data(body.dropFirst(saltLength))
-                let key = deriveKey(machineID: machineID, uid: uid, salt: salt)
-                guard let box = try? AES.GCM.SealedBox(combined: combined),
-                      let plaintext = try? AES.GCM.open(box, using: key),
-                      let dict = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
-                    return nil
-                }
-                return (dict, false)
-            }
-            if let legacy = try? JSONDecoder().decode([String: String].self, from: data) {
+        /// Decrypts a V2 (Keychain master key) or V1 (hardware UUID) vault, or
+        /// falls back to legacy plaintext JSON. Returns `migrated = true` whenever
+        /// the file should be re-sealed in V2 (legacy plaintext, or V1 ciphertext
+        /// opened while a Keychain master key is available).
+        static func open(_ data: Data, machineID: String = machineUUID(), uid: uid_t = getuid(),
+                         masterKey: Data? = nil) -> (passwords: [String: String], migrated: Bool)? {
+            let validMaster = masterKey?.count == 32 ? masterKey : nil
+            let body: Data
+            let isV2: Bool
+            let needsMigration: Bool
+            if data.starts(with: magicV2) {
+                guard let validMaster else { return nil }
+                body = Data(data.dropFirst(magicV2.count))
+                isV2 = true
+                needsMigration = false
+            } else if data.starts(with: magicV1) {
+                guard !machineID.isEmpty else { return nil }
+                body = Data(data.dropFirst(magicV1.count))
+                isV2 = false
+                needsMigration = validMaster != nil
+            } else if let legacy = try? JSONDecoder().decode([String: String].self, from: data) {
                 return (legacy, true)
+            } else {
+                return nil
+            }
+            guard body.count > saltLength else { return nil }
+            let salt = Data(body.prefix(saltLength))
+            let contentKey: SymmetricKey
+            if isV2, let validMaster {
+                contentKey = deriveKey(masterKey: validMaster, salt: salt)
+            } else {
+                contentKey = deriveKey(machineID: machineID, uid: uid, salt: salt)
+            }
+            let combined = Data(body.dropFirst(saltLength))
+            guard let box = try? AES.GCM.SealedBox(combined: combined),
+                  let plaintext = try? AES.GCM.open(box, using: contentKey),
+                  let dict = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
+                return nil
+            }
+            return (dict, needsMigration)
+        }
+    }
+
+    /// Stores the 32-byte password-vault master secret in the user's login
+    /// keychain (never in `passwords.json` or UserDefaults). Reads without user
+    /// presence so background prewarm and auto-fill stay non-interactive.
+    enum PasswordKeychain {
+        private static let service = "local.rmacdp.password-store.key"
+        private static let account = "master-v1"
+        private static let lock = NSLock()
+        private static var cached: Data?
+
+        static func masterKey() -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached { return cached }
+            if let existing = readItem(), existing.count == 32 {
+                cached = existing
+                return existing
+            }
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+                return nil
+            }
+            let candidate = Data(bytes)
+            let status = addItem(candidate)
+            if status == errSecSuccess {
+                cached = candidate
+                return candidate
+            }
+            // Another process (or a concurrent launch) won the create race:
+            // adopt the stored value rather than overwriting it.
+            if status == errSecDuplicateItem, let existing = readItem(), existing.count == 32 {
+                cached = existing
+                return existing
             }
             return nil
+        }
+
+        private static func baseQuery() -> [CFString: Any] {
+            [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: account,
+            ]
+        }
+
+        private static func readItem() -> Data? {
+            var query = baseQuery()
+            query[kSecReturnData] = true
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            guard status == errSecSuccess else { return nil }
+            return result as? Data
+        }
+
+        private static func addItem(_ key: Data) -> OSStatus {
+            var item = baseQuery()
+            item[kSecValueData] = key
+            item[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(item as CFDictionary, nil)
         }
     }
     // END password-vault
@@ -3587,6 +3699,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         case empty
         case loaded([String: String])
         case unreadable
+        /// Vault is V2 (or a V2 key existed) but Keychain access failed, so
+        /// writing a V1 or empty dict would destroy recoverable secrets.
+        case keyUnavailable
     }
 
     private func readSavedPasswordsResult() -> VaultReadResult {
@@ -3594,8 +3709,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .empty
         }
-        guard let data = try? Data(contentsOf: url),
-              let result = PasswordVault.open(data) else {
+        guard let data = try? Data(contentsOf: url) else { return .unreadable }
+        let masterKey = PasswordKeychain.masterKey()
+        if masterKey == nil, data.starts(with: Data("RMACDP-ENC-V2\n".utf8)) {
+            return .keyUnavailable
+        }
+        guard let result = PasswordVault.open(data, masterKey: masterKey) else {
             return .unreadable
         }
         if result.migrated {
@@ -3607,7 +3726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func readSavedPasswords() -> [String: String] {
         switch readSavedPasswordsResult() {
         case .loaded(let dict): return dict
-        case .empty, .unreadable: return [:]
+        case .empty, .unreadable, .keyUnavailable: return [:]
         }
     }
 
@@ -3626,7 +3745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let url = Self.savedPasswordsURL
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard let data = PasswordVault.seal(dict) else { return }
+        guard let data = PasswordVault.seal(dict, masterKey: PasswordKeychain.masterKey()) else { return }
         // Create the temporary file with 0600 from the start. Data.write(.atomic)
         // uses the process umask (usually 0644), briefly exposing ciphertext to
         // other users before a separate chmod could run.
@@ -3675,6 +3794,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         case .unreadable:
             backupUnreadableVaultIfNeeded()
             dict = [:]
+        case .keyUnavailable:
+            // Never overwrite a Keychain-protected vault with a degraded one.
+            return
         }
         dict[trimmed] = password
         writeSavedPasswords(dict)
@@ -3695,6 +3817,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         if showSettings { refreshLiteDesktopSetup() }
         fitExperimentalWindowHeight()
     }
+
     /// Debounces password-vault writes while the user types. Each write derives
     /// a fresh HKDF key and performs an atomic rename, so doing it per keystroke
     /// blocks the main thread and stores partial passwords.
@@ -3717,7 +3840,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         pendingPasswordSave = nil
         savePassword(pending.password, for: pending.account)
     }
-
 
     private var prewarmAccountTask: Task<Void, Never>?
     private var lastPrewarmAt = Date.distantPast
@@ -3764,10 +3886,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 passwordField.stringValue = val
             }
             if !username.isEmpty {
+                if val.isEmpty {
                     passwordSaveTimer?.invalidate()
                     passwordSaveTimer = nil
                     pendingPasswordSave = nil
-                if val.isEmpty {
                     deletePassword(for: username)
                 } else {
                     schedulePasswordSave(val, for: username)
@@ -3812,9 +3934,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let autoClipboard = autoSyncClipboardBox.state == .on
         UserDefaults.standard.set(forwardShortcuts, forKey: "forwardSystemShortcuts")
         UserDefaults.standard.set(autoClipboard, forKey: "autoSyncClipboard")
+        let idleAutoHibernate = idleHibernateBox.state == .on
+        UserDefaults.standard.set(idleAutoHibernate, forKey: "idleAutoHibernate")
         inputShield.forwardFocusedShortcuts = forwardShortcuts
         for viewer in desktopViewers.values {
             viewer.autoSyncClipboard = autoClipboard
+            viewer.idleHibernateMinutes = idleAutoHibernate ? IdleHibernationPolicy.defaultIdleMinutes : 0
         }
         if !inputShield.isActive && !inputShield.start(promptForAccessibility: true) {
             status.stringValue = "Grant Accessibility to activate the input shield before connecting."
@@ -4197,6 +4322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     nonisolated private let verifiedLogoutLogCache = VerifiedLogoutLogCache()
 
     private typealias ReadOnlyCommandResult = (status: Int32, output: String)
+
     /// Short-lived memo of the live session commands used by both the fixed
     /// resolution guard and the logout completion watch. A connect runs the
     /// guard twice and the watch polls every second; without this cache each
@@ -4230,7 +4356,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     nonisolated private let liveSessionCommandCache = LiveSessionCommandCache()
-
 
     /// Runs `who`, `launchctl print gui/<uid>`, and `ps` concurrently.
     nonisolated private func collectLiveSessionCommands(
@@ -4792,8 +4917,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         terminationTimer?.invalidate()
         terminationTimer = nil
         for timer in logoutCompletionTimers.values { timer.invalidate() }
-        flushPendingPasswordSave()
         logoutCompletionTimers.removeAll()
+        flushPendingPasswordSave()
         logoutAttempts.removeAll()
 #endif
         for viewer in desktopViewers.values { viewer.stop() }
@@ -5263,8 +5388,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             let connection = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
             probe = connection
             updateConnectButton()
-            let probeQueue = DispatchQueue(label: "rmacdp.sharing-probe", qos: .utility)
             status.stringValue = "Checking Screen Sharing…"
+            let probeQueue = DispatchQueue(label: "rmacdp.sharing-probe", qos: .utility)
             connection.stateUpdateHandler = { [weak self, weak connection] state in
                 guard let self, let connection else { return }
                 switch state {
@@ -5345,8 +5470,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 return
             }
             preparingViewer = nil
-            self.flushPendingPasswordSave()
             let timing = viewer.timing
+            self.flushPendingPasswordSave()
             let enteredPassword = self.username == username ? currentPassword : ""
             if !enteredPassword.isEmpty {
                 savePassword(enteredPassword, for: username)
@@ -5354,6 +5479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             viewer.installCredentials(username: username, password: enteredPassword)
             viewer.preferThousands = preferThousandsBox.state == .on
             viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
+            viewer.idleHibernateMinutes = idleHibernateBox.state == .on ? IdleHibernationPolicy.defaultIdleMinutes : 0
 #else
             let viewer = DesktopViewer(username: username)
 #endif

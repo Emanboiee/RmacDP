@@ -32,12 +32,15 @@ test('S1: no unauthenticated --relay-only entrypoint', () => {
     assert.doesNotMatch(main, /dispatchMain\(\)/);
 });
 
-test('S3: vault temp file is created 0600 before writing', () => {
+test('S3: vault temp file is created 0600 before writing and uses a Keychain master key', () => {
     const writer = between(main, 'private func writeSavedPasswords(', 'private func loadSavedPassword(');
     assert.doesNotMatch(writer, /data\.write\(to: url, options: \.atomic\)/);
     assert.match(writer, /O_WRONLY \| O_CREAT \| O_EXCL \| O_NOFOLLOW, 0o600/);
     assert.match(writer, /fsync\(descriptor\)/);
     assert.match(writer, /rename\(temporary\.path, url\.path\)/);
+    assert.match(writer, /masterKey: PasswordKeychain\.masterKey\(\)/);
+    assert.match(main, /SecItemAdd\(item as CFDictionary, nil\)/);
+    assert.match(main, /RMACDP-ENC-V2/);
 });
 
 test('S4/P2: password saves are debounced and flushed before connect', () => {

@@ -682,14 +682,18 @@ describe('pacing gate', () => {
         equal(UPDATE_TURN_MAX_UPDATES, 1);
     });
 
-    it('posts at most one MessageChannel resume per pending turn', () => {
+    it('posts at most one MessageChannel resume per pending turn and closes it on disconnect', () => {
         const src = extractMethod(RFB_SRC, '_scheduleMessageResume');
         const cancel = extractMethod(RFB_SRC, '_cancelMessageResume');
+        const dispose = extractMethod(RFB_SRC, '_disposeMessageResumeChannel');
         ok(/typeof MessageChannel !== 'undefined'/.test(src));
         ok(/if \(!this\._messageResumeChannelPending\)/.test(src));
         ok(/this\._messageResumeChannelPending = true/.test(src));
         ok(/this\._messageResumeChannelPending = false/.test(cancel));
         ok(/this\._messageResumeChannelPending = false;/.test(RFB_SRC));
+        ok(/port1\.close\(\)/.test(dispose) && /port2\.close\(\)/.test(dispose));
+        const disconnect = extractMethod(RFB_SRC, '_disconnect');
+        ok(/_disposeMessageResumeChannel\(\)/.test(disconnect));
     });
 });
 

@@ -130,6 +130,32 @@ rmacdp_save_signing_identity() {
     printf 'saved signing identity for future builds: %s\n' "$name" >&2
 }
 
+# rmacdp_sign_bundle IDENTITY BUNDLE ENTITLEMENTS
+#
+# Signs BUNDLE with the hardened runtime (and ENTITLEMENTS on the outer
+# bundle only). Nested executables and helper apps are signed first without
+# inheriting the viewer's entitlements, because `codesign --deep` applies
+# --options and --entitlements to nested code. Verification still runs
+# `codesign --verify --deep --strict`.
+rmacdp_sign_bundle() {
+    local identity=$1 bundle=$2 entitlements=${3:-} codesign_bin=${RMACDP_CODESIGN:-/usr/bin/codesign}
+    if [ -d "$bundle/Contents/Helpers" ]; then
+        local helper
+        while IFS= read -r helper; do
+            [ -n "$helper" ] || continue
+            "$codesign_bin" --force --options runtime --sign "$identity" "$helper" || return 1
+        done <<< "$(find "$bundle/Contents/Helpers" -maxdepth 1 -name '*.app' -type d)"
+    fi
+    if [ -f "$bundle/Contents/MacOS/node" ]; then
+        "$codesign_bin" --force --options runtime --sign "$identity" "$bundle/Contents/MacOS/node" || return 1
+    fi
+    if [ -n "$entitlements" ]; then
+        "$codesign_bin" --force --options runtime --entitlements "$entitlements" --sign "$identity" "$bundle"
+    else
+        "$codesign_bin" --force --options runtime --sign "$identity" "$bundle"
+    fi
+}
+
 # rmacdp_clear_signing_identity
 rmacdp_clear_signing_identity() {
     local config=$(rmacdp_signing_config_path)
