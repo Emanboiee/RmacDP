@@ -311,6 +311,19 @@ if [ "$mode" = 'agent' ]; then
 fi
 
 [ -f "$helper_source" ] && [ ! -L "$helper_source" ] || die "Missing or unsafe helper source: $helper_source"
+# Only install code from a bundle signed by Apple's ad-hoc or a real identity
+# and owned by root or the invoking user. A writable shared checkout must not
+# be able to plant a root helper behind the administrator prompt.
+helper_source_owner=$(stat -f '%u' "$helper_source" 2>/dev/null) || die "Cannot read the owner of $helper_source"
+if [ "$helper_source_owner" != 0 ] && [ "$helper_source_owner" != "$resolved_sudo_uid" ]; then
+    die "The helper source is owned by another account: $helper_source"
+fi
+case "$(stat -f '%Lp' "$helper_source" 2>/dev/null)" in
+    *[2367]*) die "The helper source is group/world writable: $helper_source" ;;
+esac
+rmacdp_bundle_root=$(cd "$repo_dir/../.." && pwd)
+/usr/bin/codesign --verify --deep --strict "$rmacdp_bundle_root" >/dev/null 2>&1 || \
+    die "The app bundle containing the helper source is not validly signed: $rmacdp_bundle_root"
 sh -n "$helper_source" || die "The helper source has a shell syntax error: $helper_source"
 command -v visudo >/dev/null 2>&1 || die 'visudo is missing; refusing to install an unvalidated sudoers rule.'
 [ -d /etc/sudoers.d ] || die '/etc/sudoers.d is missing; refusing to write a rule that cannot be read.'

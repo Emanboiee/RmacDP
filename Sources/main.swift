@@ -1317,23 +1317,18 @@ enum ForeignInputEvent: Equatable {
     case mouse(x: Int, y: Int, mask: Int)
     case key(keysym: UInt32, down: Bool)
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
+    /// Sorted-key JSON equivalents without Foundation dictionary/serialization
+    /// allocation on the CGEventTap hot path. All fields are integers or Bool.
 
     func jsonString() -> String? {
-        let dict: [String: Any]
         switch self {
         case .mouse(let x, let y, let mask):
-            dict = ["kind": "mouse", "x": x, "y": y, "mask": mask]
+            return "{\"kind\":\"mouse\",\"mask\":\(mask),\"x\":\(x),\"y\":\(y)}"
         case .key(let keysym, let down):
-            dict = ["kind": "key", "keysym": keysym, "down": down]
+            return "{\"down\":\(down ? "true" : "false"),\"keysym\":\(keysym),\"kind\":\"key\"}"
         case .scroll(let x, let y, let dx, let dy):
-            dict = ["kind": "scroll", "x": x, "y": y, "dx": dx, "dy": dy]
+            return "{\"dx\":\(dx),\"dy\":\(dy),\"kind\":\"scroll\",\"x\":\(x),\"y\":\(y)}"
         }
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: dict, options: [.sortedKeys]),
-              let text = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return text
     }
 }
 
@@ -1619,6 +1614,8 @@ struct ForeignInputTranslator {
 /// RmacDP's RFB connection into that account's remote desktop viewer. Because
 /// Apple's ScreensharingAgent injects RFB events with `kCGSessionEventTap`,
 /// forwarded events stay inside the remote session and never loop back.
+    /// Upper bound on waiting for CGEvent.tapCreate before returning to the UI.
+    private static let startTimeout: TimeInterval = 0.5
 final class ForeignInputShield {
     private let stateLock = NSLock()
     private var tap: CFMachPort?
@@ -1839,7 +1836,10 @@ final class ForeignInputShield {
         tapThread = thread
         stateLock.unlock()
         thread.start()
-        ready.wait()
+        // Bound the main-thread wait: a stalled CGEvent.tapCreate must never
+        // freeze the launcher. If the tap appears later, the thread still
+        // installs its run loop source; isActive below reports the result.
+        _ = ready.wait(timeout: .now() + Self.startTimeout)
 
         let started = isActive
         if !started {
@@ -2039,6 +2039,12 @@ final class ForeignInputShield {
             self.onForwardBatch?(uid, payload)
         }
     }
+    /// Cap pending JSON events per UID while the main queue is busy. Mouse
+    /// motion can arrive faster than WebKit can consume it; keeping the newest
+    /// events (and always reaching main for a drain) avoids unbounded heap
+    /// growth on the CGEventTap thread.
+    private static let maxPendingForeignEventsPerUID = 2048
+
 
     private func enqueueForeignEvent(type: CGEventType, event: CGEvent, uid: uid_t) {
         let shouldScheduleDrain: Bool
@@ -2046,7 +2052,12 @@ final class ForeignInputShield {
         let translated = translateLocked(type: type, event: event, uid: uid)
         let encoded = translated.compactMap { $0.jsonString() }
         if !encoded.isEmpty {
-            pendingByUID[uid, default: []].append(contentsOf: encoded)
+            var pending = pendingByUID[uid] ?? []
+            pending.append(contentsOf: encoded)
+            if pending.count > Self.maxPendingForeignEventsPerUID {
+                pending.removeFirst(pending.count - Self.maxPendingForeignEventsPerUID)
+            }
+            pendingByUID[uid] = pending
             if !drainScheduled {
                 drainScheduled = true
                 shouldScheduleDrain = true
@@ -5185,18 +5196,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             pendingDisplayConfiguration = requestedDisplays
             timing.mark(.account)
             connecting(userID, username, "Checking Screen Sharing…")
-            startProbe()
-            // The probe callbacks run on the main queue. Prepare one hidden
-            // viewer before yielding, without assigning credentials or loading a page.
+            // Prepare one hidden viewer before yielding, without assigning
+            // credentials or loading a page. Its relay --prepare handshake
+            // runs concurrently with the 5900 probe below.
             do {
                 preparingViewer = try DesktopViewer.prepare(username: username, relayPort: port.rawValue,
                                                             timing: timing)
             } catch {
-                let pending = probe
-                probe = nil
-                pending?.cancel()
                 endConnecting()
+                return
                 status.stringValue = error.localizedDescription
+            startProbe()
             }
         }
 #else
@@ -5207,22 +5217,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             let connection = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
             probe = connection
             updateConnectButton()
+            let probeQueue = DispatchQueue(label: "rmacdp.sharing-probe", qos: .utility)
             status.stringValue = "Checking Screen Sharing…"
             connection.stateUpdateHandler = { [weak self, weak connection] state in
                 guard let self, let connection else { return }
                 switch state {
                 case .ready:
                     connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { data, _, _, _ in
-                        self.finishProbe(connection, available: data?.starts(with: Data("RFB ".utf8)) == true,
-                                         username: username, userID: userID, port: port)
+                        DispatchQueue.main.async {
+                            self.finishProbe(connection, available: data?.starts(with: Data("RFB ".utf8)) == true,
+                                             username: username, userID: userID, port: port)
+                        }
                     }
                 case .failed:
-                    self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+                    DispatchQueue.main.async {
+                        self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+                    }
                 default:
                     break
                 }
             }
-            connection.start(queue: .main)
+            connection.start(queue: probeQueue)
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak connection] in
                 if let connection {
                     self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
