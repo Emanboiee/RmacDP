@@ -3434,11 +3434,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     // BEGIN password-vault
-    /// Encrypts saved account passwords at rest with AES-256-GCM. V2 envelopes
-    /// derive the per-write key via HKDF-SHA256 from a 32-byte master secret
-    /// held in the macOS Keychain (not readable from hardware UUID alone), plus
-    /// a random salt in the file header. V1 envelopes (hardware UUID + UID)
-    /// are still accepted for reading and migrate to V2 on the next write.
+    /// Encrypts saved account passwords at rest with AES-256-GCM using a
+    /// 32-byte master secret held in the macOS Keychain (not derivable from
+    /// hardware UUID alone), plus a random salt in the file header. V1
+    /// envelopes (hardware UUID + UID) are accepted for legacy reads only
+    /// and are migrated to V2 on the next successful write; writes never
+    /// downgrade to V1 when the Keychain is unavailable.
     enum PasswordVault {
         private static let magicV1 = Data("RMACDP-ENC-V1\n".utf8)
         private static let magicV2 = Data("RMACDP-ENC-V2\n".utf8)
@@ -3486,23 +3487,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
 
         static func seal(_ dict: [String: String], machineID: String = machineUUID(),
-                         uid: uid_t = getuid(), masterKey: Data? = nil) -> Data? {
-            guard masterKey?.count == 32 || (masterKey == nil && !machineID.isEmpty),
+                         uid: uid_t = getuid(), masterKey: Data?) -> Data? {
+            guard let masterKey, masterKey.count == 32,
                   let plaintext = try? JSONEncoder().encode(dict),
                   let salt = randomSalt() else { return nil }
-            let magic: Data
-            let key: SymmetricKey
-            if let masterKey, masterKey.count == 32 {
-                magic = magicV2
-                key = deriveKey(masterKey: masterKey, salt: salt)
-            } else {
-                magic = magicV1
-                key = deriveKey(machineID: machineID, uid: uid, salt: salt)
-            }
+            let key = deriveKey(masterKey: masterKey, salt: salt)
             guard let box = try? AES.GCM.seal(plaintext, using: key),
                   let combined = box.combined else { return nil }
             var out = Data()
-            out.append(magic)
+            out.append(magicV2)
             out.append(salt)
             out.append(combined)
             return out
@@ -3742,10 +3735,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private func writeSavedPasswords(_ dict: [String: String]) {
+        // Never silently downgrade to V1 (hardware UUID + UID) when the
+        // Keychain master key is unavailable. A Keychain denial would
+        // otherwise write every saved password under the old weak key.
+        guard let masterKey = PasswordKeychain.masterKey(), masterKey.count == 32 else {
+            status.stringValue = "Saved passwords were not written because the Keychain is unavailable."
+            return
+        }
         let url = Self.savedPasswordsURL
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard let data = PasswordVault.seal(dict, masterKey: PasswordKeychain.masterKey()) else { return }
+        guard let data = PasswordVault.seal(dict, masterKey: masterKey) else { return }
         // Create the temporary file with 0600 from the start. Data.write(.atomic)
         // uses the process umask (usually 0644), briefly exposing ciphertext to
         // other users before a separate chmod could run.
@@ -3805,6 +3805,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func deletePassword(for accountName: String) {
         let trimmed = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // Refuse to re-seal a V1 vault without a Keychain key: saving would
+        // otherwise silently keep the weak hardware-UUID encryption.
+        guard PasswordKeychain.masterKey() != nil else {
+            status.stringValue = "Saved passwords were not updated because the Keychain is unavailable."
+            return
+        }
         guard case .loaded(var dict) = readSavedPasswordsResult() else { return }
         dict.removeValue(forKey: trimmed)
         writeSavedPasswords(dict)

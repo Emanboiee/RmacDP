@@ -197,7 +197,7 @@ Harness().run()
     execFileSync('swift',['-'],{input,encoding:'utf8'});
 });
 
-test('password vault encrypts at rest, rejects wrong machine/uid/tampering, and migrates legacy plaintext', () => {
+test('password vault uses Keychain master key, migrates legacy, and never downgrades', () => {
     const vault = between(main, '// BEGIN password-vault', '// END password-vault');
     const input = `
 import Foundation
@@ -206,47 +206,47 @@ import IOKit
 import Security
 ${vault}
 let secret = ["macro": "s3cr3t-pass-!@#"]
-let sealed = PasswordVault.seal(secret, machineID: "MAC-UUID-A", uid: 501)!
+let master = Data((0..<32).map { UInt8($0 + 1) })
+let otherMaster = Data((0..<32).map { UInt8($0 + 33) })
+
+// No V1 writes are possible: a missing or short master key refuses to seal.
+precondition(PasswordVault.seal(secret, masterKey: nil) == nil)
+precondition(PasswordVault.seal(secret, masterKey: Data([1,2,3])) == nil)
+let sealed = PasswordVault.seal(secret, masterKey: master)!
 let text = String(decoding: sealed, as: UTF8.self)
+precondition(text.hasPrefix("RMACDP-ENC-V2\\n"))
 precondition(!text.contains("s3cr3t-pass-!@#"), "plaintext leaked into ciphertext")
 precondition(!text.contains("macro"), "account name leaked into ciphertext")
 
-let opened = PasswordVault.open(sealed, machineID: "MAC-UUID-A", uid: 501)!
+let opened = PasswordVault.open(sealed, masterKey: master)!
 precondition(opened.passwords == secret && !opened.migrated)
 
-// Wrong machine or wrong user cannot decrypt.
-precondition(PasswordVault.open(sealed, machineID: "MAC-UUID-B", uid: 501) == nil)
-precondition(PasswordVault.open(sealed, machineID: "MAC-UUID-A", uid: 502) == nil)
+// Wrong master key or no master key cannot decrypt a V2 envelope.
+precondition(PasswordVault.open(sealed, masterKey: otherMaster) == nil)
+precondition(PasswordVault.open(sealed, masterKey: nil) == nil)
 
 // Tampering fails authentication tag.
 var tampered = sealed
 tampered[tampered.count - 1] ^= 0xff
-precondition(PasswordVault.open(tampered, machineID: "MAC-UUID-A", uid: 501) == nil)
+precondition(PasswordVault.open(tampered, masterKey: master) == nil)
 
 // Legacy plaintext JSON still opens and flags migration.
 let legacy = try! JSONEncoder().encode(secret)
-let migrated = PasswordVault.open(legacy, machineID: "MAC-UUID-A", uid: 501)!
+let migrated = PasswordVault.open(legacy, masterKey: master)!
 precondition(migrated.passwords == secret && migrated.migrated)
 
-// A failed hardware UUID lookup must never seal with an empty machine ID or
-// reopen a sealed vault using one.
-precondition(PasswordVault.seal(secret, machineID: "", uid: 501) == nil)
-precondition(PasswordVault.open(sealed, machineID: "", uid: 501) == nil)
-
-// V2 Keychain master-key envelopes never open with the hardware-UUID key.
-let master = Data((0..<32).map { UInt8($0 + 1) })
-let otherMaster = Data((0..<32).map { UInt8($0 + 33) })
-let v2 = PasswordVault.seal(secret, masterKey: master)!
-precondition(String(decoding: v2, as: UTF8.self).hasPrefix("RMACDP-ENC-V2\\n"))
-let v2Opened = PasswordVault.open(v2, machineID: "MAC-UUID-B", uid: 502, masterKey: master)!
-precondition(v2Opened.passwords == secret && !v2Opened.migrated)
-precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501) == nil)
-precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501, masterKey: otherMaster) == nil)
-precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501, masterKey: Data([1,2,3])) == nil)
-
-// V1 ciphertext flags migration when the Keychain master key is available.
-let v1Migrated = PasswordVault.open(sealed, machineID: "MAC-UUID-A", uid: 501, masterKey: master)!
-precondition(v1Migrated.passwords == secret && v1Migrated.migrated)
+// V1 ciphertext (from an older build) still opens and flags migration when
+// the Keychain master key is available, but cannot be sealed again without it.
+// Build an authentic V1 envelope the same way older RmacDP builds did.
+let v1Salt = Data((0..<32).map { UInt8($0 + 7) })
+let v1IKM = SymmetricKey(data: Data("MAC-UUID-A:501:rmacdp".utf8))
+let v1Key = HKDF<SHA256>.deriveKey(inputKeyMaterial: v1IKM, salt: v1Salt,
+                                   info: Data("local.rmacdp.password-store.v1".utf8), outputByteCount: 32)
+let v1Box = try! AES.GCM.seal(try! JSONEncoder().encode(secret), using: v1Key)
+let v1 = Data("RMACDP-ENC-V1\n".utf8) + v1Salt + v1Box.combined!
+let v1Opened = PasswordVault.open(v1, machineID: "MAC-UUID-A", uid: 501, masterKey: master)!
+precondition(v1Opened.passwords == secret && v1Opened.migrated)
+precondition(PasswordVault.open(v1, machineID: "MAC-UUID-B", uid: 501, masterKey: master) == nil)
 `;
     execFileSync('swift', ['-'], { input, encoding: 'utf8' });
 });

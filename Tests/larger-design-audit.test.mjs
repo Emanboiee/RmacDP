@@ -61,7 +61,9 @@ test('S3: V2 vault seals with a Keychain master key and auto-migrates V1 and pla
     assert.match(reader, /if result\.migrated \{\s*writeSavedPasswords\(result\.passwords\)/);
 
     const writer = between(main, 'private func writeSavedPasswords(_ dict:', 'private func loadSavedPassword(');
-    assert.match(writer, /PasswordVault\.seal\(dict, masterKey: PasswordKeychain\.masterKey\(\)\)/);
+    assert.match(writer, /guard let masterKey = PasswordKeychain\.masterKey\(\), masterKey\.count == 32 else/);
+    assert.match(writer, /PasswordVault\.seal\(dict, masterKey: masterKey\)/);
+    assert.doesNotMatch(writer, /magicV1|deriveKey\(machineID/);
 });
 
 test('R3: idle hibernation policy and viewer wiring', () => {
@@ -73,6 +75,7 @@ test('R3: idle hibernation policy and viewer wiring', () => {
     assert.match(viewer, /var idleHibernateMinutes: Int \{[\s\S]*?IdleHibernationPolicy\.normalizedIdleMinutes\(newValue\)/);
     assert.match(viewer, /func windowDidMiniaturize\(/);
     assert.match(viewer, /func windowDidDeminiaturize\(/);
+    assert.match(viewer, /self\.autoHibernated = wantPaused && autoHibernate/);
     assert.match(viewer, /autoHibernated = false\s*wakeFromHibernation\(\)/);
 
     // Macro forwarding never counts as human activity, so it never blocks or
@@ -234,9 +237,11 @@ assert(!IdleHibernationPolicy.shouldHibernateIdle(
 
 // Auto-hibernation wakes on focus; manual Pause never wakes on focus alone.
 assert(IdleHibernationPolicy.shouldWakeOnWindowFocus(
-    manualVideoPaused: false, webViewHibernated: true, autoHibernated: true, stopped: false))
+    webViewHibernated: true, autoHibernated: true, stopped: false))
 assert(!IdleHibernationPolicy.shouldWakeOnWindowFocus(
-    manualVideoPaused: true, webViewHibernated: true, autoHibernated: false, stopped: false))
+    webViewHibernated: true, autoHibernated: false, stopped: false))
+assert(!IdleHibernationPolicy.shouldWakeOnWindowFocus(
+    webViewHibernated: true, autoHibernated: true, stopped: true))
 
 // Latency priority: active/recent stays on, idle unfocused drops it.
 assert(IdleHibernationPolicy.shouldHoldLatencyActivity(

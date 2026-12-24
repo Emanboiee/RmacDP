@@ -38,7 +38,7 @@ test('S3: vault temp file is created 0600 before writing and uses a Keychain mas
     assert.match(writer, /O_WRONLY \| O_CREAT \| O_EXCL \| O_NOFOLLOW, 0o600/);
     assert.match(writer, /fsync\(descriptor\)/);
     assert.match(writer, /rename\(temporary\.path, url\.path\)/);
-    assert.match(writer, /masterKey: PasswordKeychain\.masterKey\(\)/);
+    assert.match(writer, /guard let masterKey = PasswordKeychain\.masterKey\(\)/);
     assert.match(main, /SecItemAdd\(item as CFDictionary, nil\)/);
     assert.match(main, /RMACDP-ENC-V2/);
 });

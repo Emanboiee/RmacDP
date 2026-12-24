@@ -355,10 +355,11 @@ enum IdleHibernationPolicy {
     }
 
     /// True when the user clicked back into or un-minimized an idle-hibernated
-    /// window. Manual pauses stay manual until Resume Video is clicked.
-    static func shouldWakeOnWindowFocus(manualVideoPaused: Bool, webViewHibernated: Bool,
+    /// window. Auto-hibernation sets `autoHibernated` as soon as it enters;
+    /// resume on focus depends on that flag, not on the page-pause flag.
+    static func shouldWakeOnWindowFocus(webViewHibernated: Bool,
                                         autoHibernated: Bool, stopped: Bool) -> Bool {
-        webViewHibernated && autoHibernated && !manualVideoPaused && !stopped
+        webViewHibernated && autoHibernated && !stopped
     }
 
     /// Whether to hold `.latencyCritical` power/CPU priority. Dropped while
@@ -1801,7 +1802,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 #if RMACDP_EXPERIMENTAL
         noteHumanActivity()
         if IdleHibernationPolicy.shouldWakeOnWindowFocus(
-            manualVideoPaused: manualVideoPaused, webViewHibernated: webViewHibernated,
+            webViewHibernated: webViewHibernated,
             autoHibernated: autoHibernated, stopped: stopped) {
             autoHibernated = false
             wakeFromHibernation()
@@ -1830,7 +1831,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         miniaturizedSince = nil
         noteHumanActivity()
         if IdleHibernationPolicy.shouldWakeOnWindowFocus(
-            manualVideoPaused: manualVideoPaused, webViewHibernated: webViewHibernated,
+            webViewHibernated: webViewHibernated,
             autoHibernated: autoHibernated, stopped: stopped) {
             autoHibernated = false
             wakeFromHibernation()
@@ -2028,16 +2029,21 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             case .rejected:
                 // Disconnected, stopped, or the page refused: never show
                 // Resume for a pause that is not in effect.
+                self.autoHibernated = false
                 self.resetManualVideoPause()
             case .paused, .resumed:
                 self.manualVideoPaused = wantPaused
-                if wantPaused { self.autoHibernated = autoHibernate }
+                self.autoHibernated = wantPaused && autoHibernate
+                if self.autoHibernated {
+                    self.noteHumanActivity()
+                }
                 self.webView?.evaluateJavaScript(
                     "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(\(flag));",
                     completionHandler: nil
                 )
                 if wantPaused {
-                    self.hibernateWebViewIfPossible(generation: generation)
+                    self.hibernateWebViewIfPossible(generation: generation,
+                                                     autoHibernate: autoHibernate)
                 } else {
                     if self.connectionUp && !self.frameSeen { self.armFirstFrameDeadline() }
                     self.dualCheckpoint()
@@ -2152,9 +2158,15 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         return req
     }
 
-    private func hibernateWebViewIfPossible(generation: Int) {
+    private func hibernateWebViewIfPossible(generation: Int, autoHibernate: Bool = false) {
         guard !stopped, connectionUp, manualVideoPaused, !webViewHibernated,
-              let webView, relayHTTPPort != nil, relay.token != nil else { return }
+              let webView, relayHTTPPort != nil, relay.token != nil else {
+            if autoHibernate {
+                autoHibernated = false
+                setVideoPaused(false, autoHibernate: false)
+            }
+            return
+        }
         webView.evaluateJavaScript(
             "window.__rmacdpExportHibernateState && window.__rmacdpExportHibernateState();"
         ) { [weak self] result, _ in
@@ -2162,14 +2174,29 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                   !self.stopped, self.connectionUp, self.manualVideoPaused, !self.webViewHibernated,
                   let json = result as? String, !json.isEmpty,
                   let body = json.data(using: .utf8),
-                  let req = self.relayControlRequest(path: "/__rmacdp/hibernate", body: body) else { return }
+                  let req = self.relayControlRequest(path: "/__rmacdp/hibernate", body: body) else {
+                if autoHibernate {
+                    self?.autoHibernated = false
+                    self?.setVideoPaused(false, autoHibernate: false)
+                }
+                return
+            }
             self.relaySession.dataTask(with: req) { [weak self] _, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async {
                     guard let self, error == nil, status == 200,
                           self.pauseToggleGeneration == generation,
                           !self.stopped, self.connectionUp, self.manualVideoPaused,
-                          !self.webViewHibernated else { return }
+                          !self.webViewHibernated else {
+                        if autoHibernate {
+                            self.autoHibernated = false
+                            self.setVideoPaused(false, autoHibernate: false)
+                        }
+                        return
+                    }
+                    // Reset the human-idle clock before hibernating so focus
+                    // does not immediately count as idle again on wake.
+                    self.noteHumanActivity()
                     self.enterWebViewHibernation()
                 }
             }.resume()
