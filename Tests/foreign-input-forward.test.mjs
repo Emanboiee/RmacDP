@@ -619,7 +619,9 @@ test('source wiring connects ForeignInputShield -> DesktopViewer -> ard.html -> 
     assert.doesNotMatch(viewerSource, /quitFrontmostBatch|didSendLogoutShortcut/);
     assert.match(viewerSource, /LogoutDelivery\.payload/);
     assert.match(viewerSource, /func windowShouldClose\(_ sender: NSWindow\) -> Bool/);
-    assert.match(viewerSource, /func toggleManualVideoPause\(\)/);
+    assert.match(viewerSource, /func beginIdleHibernation\(\)/);
+    assert.match(viewerSource, /func wakeFromHibernation\(\)/);
+    assert.match(ardHtmlSource, /window\.__rmacdpExportHibernateState\s*=/);
     assert.match(viewerSource, /method_getTypeEncoding/);
     assert.match(viewerSource, /onRequestClose/);
     assert.match(ardPatchSource, /_ardForeignKeys/);

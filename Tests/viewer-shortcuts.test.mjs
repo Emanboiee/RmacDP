@@ -165,7 +165,7 @@ test('activation restores focus and direct AppKit events use the same shortcut h
     assert.match(main,/func applicationDidBecomeActive[^]*?setFocusedViewerUID\(desktopViewers\.first/);
     assert.match(main,/addLocalMonitorForEvents[^]*?event\.window === keyWindow[^]*?handleFocusedViewerShortcut/);
     assert.doesNotMatch(main,/addLocalMonitorForEvents\(matching: \[[^\]]*\.systemDefined/);
-    assert.match(viewer,/NSApp\.isActive && window\.isKeyWindow && connectionUp && !manualVideoPaused && !stopped/);
+    assert.match(viewer,/NSApp\.isActive && window\.isKeyWindow && connectionUp && !webViewHibernated && !stopped/);
     assert.doesNotMatch(main,/systemDefinedEventType|handleBrightnessMediaKey/);
     assert.match(main,/private var forwardedKeyPresses:/);
 });

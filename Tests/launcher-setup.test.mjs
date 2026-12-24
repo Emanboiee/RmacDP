@@ -151,7 +151,8 @@ print("ok")
 test('F1/F2 are keyboard-only and the viewer keeps the other titlebar actions', () => {
     assert.doesNotMatch(viewer, /sendFunctionKey|functionKeys|labels: \["F1", "F2"\]/);
     assert.match(viewer, /#selector\(disconnectFromTitlebar/);
-    assert.match(viewer, /#selector\(toggleManualVideoPause/);
+    assert.doesNotMatch(viewer, /toggleManualVideoPause/);
+    assert.match(viewer, /#selector\(wakeFromOverlay/);
     assert.match(viewer, /#selector\(pasteClipboardToRemote/);
 });
 

@@ -7,7 +7,7 @@
 // combination, and a WebKit introspection harness proves every selector the
 // code would call still exists with an encoding the parser accepts. Source
 // wiring checks cover the experimental gate, the macOS 14 availability guard,
-// the init/stop lifecycle, and the untouched Pause Video and input forwarding
+// the init/stop lifecycle, and the automatic hibernation and input forwarding
 // paths.
 //
 // No WKWebView is created, no page loads, no app is built, and no window is
@@ -20,7 +20,7 @@
 //     the pre-macOS-14 fallback, and neither path degrades to a crash;
 //   * the mitigation is applied to the configuration before WKWebView reads
 //     it, and adds no timer, activity, observer, or visibility spoof;
-//   * Pause Video and foreground input forwarding keep their existing gates;
+//   * automatic hibernation and foreground input forwarding keep their gates;
 //   * the existing latency activity is still begun once and ended in stop().
 
 import test, { before, after } from 'node:test';
@@ -286,35 +286,35 @@ test('no additional wakeup activity is introduced', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Manual Pause Video and foreground input forwarding are preserved
+// Automatic low-RAM hibernation and foreground input forwarding are preserved
 
-test('Pause Video keeps its own path and generation guard', () => {
-    const toggle = between(viewerSource, '@objc private func toggleManualVideoPause',
-                           '/// Invokes a private single-BOOL WebKit setter');
-    assert.match(toggle, /__rmacdpSetVideoPaused/);
-    assert.match(toggle, /PauseVideoTitlebar\.proofsComplete\(/);
-    assert.match(toggle, /pauseToggleGeneration \+= 1/);
-    assert.match(toggle, /PauseVideoTitlebar\.confirmation\(/);
+test('automatic hibernation keeps its own path and generation guard', () => {
+    const begin = between(viewerSource, 'private func beginIdleHibernation() {',
+                          'private func hibernateWebViewIfPossible');
+    assert.match(begin, /__rmacdpSetVideoPaused/);
+    assert.match(begin, /IdleHibernationPolicy\.shouldHibernateIdle\(/);
+    assert.match(begin, /hibernationGeneration \+= 1/);
+    assert.match(begin, /idleHibernationInFlight = true/);
+    assert.match(begin, /autoHibernated = true/);
     for (const pauseToken of ['__rmacdpSetVideoPaused', 'manualVideoPaused',
-                              'pauseToggleGeneration', 'PauseVideoTitlebar']) {
+                              'hibernationGeneration', 'PauseVideoTitlebar']) {
         assert.ok(!policyBlock.includes(pauseToken),
                   `the suspension policy must not touch ${pauseToken}`);
     }
 });
 
-test('Pause/Resume Video changes only the local viewOnly gate', () => {
-    const toggle = between(viewerSource, '@objc private func toggleManualVideoPause',
-                           '/// Invokes a private single-BOOL WebKit setter');
-    const confirmed = toggle.indexOf('PauseVideoTitlebar.confirmation(');
-    const local = toggle.indexOf('__rmacdpSetLocalViewOnly');
-    assert.notEqual(local, -1, 'the confirmed pause must toggle the local viewOnly gate');
-    assert.ok(confirmed !== -1 && local > confirmed,
-              'viewOnly may only change after the page confirms the pause');
-    assert.match(toggle, /window\.__rmacdpSetLocalViewOnly && window\.__rmacdpSetLocalViewOnly/);
-    assert.match(toggle, /let flag = wantPaused \? "true" : "false"/);
-    assert.doesNotMatch(toggle, /noVNC_setting_shared/);
-    assert.doesNotMatch(toggle, /dispatchEvent/);
-    assert.doesNotMatch(toggle, /ardSetMode/);
+test('hibernation entry changes only the local viewOnly gate', () => {
+    const begin = between(viewerSource, 'private func beginIdleHibernation() {',
+                          'private func hibernateWebViewIfPossible');
+    const paused = begin.indexOf('__rmacdpSetVideoPaused');
+    const local = begin.indexOf('__rmacdpSetLocalViewOnly');
+    assert.notEqual(local, -1, 'hibernation must lock the local viewOnly gate');
+    assert.ok(paused !== -1 && local > paused,
+              'viewOnly may only change after the page confirms the video pause');
+    assert.match(begin, /window\.__rmacdpSetLocalViewOnly && window\.__rmacdpSetLocalViewOnly/);
+    assert.doesNotMatch(begin, /noVNC_setting_shared/);
+    assert.doesNotMatch(begin, /dispatchEvent/);
+    assert.doesNotMatch(begin, /ardSetMode/);
 });
 
 test('the page pause lock owns viewOnly across control-mode changes', () => {
@@ -364,10 +364,10 @@ test('foreground input forwarding is untouched and still connection-gated', () =
 // ---------------------------------------------------------------------------
 // Lifecycle
 
-test('stop() still releases the existing activity and resets the pause claim', () => {
+test('stop() still releases the existing activity and resets the hibernation claim', () => {
     const stop = between(viewerSource, 'func stop() {', 'func windowShouldClose');
     assert.match(stop, /endActivity\(latencyActivity\)/);
-    assert.match(stop, /resetManualVideoPause\(\)/);
+    assert.match(stop, /resetIdleHibernationAttempt\(\)/);
     assert.doesNotMatch(stop, /SuspensionMitigation|inactiveSchedulingPolicy/,
                         'configuration-time mitigation has no runtime resource to release');
 });

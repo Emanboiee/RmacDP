@@ -189,8 +189,8 @@ RFB.prototype._negotiateProtocolVersion = function () {
             // A display change the server has not confirmed yet. Set while
             // the switch guard is armed, null otherwise.
             this._ardDisplaySwitch = null;
-            // Pause Video owns the local viewOnly gate while this is set:
-            // control-mode changes must not re-open input behind the pause.
+            // Low-RAM hibernation owns the local viewOnly gate while this is
+            // set: control-mode changes must not re-open input behind it.
             this._ardPauseViewOnly = this._ardPauseViewOnly ?? false;
             this._ardDisplaySwitchTimeoutMs =
                 this._ardDisplaySwitchTimeoutMs ?? ardDisplaySwitchTimeoutMs;
@@ -1513,8 +1513,9 @@ RFB.prototype.ardSetUpdatesPaused = function (paused) {
     Log.Info("ARD: Resumed AutoFBUpdate after viewer became visible");
 };
 
-// User-controlled Pause/Resume Video toggle for embedded Standard ARD sessions:
-// stops server-pushed framebuffer updates while keeping RFB input forwarding active.
+// Low-RAM hibernation page-video pause hook for embedded Standard ARD sessions:
+// stops server-pushed framebuffer updates before hibernating WebKit while
+// keeping RFB input forwarding active.
 RFB.prototype.ardSetManualVideoPaused = function (paused) {
     const wantPaused = !!paused;
     if (!this._rfbAppleARD || !this._ardEmbeddedViewer || this._ardHp != null) {
@@ -1530,7 +1531,7 @@ RFB.prototype.ardSetManualVideoPaused = function (paused) {
         if (!this._ardUpdatesPaused && !this._ardBackpressurePaused) {
             RFB.messages.ardAutoFBUpdate(this._sock, 0, 0, 0, 0, 0);
         }
-        Log.Info("ARD: Paused AutoFBUpdate (manual Pause Video)");
+        Log.Info("ARD: Paused AutoFBUpdate for low-RAM hibernation");
         return true;
     }
     if (!this._ardManualVideoPaused) return true;
@@ -1540,13 +1541,13 @@ RFB.prototype.ardSetManualVideoPaused = function (paused) {
         RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
         RFB.messages.ardAutoFBUpdate(this._sock, 1, 0, 0, this._fbWidth, this._fbHeight);
     }
-    Log.Info("ARD: Resumed AutoFBUpdate (manual Resume Video)");
+    Log.Info("ARD: Resumed AutoFBUpdate after low-RAM hibernation");
     return true;
 };
 
 // Export the minimal live RFB transport/encryption state so the localhost
 // relay can keep forwarding ForeignInputShield events while WKWebView is
-// hibernated during Pause Video.
+// hibernated for low-RAM mode.
 RFB.prototype.ardExportHibernateState = function () {
     if (!this._rfbAppleARD || !this._ardEmbeddedViewer || this._ardHp != null) {
         return null;
@@ -1722,8 +1723,8 @@ Object.defineProperty(RFB.prototype, 'ardControlMode', {
             return;
         }
         this._ardControlMode = mode;
-        // Pause Video owns viewOnly until it is released; a mode change must
-        // not re-open local input behind the pause.
+        // Low-RAM hibernation owns viewOnly until it is released; a mode
+        // change must not re-open local input behind it.
         if (!this._ardPauseViewOnly) {
             this._viewOnly = (mode === 0);
         }
