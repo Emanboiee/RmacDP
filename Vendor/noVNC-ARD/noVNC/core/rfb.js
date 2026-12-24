@@ -1152,6 +1152,7 @@ export default class RFB extends EventTargetMixin {
 
     _disposeMessageResumeChannel() {
         this._cancelMessageResume();
+        this._messageResumeChannelPending = false;
         if (this._messageResumeChannel !== null) {
             this._messageResumeChannel.port1.onmessage = null;
             try { this._messageResumeChannel.port1.close(); } catch (e) {}
