@@ -237,7 +237,7 @@ precondition(PasswordVault.open(sealed, machineID: "", uid: 501) == nil)
 let master = Data((0..<32).map { UInt8($0 + 1) })
 let otherMaster = Data((0..<32).map { UInt8($0 + 33) })
 let v2 = PasswordVault.seal(secret, masterKey: master)!
-precondition(String(decoding: v2, as: UTF8.self).hasPrefix("RMACDP-ENC-V2\n"))
+precondition(String(decoding: v2, as: UTF8.self).hasPrefix("RMACDP-ENC-V2\\n"))
 let v2Opened = PasswordVault.open(v2, machineID: "MAC-UUID-B", uid: 502, masterKey: master)!
 precondition(v2Opened.passwords == secret && !v2Opened.migrated)
 precondition(PasswordVault.open(v2, machineID: "MAC-UUID-A", uid: 501) == nil)

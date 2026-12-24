@@ -3519,7 +3519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             let isV2: Bool
             let needsMigration: Bool
             if data.starts(with: magicV2) {
-                guard let validMaster else { return nil }
+                guard validMaster != nil else { return nil }
                 body = Data(data.dropFirst(magicV2.count))
                 isV2 = true
                 needsMigration = false
