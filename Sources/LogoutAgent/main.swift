@@ -676,7 +676,7 @@ if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
 agent.refreshReadiness(force: true)
 
 // Wake immediately (<5 ms) when rmacdp-logout writes a request file, instead
-// of waiting up to 500 ms for the fallback poll timer.
+// of waiting up to 2 s for the fallback poll timer.
 var requestDirWatcher: DispatchSourceFileSystemObject?
 let requestDirFD = open("/Library/Application Support/RmacDP", O_EVTONLY)
 if requestDirFD >= 0 {

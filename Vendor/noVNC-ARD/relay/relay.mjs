@@ -145,14 +145,16 @@ class FrameReader {
             const rest = buf.subarray(used);
             this.chunks = rest.length ? [rest] : [];
             this.have = rest.length;
+        }
         const unparsed = this.have;
         // A valid masked frame can be headerLength (up to 14) + maxMessage.
+        // Checked outside the parse loop so it also bounds a frame that is
+        // still streaming in (have < need) before its header can be read.
         if (unparsed > this.maxMessage + 14) {
             this._fail(1009, 'Message too big');
         } else if (this.chunks.length > 64) {
-            // Bound per-chunk bookkeeping before the frame header can be read.
+            // Bound per-chunk bookkeeping while a large frame is still arriving.
             this.chunks = [Buffer.concat(this.chunks, unparsed)];
-        }
         }
     }
 

@@ -4838,25 +4838,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         // add main-thread jitter to input-tap draining. The guard only needs
         // two consecutive not-active readings, so 0.5 s keeps the same
         // ~1 s safety bound while halving wakeups.
+        //
+        // Only the pure CoreGraphics queries run on the timer queue. The guard
+        // structs and `hasDualViewer` are AppDelegate state owned by the main
+        // thread, so every read and mutation of them is hopped back to main.
         let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "rmacdp.display-monitor", qos: .utility))
         source.schedule(deadline: .now() + 0.5, repeating: 0.5)
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let state = self.currentBuiltInDisplayState()
             let offConsole = self.isOffConsole
-            let action = self.builtInDisplayGuard.observe(state, isOffConsole: offConsole)
-#if RMACDP_EXPERIMENTAL
-            let dualAction = self.dualDisplayFailureGuard.observe(
-                state, isOffConsole: offConsole, hasDualViewer: self.hasDualViewer)
-#endif
-#if RMACDP_EXPERIMENTAL
-            let shouldDisconnect = action == .disconnect || dualAction != .none
-#else
-            let shouldDisconnect = action == .disconnect
-#endif
-            guard shouldDisconnect else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                let action = self.builtInDisplayGuard.observe(state, isOffConsole: offConsole)
+#if RMACDP_EXPERIMENTAL
+                let dualAction = self.dualDisplayFailureGuard.observe(
+                    state, isOffConsole: offConsole, hasDualViewer: self.hasDualViewer)
+                let shouldDisconnect = action == .disconnect || dualAction != .none
+#else
+                let shouldDisconnect = action == .disconnect
+#endif
+                guard shouldDisconnect else { return }
                 if action == .disconnect {
                     // A safety disconnect keeps every account signed in.
                     self.disconnectViewers(loggingOut: false)
@@ -4935,7 +4937,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         Self.runReadOnlyCommand(path, arguments)
     }
 
-
     nonisolated private static func runReadOnlyCommand(_ path: String,
                                  _ arguments: [String]) -> (status: Int32, output: String)? {
         let process = Process()
@@ -4957,11 +4958,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             if chunk.isEmpty { break }
             data.append(chunk)
         }
-        if data.count > Self.maxReadOnlyOutputBytes {
+        let exceeded = data.count > Self.maxReadOnlyOutputBytes
+        if exceeded {
             data = data.prefix(Self.maxReadOnlyOutputBytes)
+            // Close the read end first: a child blocked writing into a full
+            // pipe gets EPIPE/EOF instead of ignoring SIGTERM forever.
+            try? handle.close()
             process.terminate()
         }
+        if exceeded {
+            // Bound the wait: a child that ignores SIGTERM must not block the
+            // caller, so give it a short grace period and then kill it.
+            let deadline = Date().addingTimeInterval(2)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
         process.waitUntilExit()
+        if !exceeded { try? handle.close() }
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
