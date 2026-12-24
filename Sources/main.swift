@@ -3720,9 +3720,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
 #endif
         updateConnectButton()
+#if RMACDP_EXPERIMENTAL
         if let pending = pendingPasswordSave, username != pending.account {
             flushPendingPasswordSave()
         }
+#endif
 #if RMACDP_EXPERIMENTAL
         loadSavedPassword(for: username)
         refreshLogoutSetup()
@@ -3732,8 +3734,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     func comboBoxSelectionDidChange(_ notification: Notification) {
         DispatchQueue.main.async {
             self.updateConnectButton()
-            self.flushPendingPasswordSave()
 #if RMACDP_EXPERIMENTAL
+            self.flushPendingPasswordSave()
             self.loadSavedPassword(for: self.username)
             self.refreshLogoutSetup()
             self.prewarmAccountCheckIfNeeded(force: true)
@@ -3950,7 +3952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let pendingProbe = probe
         probe = nil
         pendingProbe?.cancel()
-        consoleDisplayMonitor?.invalidate()
+        consoleDisplayMonitor?.cancel()
         consoleDisplayMonitor = nil
         builtInDisplayGuard = BuiltInDisplayGuard()
         openingViewer = false
@@ -4048,7 +4050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
 #endif
         if desktopViewers.isEmpty {
-            consoleDisplayMonitor?.invalidate()
+            consoleDisplayMonitor?.cancel()
             consoleDisplayMonitor = nil
             builtInDisplayGuard = BuiltInDisplayGuard()
         }
@@ -4176,10 +4178,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// Runs `who`, `launchctl print gui/<uid>`, and `ps` concurrently.
     nonisolated private func collectLiveSessionCommands(
         userID: uid_t, includePID: Bool
+    ) async -> (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?) {
         if let cached = liveSessionCommandCache.get(userID: userID, includePID: includePID) {
             return cached
         }
-    ) async -> (who: ReadOnlyCommandResult?, domain: ReadOnlyCommandResult?, processTable: ReadOnlyCommandResult?) {
         let fmt = includePID ? "uid=,pid=,comm=" : "uid=,comm="
         async let who = Task.detached(priority: .userInitiated) {
             Self.runReadOnlyCommand("/usr/bin/who", [])
@@ -4847,11 +4849,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             let dualAction = self.dualDisplayFailureGuard.observe(
                 state, isOffConsole: offConsole, hasDualViewer: self.hasDualViewer)
 #endif
-            guard action == .disconnect
 #if RMACDP_EXPERIMENTAL
-                  || dualAction != .none
+            let shouldDisconnect = action == .disconnect || dualAction != .none
+#else
+            let shouldDisconnect = action == .disconnect
 #endif
-            else { return }
+            guard shouldDisconnect else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if action == .disconnect {
@@ -4863,8 +4866,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 }
 #if RMACDP_EXPERIMENTAL
                 self.handleDualDisplayGuard(dualAction)
-            }
 #endif
+            }
         }
         consoleDisplayMonitor = source
         source.resume()
@@ -4920,16 +4923,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
 #if RMACDP_EXPERIMENTAL
+    /// Upper bound on diagnostic command output (1 MiB). These are read-only
+    /// evidence commands; an unbounded `launchctl print` or `log show` can
+    /// otherwise allocate multi-megabyte Swift strings on every poll.
+    nonisolated private static let maxReadOnlyOutputBytes = 1024 * 1024
+
     /// Runs a read-only diagnostic command and returns its combined output.
     /// Nothing here changes a setting or a session.
     nonisolated private func readOnlyCommand(_ path: String,
                                  _ arguments: [String]) -> (status: Int32, output: String)? {
         Self.runReadOnlyCommand(path, arguments)
     }
-    /// Upper bound on diagnostic command output (1 MiB). These are read-only
-    /// evidence commands; an unbounded `launchctl print` or `log show` can
-    /// otherwise allocate multi-megabyte Swift strings on every poll.
-    nonisolated private static let maxReadOnlyOutputBytes = 1024 * 1024
 
 
     nonisolated private static func runReadOnlyCommand(_ path: String,

@@ -694,9 +694,11 @@ test('skip log scans only on decisive live session evidence, recheck after exit'
 
 test('the production guard reads every independent evidence source', () => {
     const problem = functionSlice(mainSource, 'private func fixedResolutionProblem');
-    assert.match(problem, /\/usr\/bin\/who/);
-    assert.match(problem, /\/bin\/launchctl/);
-    assert.match(problem, /\/bin\/ps/);
+    const collect = functionSlice(mainSource, 'nonisolated private func collectLiveSessionCommands');
+    assert.match(problem, /await collectLiveSessionCommands\(userID: userID, includePID: false\)/);
+    assert.match(collect, /\/usr\/bin\/who/);
+    assert.match(collect, /\/bin\/launchctl/);
+    assert.match(collect, /\/bin\/ps/);
     assert.match(problem, /consoleSessionEntries\(\)/);
     assert.match(problem, /consoleDeviceOwnerUID\(\)/);
     assert.match(problem, /whoStatus: who\?\.status/);
@@ -721,7 +723,7 @@ test('the console evidence is read without changing anything', () => {
     assert.match(owner, /\/dev\/console/);
     assert.match(owner, /stat\(/);
 
-    const command = functionSlice(mainSource, 'private func readOnlyCommand');
+    const command = functionSlice(mainSource, 'nonisolated private static func runReadOnlyCommand');
     assert.match(command, /process\.run\(\)/);
     assert.doesNotMatch(command, /launchctl|bootout/);
 });
