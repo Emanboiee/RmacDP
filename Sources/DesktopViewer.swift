@@ -2188,7 +2188,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                           self.pauseToggleGeneration == generation,
                           !self.stopped, self.connectionUp, self.manualVideoPaused,
                           !self.webViewHibernated else {
-                        if autoHibernate {
+                        if autoHibernate, let self {
                             self.autoHibernated = false
                             self.setVideoPaused(false, autoHibernate: false)
                         }

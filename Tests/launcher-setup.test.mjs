@@ -243,7 +243,7 @@ let v1IKM = SymmetricKey(data: Data("MAC-UUID-A:501:rmacdp".utf8))
 let v1Key = HKDF<SHA256>.deriveKey(inputKeyMaterial: v1IKM, salt: v1Salt,
                                    info: Data("local.rmacdp.password-store.v1".utf8), outputByteCount: 32)
 let v1Box = try! AES.GCM.seal(try! JSONEncoder().encode(secret), using: v1Key)
-let v1 = Data("RMACDP-ENC-V1\n".utf8) + v1Salt + v1Box.combined!
+let v1 = Data("RMACDP-ENC-V1\\n".utf8) + v1Salt + v1Box.combined!
 let v1Opened = PasswordVault.open(v1, machineID: "MAC-UUID-A", uid: 501, masterKey: master)!
 precondition(v1Opened.passwords == secret && v1Opened.migrated)
 precondition(PasswordVault.open(v1, machineID: "MAC-UUID-B", uid: 501, masterKey: master) == nil)
