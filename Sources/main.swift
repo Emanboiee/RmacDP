@@ -3424,7 +3424,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             screenSharingAccessTarget = nil
             return
         }
-        if screenSharingAccessTarget == target, screenSharingAccess == .notAllowed { return }
         screenSharingAccessTarget = target
         screenSharingAccessTask?.cancel()
         screenSharingAccessTask = Task.detached(priority: .utility) { [weak self] in
@@ -3432,10 +3431,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             let group = self.readOnlyCommand("/usr/bin/dseditgroup", ["-o", "read", "com.apple.access_screensharing"])
             let member = self.readOnlyCommand("/usr/bin/dseditgroup",
                                               ["-o", "checkmember", "-m", target, "com.apple.access_screensharing"])
+            let combinedOutput = [group?.output, member?.output]
+                .compactMap { $0 }
+                .joined(separator: "\n")
             let result = ScreenSharingAccess.classify(
                 groupExitCode: group?.status,
                 memberExitCode: member?.status,
-                memberOutput: member?.output
+                memberOutput: combinedOutput.isEmpty ? nil : combinedOutput
             )
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sharingReady == true,
@@ -3663,9 +3665,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private func runQuickSetup(_ selection: QuickSetupSelection) {
         let invoker = NSUserName()
         var passwordFile: String?
-        defer {
-            if let passwordFile { unlink(passwordFile) }
-        }
         if selection.createUser {
             guard let path = QuickSetup.writePasswordFile(selection.password) else {
                 status.stringValue = "Couldn’t create the private password file for Quick Setup."
@@ -3673,6 +3672,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             }
             passwordFile = path
         }
+        let bundledAgent = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/RmacDP Logout Agent.app").path
         let options = QuickSetup.Options(
             target: selection.target,
             invoker: invoker,
@@ -3682,9 +3683,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             enableSharing: selection.enableSharing,
             liteDesktop: selection.liteDesktop,
             installLogout: selection.installLogout,
-            agentApp: selection.installLogout ? LogoutSetup.agent : nil
+            agentApp: selection.installLogout ? bundledAgent : nil
         )
         guard let command = QuickSetup.arguments(bundle: Bundle.main.bundleURL, options: options, invoker: invoker) else {
+            if let passwordFile { unlink(passwordFile) }
             status.stringValue = "Quick Setup script is missing. Open a complete RmacDP build."
             return
         }
@@ -3692,6 +3694,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         updateConnectButton()
         status.stringValue = "Waiting for administrator approval to set up \(selection.target)…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                if let passwordFile { unlink(passwordFile) }
+            }
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             task.arguments = command

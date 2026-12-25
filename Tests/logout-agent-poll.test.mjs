@@ -232,7 +232,8 @@ test('terminateUserAppsBeforeLogout escalates to verified SIGKILL within budget'
     assert.match(body, /Date\(\)\.addingTimeInterval\(0\.25\)/);
     assert.match(body, /LiteDesktopReclaimer\.processIdentities\(pids: remaining\.map\(\\\.processIdentifier\)\)/);
     assert.match(body, /identity\.uid == getuid\(\)/);
-    assert.match(body, /!LiteDesktopReclaimer\.isProtectedProcess\(path: identity\.path,\s*executable: identity\.executable\)/);
+    assert.match(body, /app\.executableURL\?\.path == identity\.path/);
+    assert.match(body, /!protectedLogoutExecutables\.contains\(identity\.executable\)/);
     assert.match(body, /Darwin\.kill\(pid, SIGKILL\)/);
     assert.match(body, /!protectedBundles\.contains\(bundleID\)/);
     assert.equal((body.match(/addingTimeInterval/g) ?? []).length, 6,
@@ -273,11 +274,13 @@ enum NSApplicationActivationPolicy: Int { case regular = 0, accessory = 1 }
 final class FakeApp {
     let processIdentifier: pid_t
     let bundleIdentifier: String?
+    let executableURL: URL?
     let activationPolicy = NSApplicationActivationPolicy.regular
     var isTerminated = false
-    init(pid: pid_t, bundleIdentifier: String?) {
+    init(pid: pid_t, bundleIdentifier: String?, executablePath: String? = nil) {
         self.processIdentifier = pid
         self.bundleIdentifier = bundleIdentifier
+        self.executableURL = executablePath.map { URL(fileURLWithPath: $0) }
     }
     func terminate() -> Bool { reportedBundleIDs.append(bundleIdentifier); return false }
     func forceTerminate() -> Bool { return false }
@@ -292,30 +295,43 @@ final class NSWorkspace {
 func CGSessionCopyCurrentDictionary() -> CFDictionary? { nil }
 ${stubbedReclaimer}
 ${body}
-let stubborn = FakeApp(pid: pid_t(${stubbornPID}), bundleIdentifier: "com.example.stubborn")
+let stubborn = FakeApp(pid: pid_t(${stubbornPID}), bundleIdentifier: "com.apple.Terminal",
+                       executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")
 let protectedApp = FakeApp(pid: pid_t(999999), bundleIdentifier: "com.apple.finder")
 apps = [stubborn, protectedApp]
 let uid = getuid()
-IdentityFixture.line = "\\(stubborn.processIdentifier) \\(uid) /usr/bin/python3"
+IdentityFixture.line = "\\(stubborn.processIdentifier) \\(uid) /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 let started = Date()
 terminateUserAppsBeforeLogout()
 let elapsed = Date().timeIntervalSince(started)
 precondition(elapsed < 3.0, "termination budget exceeded: \\(elapsed)s")
-precondition(reportedBundleIDs == ["com.example.stubborn"],
+precondition(reportedBundleIDs == ["com.apple.Terminal"],
     "the stubborn target was asked to terminate")
-precondition(kill(stubborn.processIdentifier, 0) != 0, "stubborn app must be SIGKILLed")
+// Give the kernel a brief moment to reap the SIGKILLed child before probing.
+var reaped = false
+for _ in 0..<20 {
+    if kill(stubborn.processIdentifier, 0) != 0 { reaped = true; break }
+    usleep(25_000)
+}
+precondition(reaped, "stubborn app (including Terminal) must be SIGKILLed")
 precondition(kill(protectedApp.processIdentifier, 0) != 0, "protected PID is fake and never signaled")
 
-// A protected executable or a recycled uid must not be SIGKILLed.
-let second = FakeApp(pid: pid_t(999998), bundleIdentifier: "com.example.other")
-apps = [second]
-IdentityFixture.line = "\\(second.processIdentifier) \\(uid) /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+// A core session executable, mismatched executable path, or wrong uid must NOT be SIGKILLed.
+let myPID = getpid()
+apps = [FakeApp(pid: pid_t(999998), bundleIdentifier: "com.example.other",
+                executablePath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")]
+IdentityFixture.line = "999998 \\(uid) /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
 terminateUserAppsBeforeLogout()
-precondition(kill(second.processIdentifier, 0) != 0, "protected executable must never be killed")
+
+// Mismatched executable path (PID recycled to another binary): must not signal even if PID is live.
+apps = [FakeApp(pid: myPID, bundleIdentifier: "com.example.recycled",
+                executablePath: "/Applications/Roblox.app/Contents/MacOS/RobloxPlayer")]
+IdentityFixture.line = "\\(myPID) \\(uid) /usr/bin/other-app"
+terminateUserAppsBeforeLogout()
 
 // Wrong uid: a PID recycled to another account is refused.
 apps = [FakeApp(pid: pid_t(999997), bundleIdentifier: "com.example.other")]
-IdentityFixture.line = "999997 \\(uid + 1) /usr/bin/python3"
+IdentityFixture.line = "999997 \\(uid + 1) /Applications/Roblox.app/Contents/MacOS/RobloxPlayer"
 terminateUserAppsBeforeLogout()
 print("ok")
 `);

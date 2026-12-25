@@ -404,8 +404,6 @@ rmacdp_logout_acquire_lock() {
     fi
     unavailable "Another rmacdp-logout request is already active for uid $target_uid."
 }
-rmacdp_logout_acquire_lock
-
 cleanup() {
     if [ -f "$request_file" ] && [ ! -L "$request_file" ]; then
         request_nonce=$(head -c 64 "$request_file" 2>/dev/null || true)
@@ -419,8 +417,9 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-# END logout-helper-lock
 trap 'exit 78' HUP INT TERM
+rmacdp_logout_acquire_lock
+# END logout-helper-lock
 
 tmp_req=$(mktemp "$request_dir/.logout-request.XXXXXX")
 printf '%s:%s\n' "$nonce" "$now" > "$tmp_req"

@@ -253,7 +253,7 @@ main() {
                         || rmacdp_qs_die "missing or unsafe --agent-app: $RMACDP_QS_AGENT_APP"
                     agent_app=$RMACDP_QS_AGENT_APP
                 else
-                    agent_app=$(rmacdp_qs_resolve_sibling '../Helpers/RmacDP Logout Agent.app' 'RmacDP Logout Agent.app' dir) \
+                    agent_app=$(rmacdp_qs_resolve_sibling '../../Helpers/RmacDP Logout Agent.app' 'RmacDP Logout Agent.app' dir) \
                         || rmacdp_qs_die 'missing or unsafe RmacDP Logout Agent.app'
                 fi
                 /bin/bash "$logout_script" --agent "$RMACDP_QS_TARGET" "$agent_app" \

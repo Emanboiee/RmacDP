@@ -451,20 +451,26 @@ func terminateUserAppsBeforeLogout() {
     // Brief settle so WindowServer cleans up force-closed surfaces before kAEReallyLogOut.
     Thread.sleep(forTimeInterval: 0.25)
 
-    // Step 3: Apps blocked on a sheet may ignore SIGTERM and forceTerminate.
-    // Batch-verify the surviving PIDs before escalating to SIGKILL so a
-    // recycled PID, a different uid, or a protected executable is never killed.
+    // Step 3: Apps blocked on a sheet (e.g. Terminal, Roblox) may ignore
+    // SIGTERM and forceTerminate. Batch-verify the surviving PIDs before
+    // escalating to SIGKILL so a recycled PID, another uid, or a core session
+    // process is never killed. Do NOT use LiteDesktopReclaimer.isProtectedProcess
+    // here — that list intentionally spares user apps and Terminal.
+    let protectedLogoutExecutables: Set<String> = [
+        "Finder", "Dock", "loginwindow", "SystemUIServer",
+        "ScreensharingAgent", "SSMenuAgent", "RmacDP Logout Agent", "WindowServer",
+    ]
     let remaining = stubborn.filter { !$0.isTerminated }
     guard !remaining.isEmpty else { return }
     let identities = LiteDesktopReclaimer.processIdentities(pids: remaining.map(\.processIdentifier))
     for app in remaining {
         let pid = app.processIdentifier
+        let bundleID = app.bundleIdentifier?.lowercased() ?? ""
         guard pid != myPID,
               let identity = identities[pid],
               identity.uid == getuid(),
-              !LiteDesktopReclaimer.isProtectedProcess(path: identity.path,
-                                                       executable: identity.executable),
-              let bundleID = app.bundleIdentifier?.lowercased(),
+              (app.executableURL?.path == nil || app.executableURL?.path == identity.path),
+              !protectedLogoutExecutables.contains(identity.executable),
               !protectedBundles.contains(bundleID) else { continue }
         _ = Darwin.kill(pid, SIGKILL)
     }

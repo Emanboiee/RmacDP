@@ -86,7 +86,7 @@ before(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'rmacdp-quick-setup-'));
     bin = path.join(root, 'bin');
     log = path.join(root, 'calls.log');
-    work = path.join(root, 'quick-setup-lib');
+    work = path.join(root, 'Contents', 'Resources', 'QuickSetup');
     fs.mkdirSync(work, { recursive: true });
 
     stub('id', ['#!/bin/bash',
@@ -136,14 +136,17 @@ after(() => {
     if (root) fs.rmSync(root, { recursive: true, force: true });
 });
 
-const BUNDLED_SIBLINGS = {
-    'optimize-second-account.sh': path.join(work, '..', 'LiteDesktop', 'optimize-second-account.sh'),
-    'install-logout-helper.sh': path.join(work, '..', 'LogoutSetup', 'install-logout-helper.sh'),
-    'RmacDP Logout Agent.app': path.join(work, '..', 'Helpers', 'RmacDP Logout Agent.app'),
-};
+function bundledSiblingPath(name) {
+    const map = {
+        'optimize-second-account.sh': path.join(work, '..', 'LiteDesktop', 'optimize-second-account.sh'),
+        'install-logout-helper.sh': path.join(work, '..', 'LogoutSetup', 'install-logout-helper.sh'),
+        'RmacDP Logout Agent.app': path.join(work, '..', '..', 'Helpers', 'RmacDP Logout Agent.app'),
+    };
+    return map[name];
+}
 
 function makeSibling(name, layout = 'repo') {
-    const file = layout === 'bundled' ? BUNDLED_SIBLINGS[name] : path.join(work, name);
+    const file = layout === 'bundled' ? bundledSiblingPath(name) : path.join(work, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (name.endsWith('.app')) {
         fs.mkdirSync(file, { recursive: true });
@@ -166,9 +169,9 @@ function setupRepoSiblings() {
 }
 
 function clearSiblings() {
-    for (const name of Object.keys(BUNDLED_SIBLINGS)) {
+    for (const name of ['optimize-second-account.sh', 'install-logout-helper.sh', 'RmacDP Logout Agent.app']) {
         fs.rmSync(path.join(work, name), { recursive: true, force: true });
-        fs.rmSync(BUNDLED_SIBLINGS[name], { recursive: true, force: true });
+        fs.rmSync(bundledSiblingPath(name), { recursive: true, force: true });
     }
 }
 
@@ -355,13 +358,13 @@ test('resolve_sibling finds both bundled and repo-root layouts and rejects symli
 test('resolve_sibling handles directories (logout agent app)', () => {
     clearSiblings();
     const bundled = makeSibling('RmacDP Logout Agent.app', 'bundled');
-    let result = lib('rmacdp_qs_resolve_sibling "../Helpers/RmacDP Logout Agent.app" "RmacDP Logout Agent.app" dir');
+    let result = lib('rmacdp_qs_resolve_sibling "../../Helpers/RmacDP Logout Agent.app" "RmacDP Logout Agent.app" dir');
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.realpathSync(result.stdout.trim()), fs.realpathSync(bundled));
     fs.rmSync(bundled, { recursive: true });
 
     const rootCopy = makeSibling('RmacDP Logout Agent.app', 'repo');
-    result = lib('rmacdp_qs_resolve_sibling "../Helpers/RmacDP Logout Agent.app" "RmacDP Logout Agent.app" dir');
+    result = lib('rmacdp_qs_resolve_sibling "../../Helpers/RmacDP Logout Agent.app" "RmacDP Logout Agent.app" dir');
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), rootCopy);
 });
@@ -416,7 +419,7 @@ test('full bundled flow dispatches actions in strict order with sharing grants f
         'dseditgroup -o checkmember -m owner com.apple.access_screensharing',
         'dseditgroup -o edit -a owner -t user com.apple.access_screensharing',
         'optimize-second-account.sh --apply guest --invoker owner',
-        `install-logout-helper.sh --agent guest ${work}/../Helpers/RmacDP Logout Agent.app --invoker owner`,
+        `install-logout-helper.sh --agent guest ${work}/../../Helpers/RmacDP Logout Agent.app --invoker owner`,
     ]);
 });
 
