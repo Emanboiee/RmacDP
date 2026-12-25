@@ -30,6 +30,8 @@ cmp install-logout-helper.sh "$setup/install-logout-helper.sh"
 cmp Sources/rmacdp-logout "$setup/Sources/rmacdp-logout"
 cmp optimize-second-account.sh "$contents/Resources/LiteDesktop/optimize-second-account.sh"
 test -x "$contents/Resources/LiteDesktop/optimize-second-account.sh"
+cmp quick-setup.sh "$contents/Resources/QuickSetup/quick-setup.sh"
+test -x "$contents/Resources/QuickSetup/quick-setup.sh"
 cmp Sources/viewer-relay.mjs "$contents/Resources/viewer-relay.mjs"
 cmp Sources/remote-clicker.js "$contents/Resources/noVNC-ARD/remote-clicker.js"
 for excluded in ard/hp/vendor/libav/sources ard/tests noVNC/app/locale; do

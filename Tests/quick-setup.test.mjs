@@ -123,7 +123,7 @@ before(() => {
     ].join('\n'));
     stub('dseditgroup', [
         "if [ \"$2\" != \"create\" ]; then printf 'dseditgroup %s\\n' \"$*\" >>\"$RMACDP_QS_LOG\"; fi",
-        'if [ "$2" = "check" ]; then',
+        'if [ "$2" = "read" ]; then',
         '    [ "${RMACDP_QS_GROUP_EXISTS:-1}" = "1" ] && exit 0 || exit 1',
         'elif [ "$2" = "checkmember" ]; then',
         '    [ "${RMACDP_QS_INVOKER_IN_GROUP:-0}" = "1" ] && exit 0 || exit 1',
@@ -414,7 +414,7 @@ test('full bundled flow dispatches actions in strict order with sharing grants f
         'launchctl print system/com.apple.screensharing',
         'launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist',
         'launchctl kickstart -k system/com.apple.screensharing',
-        'dseditgroup -o check com.apple.access_screensharing',
+        'dseditgroup -o read com.apple.access_screensharing',
         'dseditgroup -o edit -a guest -t user com.apple.access_screensharing',
         'dseditgroup -o checkmember -m owner com.apple.access_screensharing',
         'dseditgroup -o edit -a owner -t user com.apple.access_screensharing',
@@ -436,7 +436,7 @@ test('repo-root layout resolves lite, logout, and agent siblings', () => {
     assert.deepEqual(lines(), [
         'launchctl enable system/com.apple.screensharing',
         'launchctl print system/com.apple.screensharing',
-        'dseditgroup -o check com.apple.access_screensharing',
+        'dseditgroup -o read com.apple.access_screensharing',
         'dseditgroup -o edit -a guest -t user com.apple.access_screensharing',
         'dseditgroup -o checkmember -m owner com.apple.access_screensharing',
         'optimize-second-account.sh --apply guest --invoker owner',

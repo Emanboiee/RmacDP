@@ -9,16 +9,15 @@ Run a second macOS user account in a window so macros run in the background whil
 
 ## Setup
 
-1. Create a **Standard** user in **System Settings → Users & Groups** and **log it out completely** (don't just fast-user-switch).
-2. Download the latest DMG from [Releases](https://github.com/Emanboiee/RmacDP/releases), drag **RmacDP.app** to Applications, and open it.
-3. Click **Grant Access** (Accessibility) — relaunch if prompted to start the input shield.
-4. Click **Open Sharing**, enable **Screen Sharing**, and allow the second account.
-5. Pick the account, enter its password, and click **Connect**.
+1. Download the latest DMG from [Releases](https://github.com/Emanboiee/RmacDP/releases), drag **RmacDP.app** to **Applications**, and open it.
+2. Click **Grant Access** (Accessibility) — and **Input Monitoring** if shown — then relaunch if prompted.
+3. Click **Quick Setup…** to create a Standard second account, enable Screen Sharing, apply Lite Desktop Mode, and optionally install automatic logout in one admin prompt (or set them up manually in System Settings).
+4. Pick the account, enter its password, and click **Connect**.
 
 ## Key Features
 
 - **Input Shield & Shortcuts:** Keeps second-account macro events off your main desktop. With **Settings → Forward system shortcuts** on, `⌘Tab`/`⌥Tab` and `F1–F12` (hold `Fn` in media-key mode) go to the focused viewer; `⌘Q` and `⌘⇧D` (Disconnect) stay local.
-- **View Only / Take Control:** Toggle in the viewer titlebar to block your own mouse/keyboard while video stays live and forwarded macro input keeps running.
+- **View Only / Take Control & Remote Cursor:** Toggle in the viewer titlebar to block your own mouse/keyboard while video stays live and forwarded macro input keeps running. A visible remote cursor shows where the second desktop's pointer is in View Only or when your mouse leaves the window (auto-hides while you control to avoid a double cursor).
 - **Auto Low-RAM Hibernation:** Automatically pauses video and hibernates WebKit to free ~180–500 MB when unfocused (15 min), minimized (1 min), covered (30 s), or under memory pressure while macro input keeps running. Click the window or **Resume Video** to wake it.
 - **Lite Desktop Mode (8 GB Macs):** Enable in **Settings → Memory & Lite Desktop** (then sign the second account out and back in) to cut ~700 MB–1 GB of background RAM/swap. Reversible anytime, or run via Terminal: `sudo bash optimize-second-account.sh --apply SHORT_NAME` (`--status` / `--restore`).
 - **Encrypted Passwords:** Saved passwords use AES-256-GCM with a Keychain-backed key (`0600`), unlocked via Touch ID or your macOS password.

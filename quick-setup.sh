@@ -178,7 +178,7 @@ rmacdp_qs_enable_sharing() {
         fi
         launchctl kickstart -k system/com.apple.screensharing 2>/dev/null || true
     fi
-    if ! dseditgroup -o check "$group" >/dev/null 2>&1; then
+    if ! dseditgroup -o read "$group" >/dev/null 2>&1; then
         dseditgroup -o create "$group" >/dev/null 2>&1 || return 1
     fi
     # Adding the first allowed user switches Screen Sharing to restricted mode,
