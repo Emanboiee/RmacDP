@@ -97,8 +97,11 @@ test('viewer resume keeps the launch color mode and syncs the clipboard on conne
 
 test('Lite Desktop reclaimer verifies PID identity before SIGKILL', () => {
     const reclaimer = between(agent, '// BEGIN lite-desktop-reclaimer', '// END lite-desktop-reclaimer');
-    assert.match(reclaimer, /static func processMatches\(_ line: String, uid: uid_t, path: String\) -> Bool/);
-    assert.match(reclaimer, /guard Self\.processMatches\(live, uid: self\.uid, path: target\.path\) else \{ continue \}\s*_ = Darwin\.kill\(target\.pid, SIGKILL\)/);
+    assert.match(reclaimer, /static func parseProcessIdentities\(_ output: String\)/);
+    assert.match(reclaimer, /static func processIdentities\(pids: \[pid_t\]\)/);
+    assert.match(reclaimer, /static func shouldForceKill\(/);
+    assert.match(reclaimer, / identities\[target\.pid\],\s*Self\.shouldForceKill\(target: target, identity: identity, uid: self\.uid\) else \{ continue \}\s*_ = Darwin\.kill\(target\.pid, SIGKILL\)/);
+    assert.doesNotMatch(reclaimer, /Darwin\.kill\(target\.pid, 0\)/);
 });
 
 test('msgport transport only accepts a port from the embedding parent', () => {

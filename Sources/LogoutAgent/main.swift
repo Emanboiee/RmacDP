@@ -605,6 +605,56 @@ final class LiteDesktopReclaimer {
         return liveUID == uid && livePath == path
     }
 
+    /// Parses `ps -p <pid1,pid2,...> -o pid=,uid=,comm=` output into live
+    /// process identities. Negative UIDs (e.g. `-2` for an unknown process)
+    /// are rejected because our own uid is always >= 501.
+    static func parseProcessIdentities(_ output: String) -> [pid_t: (uid: uid_t, path: String, executable: String)] {
+        var identities: [pid_t: (uid: uid_t, path: String, executable: String)] = [:]
+        for raw in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard parts.count == 3,
+                  let pid = pid_t(String(parts[0])), pid > 1,
+                  let rawUID = Int(String(parts[1])), rawUID >= 0,
+                  let uid = uid_t(exactly: rawUID) else { continue }
+            let path = String(parts[2]).trimmingCharacters(in: .whitespaces)
+            let executable = (path as NSString).lastPathComponent
+            guard !executable.isEmpty else { continue }
+            identities[pid] = (uid: uid, path: path, executable: executable)
+        }
+        return identities
+    }
+
+    /// Batch-verifies surviving PIDs in a single `ps` invocation so the 0.8s
+    /// SIGKILL fallback never has to spawn one subprocess per PID.
+    static func processIdentities(pids: [pid_t]) -> [pid_t: (uid: uid_t, path: String, executable: String)] {
+        let unique = Array(Set(pids.filter { $0 > 1 })).sorted()
+        guard !unique.isEmpty else { return [:] }
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-p", unique.map(String.init).joined(separator: ","), "-o", "pid=,uid=,comm="]
+        let out = Pipe()
+        ps.standardOutput = out
+        ps.standardError = FileHandle.nullDevice
+        do { try ps.run() } catch { return [:] }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        return parseProcessIdentities(String(decoding: data, as: UTF8.self))
+    }
+
+    /// True only when a recycled PID still belongs to our uid, still runs the
+    /// exact executable path we originally signaled, and is not protected.
+    static func shouldForceKill(target: (pid: pid_t, path: String, executable: String),
+                                identity: (uid: uid_t, path: String, executable: String)?,
+                                uid: uid_t) -> Bool {
+        guard let identity, identity.uid == uid,
+              identity.path == target.path,
+              identity.executable == target.executable,
+              !isProtectedProcess(path: identity.path, executable: identity.executable) else { return false }
+        return true
+    }
+
     /// Selects strictly non-core Apple system processes owned by this account
     /// while blacklisting any executable that respawned after a prior signal so
     /// nothing ever enters a respawn loop.
@@ -676,12 +726,12 @@ final class LiteDesktopReclaimer {
                 // daemons that ignore SIGTERM (e.g. sirittsd, duetexpertd).
                 self.queue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                     guard let self else { return }
+                    // Batch-verify all surviving PIDs in one `ps` call: a bare
+                    // kill(pid, 0) cannot distinguish a recycled PID.
+                    let identities = Self.processIdentities(pids: targets.map(\.pid))
                     for target in targets {
-                        guard Darwin.kill(target.pid, 0) == 0 else { continue }
-                        // The PID may have exited and been reused during the
-                        // grace period. Re-verify uid and path before SIGKILL.
-                        let live = Self.currentProcessLine(pid: target.pid) ?? ""
-                        guard Self.processMatches(live, uid: self.uid, path: target.path) else { continue }
+                        guard let identity = identities[target.pid],
+                              Self.shouldForceKill(target: target, identity: identity, uid: self.uid) else { continue }
                         _ = Darwin.kill(target.pid, SIGKILL)
                     }
                     DispatchQueue.main.async { [weak self] in

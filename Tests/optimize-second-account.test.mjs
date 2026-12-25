@@ -158,6 +158,26 @@ print(applyArgs[1])
     }
 });
 
+test('shell and Swift protected executable lists are identical', () => {
+    const shellExes = runLib('printf "%s\\n" "${RMACDP_LITE_PROTECTED_EXES[@]}"').trim().split('\n');
+    assert.ok(shellExes.length > 0, 'shell protected list must not be empty');
+    assert.equal(new Set(shellExes).size, shellExes.length, 'no duplicate shell protected executables');
+
+    const swiftBlock = between(agentSource, 'static let protectedExecutables: Set<String> = [', '\n    ]');
+    const swiftExes = [...swiftBlock.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(swiftExes.length > 0, 'Swift protected list must not be empty');
+    assert.equal(new Set(swiftExes).size, swiftExes.length, 'no duplicate Swift protected executables');
+
+    assert.deepEqual(
+        new Set(swiftExes),
+        new Set(shellExes),
+        'RMACDP_LITE_PROTECTED_EXES and LiteDesktopReclaimer.protectedExecutables must match exactly',
+    );
+    for (const keepAlive of ['sharingd', 'AirPlayUIAgent', 'FolderActionsDispatcher', 'icdd', 'WallpaperAgent']) {
+        assert.ok(shellExes.includes(keepAlive), `KeepAlive agent ${keepAlive} must stay protected`);
+    }
+});
+
 test('protect-list reclaim and LiteDesktopReclaimer protect core/user apps and prevent respawn loops', () => {
     const plugins = runLib('printf "%s\\n" "${RMACDP_LITE_PLUGINS[@]}"').trim().split('\n');
     assert.ok(plugins.length >= 30, `expected >= 30 ignored plugins, got ${plugins.length}`);
@@ -224,6 +244,59 @@ precondition(!selfPath.isEmpty)
 precondition(LiteDesktopReclaimer.processMatches(selfLine, uid: getuid(), path: selfPath))
 let parsedSelf = LiteDesktopReclaimer.parseProcessList("\\(getpid()) \\(selfPath)")
 precondition(parsedSelf.count == 1 && parsedSelf[0].path == selfPath)
+
+// Batch ps parser: signed negative UIDs and malformed lines are rejected.
+let psOutput = """
+  40001     504 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight
+  40002     504 /System/Library/PrivateFrameworks/SiriTTSService.framework/sirittsd
+  40003       0 /usr/libexec/sharingd
+  40004      -2 /System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight
+  40005     501 /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+  40006    -501 /usr/libexec/duetexpertd
+  40007     abc /usr/libexec/duetexpertd
+  40008     504
+  garbage line
+  1     504 /usr/libexec/duetexpertd
+"""
+let identities = LiteDesktopReclaimer.parseProcessIdentities(psOutput)
+precondition(identities.count == 4)
+precondition(identities[40001]?.uid == 504)
+precondition(identities[40001]?.executable == "Spotlight")
+precondition(identities[40001]?.path == "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight")
+precondition(identities[40002]?.executable == "sirittsd")
+precondition(identities[40003]?.uid == 0 && identities[40003]?.executable == "sharingd")
+precondition(identities[40005]?.uid == 501 && identities[40005]?.executable == "Finder")
+precondition(identities[40004] == nil && identities[40006] == nil && identities[40007] == nil && identities[40008] == nil && identities[1] == nil)
+precondition(LiteDesktopReclaimer.parseProcessIdentities("").isEmpty)
+// Live single-PID batch ps must agree with the parser and currentProcessLine.
+let liveIdentities = LiteDesktopReclaimer.processIdentities(pids: [getpid(), getpid(), 1])
+precondition(liveIdentities.count == 1)
+precondition(liveIdentities[getpid()]?.uid == getuid())
+precondition(liveIdentities[getpid()]?.executable == (selfPath as NSString).lastPathComponent)
+
+// SIGKILL verification predicate: only the exact same uid + executable +
+// unprotected identity may be force-killed after the 0.8s grace period.
+let target = (pid: pid_t(40001), path: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight", executable: "Spotlight")
+let selfID = (uid: uid_t(504), path: target.path, executable: target.executable)
+precondition(LiteDesktopReclaimer.shouldForceKill(target: target, identity: selfID, uid: 504))
+// Recycled PID with a different executable (even unprotected) -> refused.
+let otherExe = (uid: uid_t(504), path: "/System/Library/PrivateFrameworks/SiriTTSService.framework/sirittsd", executable: "sirittsd")
+precondition(!LiteDesktopReclaimer.shouldForceKill(target: target, identity: otherExe, uid: 504))
+// Same executable name from a different path -> refused.
+let otherPath = (uid: uid_t(504), path: "/usr/local/bin/Spotlight", executable: "Spotlight")
+precondition(!LiteDesktopReclaimer.shouldForceKill(target: target, identity: otherPath, uid: 504))
+// Recycled PID with a different uid, including -2 -> refused.
+let otherUID = (uid: uid_t(501), path: target.path, executable: target.executable)
+precondition(!LiteDesktopReclaimer.shouldForceKill(target: target, identity: otherUID, uid: 504))
+let parsedNegativeUID = LiteDesktopReclaimer.parseProcessIdentities("  40001     -2 \\(target.path)")
+precondition(parsedNegativeUID.isEmpty)
+// Protected executable -> refused, even at the same uid.
+let protectedPath = "/usr/libexec/sharingd"
+let protectedTarget = (pid: pid_t(40003), path: protectedPath, executable: "sharingd")
+let protectedID = (uid: uid_t(504), path: protectedPath, executable: "sharingd")
+precondition(!LiteDesktopReclaimer.shouldForceKill(target: protectedTarget, identity: protectedID, uid: 504))
+// Missing (exited) PID -> refused.
+precondition(!LiteDesktopReclaimer.shouldForceKill(target: target, identity: nil, uid: 504))
 
 let reclaimer = LiteDesktopReclaimer(uid: 504, supportDirectory: ${JSON.stringify(dir)}, initialDelay: 0)
 precondition(!LiteDesktopReclaimer.isEnabled(for: 504, supportDirectory: ${JSON.stringify(dir)}))
