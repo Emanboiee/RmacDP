@@ -2044,6 +2044,7 @@
                 ardSyncQualityStops();
                 ardUpdateCurtainButton();
                 ardUpdateDisplayMenu();
+                UI.rfb._ardEnsureRemoteCursor?.();
                 if (document.hidden && UI.rfb.ardSetUpdatesPaused) {
                     UI.rfb.ardSetUpdatesPaused(true);
                 }
@@ -2106,12 +2107,15 @@
             UI.rfb._ardPauseViewOnly = pause;
             if (pause) {
                 UI.rfb.viewOnly = true;
+                UI.rfb._ardRemoteCursor?.refresh();
                 return true;
             }
             if (UI.rfb._ardDisplaySwitch || UI.rfb.ardControlMode === 0) {
+                UI.rfb._ardRemoteCursor?.refresh();
                 return true;
             }
             UI.rfb.viewOnly = !!UI.rfb._ardInputLocked;
+            UI.rfb._ardRemoteCursor?.refresh();
             return true;
         };
 
@@ -2130,6 +2134,7 @@
             rfb._ardInputLocked = ardInputLocked;
             rfb.viewOnly = ardInputLocked || !!rfb._ardPauseViewOnly ||
                 !!rfb._ardDisplaySwitch || rfb.ardControlMode === 0;
+            rfb._ardRemoteCursor?.refresh();
             return true;
         };
 
@@ -2170,6 +2175,8 @@
         const _origDisconnectFinished = UI.disconnectFinished;
         UI.disconnectFinished = function (e) {
             // Teardown ends any pending display switch and unblocks controls.
+            UI.rfb?._ardDestroyRemoteCursor?.();
+            document.getElementById('rmacdp-remote-cursor')?.remove();
             ardClearDisplaySwitch();
             ardResetDualReport();
             ardHideAvatar();

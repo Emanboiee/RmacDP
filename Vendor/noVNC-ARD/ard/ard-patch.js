@@ -42,6 +42,7 @@ import { buildVirtualDisplayMessage, virtualDisplayFor } from './hp/virtual-disp
 import { offersHighPerformance } from './hp/capability.js';
 import { standardEmbeddedUpdatePacing, UPDATE_TURN_MAX_MS,
          UPDATE_TURN_MAX_UPDATES } from './update-pacing.js';
+import { createRemoteCursorOverlay } from './remote-cursor.js';
 
 import {
     encodingArdHalftone,
@@ -223,6 +224,7 @@ RFB.prototype._negotiateProtocolVersion = function () {
             this._ardCursorCacheBytes = 0;
             this._ardCursorVisible = true;
             this._ardCurrentCursorId = -1;
+            this._ardDestroyRemoteCursor();
 
             // Layer 2 state: encryption
             this._ardAuthKey = null;        // 16-byte AES key from auth
@@ -736,11 +738,13 @@ RFB.prototype._ardHandleStateChange = function () {
         case stateCursorHidden:
             this._ardCursorVisible = false;
             this._ardSetEmptyCursor();
+            this._ardRemoteCursor?.setVisible(false);
             break;
 
         case stateCursorVisible:
             this._ardCursorVisible = true;
             this._ardRestoreCursor();
+            this._ardRemoteCursor?.setVisible(true);
             break;
     }
 
@@ -1355,6 +1359,7 @@ RFB.prototype._ardHandleCursorAlpha = function () {
             } else if (this._ardCursorVisible) {
                 this._updateCursor(rgba, hotx, hoty, w, h);
             }
+            this._ardEnsureRemoteCursor()?.setSprite(rgba, hotx, hoty, w, h);
 
             Log.Debug("ARD: CursorAlpha — new cursor id=" + cursorId +
                       " " + w + "x" + h);
@@ -1374,6 +1379,10 @@ RFB.prototype._ardHandleCursorAlpha = function () {
         } else if (cached && this._ardCursorVisible) {
             this._updateCursor(cached.rgba, cached.hotx, cached.hoty,
                               cached.w, cached.h);
+        }
+        if (cached) {
+            this._ardEnsureRemoteCursor()?.setSprite(cached.rgba, cached.hotx, cached.hoty,
+                                                     cached.w, cached.h);
         }
         this._ardCurrentCursorId = cursorId;
         Log.Debug("ARD: CursorAlpha — set cached cursor id=" + cursorId);
@@ -1402,12 +1411,31 @@ RFB.prototype._ardSetPredefinedCursor = function (id) {
     };
     const name = cursorMap[id] || 'default';
     this._canvas.style.cursor = name;
+    this._ardEnsureRemoteCursor()?.setPredefined();
+};
+
+RFB.prototype._ardEnsureRemoteCursor = function () {
+    if (this._ardRemoteCursor) return this._ardRemoteCursor;
+    if (typeof document === 'undefined' || !this._canvas) return null;
+    this._ardRemoteCursor = createRemoteCursorOverlay({
+        canvas: this._canvas,
+        rfb: this,
+    });
+    return this._ardRemoteCursor;
+};
+
+RFB.prototype._ardDestroyRemoteCursor = function () {
+    if (this._ardRemoteCursor) {
+        this._ardRemoteCursor.destroy();
+        this._ardRemoteCursor = null;
+    }
 };
 
 // Cursor visibility helpers
 RFB.prototype._ardSetEmptyCursor = function () {
     const empty = new Uint8Array(4); // 1x1 transparent
     this._updateCursor(empty, 0, 0, 1, 1);
+    this._ardRemoteCursor?.setVisible(false);
 };
 
 RFB.prototype._ardRestoreCursor = function () {
@@ -1416,11 +1444,14 @@ RFB.prototype._ardRestoreCursor = function () {
         if (cached) {
             this._updateCursor(cached.rgba, cached.hotx, cached.hoty,
                               cached.w, cached.h);
+            this._ardEnsureRemoteCursor()?.setSprite(cached.rgba, cached.hotx, cached.hoty,
+                                                     cached.w, cached.h);
             return;
         }
     }
     // No cached cursor to restore — show default
     this._refreshCursor();
+    this._ardRemoteCursor?.setVisible(true);
 };
 
 // DeviceInfo (1107): [u16be msgLen][u16be ver][remaining...]
@@ -1544,6 +1575,7 @@ RFB.prototype.ardSetUpdatesPaused = function (paused) {
     if (wantPaused) {
         if (this._ardUpdatesPaused) return;
         this._ardUpdatesPaused = true;
+        this._ardRemoteCursor?.refresh();
         if (!this._ardManualVideoPaused && !this._ardBackpressurePaused) {
             RFB.messages.ardAutoFBUpdate(this._sock, 0, 0, 0, 0, 0);
         }
@@ -1552,6 +1584,7 @@ RFB.prototype.ardSetUpdatesPaused = function (paused) {
     }
     if (!this._ardUpdatesPaused) return;
     this._ardUpdatesPaused = false;
+    this._ardRemoteCursor?.refresh();
     if (!this._ardManualVideoPaused && !this._ardBackpressurePaused &&
         this._fbWidth > 0 && this._fbHeight > 0) {
         RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
@@ -1575,6 +1608,7 @@ RFB.prototype.ardSetManualVideoPaused = function (paused) {
     if (wantPaused) {
         if (this._ardManualVideoPaused) return true;
         this._ardManualVideoPaused = true;
+        this._ardRemoteCursor?.refresh();
         if (!this._ardUpdatesPaused && !this._ardBackpressurePaused) {
             RFB.messages.ardAutoFBUpdate(this._sock, 0, 0, 0, 0, 0);
         }
@@ -1583,6 +1617,7 @@ RFB.prototype.ardSetManualVideoPaused = function (paused) {
     }
     if (!this._ardManualVideoPaused) return true;
     this._ardManualVideoPaused = false;
+    this._ardRemoteCursor?.refresh();
     if (!this._ardUpdatesPaused && !this._ardBackpressurePaused &&
         this._fbWidth > 0 && this._fbHeight > 0) {
         RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
@@ -1698,6 +1733,7 @@ RFB.prototype.ardForwardForeignInput = function (ev) {
         const mask = (ev.mask | 0) & 0x7f;
         this._ardForeignPointer = { x, y, mask };
         RFB.messages.pointerEvent(this._sock, x, y, mask);
+        this._ardEnsureRemoteCursor?.()?.setPosition(x, y, 'foreign');
         return true;
     }
 
@@ -1751,6 +1787,7 @@ RFB.prototype.ardForwardForeignInput = function (ev) {
         RFB.messages.ardGestureScrollWheel(
             this._sock, lineX, lineY, fixedX, fixedY, pointX, pointY,
             0, 0, 0x0000, x, y);
+        this._ardEnsureRemoteCursor?.()?.setPosition(x, y, 'foreign');
         return true;
     }
 
@@ -2169,6 +2206,7 @@ RFB.prototype._handleRect = function () {
             case pseudoEncodingArdCursorPos:  // 1100
                 Log.Debug("ARD: CursorPos — x=" + this._FBU.x + ", y=" + this._FBU.y);
                 this._cursor.move(this._FBU.x, this._FBU.y);
+                this._ardEnsureRemoteCursor()?.setPosition(this._FBU.x, this._FBU.y, 'server');
                 return true;
 
             case pseudoEncodingArdDisplayInfo:  // 1101
