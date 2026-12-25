@@ -10,11 +10,18 @@ import { inflateInit, inflate, inflateReset } from "../vendor/pako/lib/zlib/infl
 import NativeInflate from "./native-inflate.js";
 import ZStream from "../vendor/pako/lib/zlib/zstream.js";
 
+const INITIAL_CHUNK_SIZE = 100 * 1024;
+// Output buffer kept between calls. A full-screen rectangle can be tens of
+// megabytes; keeping it for the life of the stream (four Tight streams hold
+// an inflater each) would pin that much per stream for the whole session.
+const RETAINED_CHUNK_MAX = 1024 * 1024;
+
 export default class Inflate {
     constructor() {
         this.strm = new ZStream();
-        this.chunkSize = 1024 * 10 * 10;
-        this.strm.output = new Uint8Array(this.chunkSize);
+        this.chunkSize = INITIAL_CHUNK_SIZE;
+        this._retained = new Uint8Array(this.chunkSize);
+        this.strm.output = this._retained;
 
         inflateInit(this.strm);
     }
@@ -35,12 +42,18 @@ export default class Inflate {
     }
 
     inflate(expected) {
-        // resize our output buffer if it's too small
-        // (we could just use multiple chunks, but that would cause an extra
-        // allocation each time to flatten the chunks)
-        if (expected > this.chunkSize) {
+        // A rectangle larger than the retained cap gets a temporary output
+        // buffer for this call only; smaller ones grow the retained buffer.
+        let temporary = false;
+        if (expected > RETAINED_CHUNK_MAX) {
+            temporary = true;
+            this.strm.output = new Uint8Array(expected);
+        } else if (expected > this.chunkSize) {
             this.chunkSize = expected;
-            this.strm.output = new Uint8Array(this.chunkSize);
+            this._retained = new Uint8Array(this.chunkSize);
+            this.strm.output = this._retained;
+        } else {
+            this.strm.output = this._retained;
         }
 
         /* eslint-disable camelcase */
@@ -48,16 +61,22 @@ export default class Inflate {
         this.strm.avail_out = expected;
         /* eslint-enable camelcase */
 
-        let ret = inflate(this.strm, 0); // Flush argument not used.
-        if (ret < 0) {
-            throw new Error("zlib inflate failed");
-        }
+        try {
+            let ret = inflate(this.strm, 0); // Flush argument not used.
+            if (ret < 0) {
+                throw new Error("zlib inflate failed");
+            }
 
-        if (this.strm.next_out != expected) {
-            throw new Error("Incomplete zlib block");
-        }
+            if (this.strm.next_out != expected) {
+                throw new Error("Incomplete zlib block");
+            }
 
-        return new Uint8Array(this.strm.output.buffer, 0, this.strm.next_out);
+            return new Uint8Array(this.strm.output.buffer, 0, this.strm.next_out);
+        } finally {
+            if (temporary) {
+                this.strm.output = this._retained;
+            }
+        }
     }
 
     // Choose once per stream. Replaying a later rectangle through a fresh

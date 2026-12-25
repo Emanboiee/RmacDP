@@ -9,6 +9,11 @@
 
 import * as Log from '../util/logging.js';
 
+// Decoded frames the browser decoder may still owe us. A handful is plenty
+// for one payload; more means the decoder stopped answering, and the oldest
+// waiters are failed so the render queue cannot stall on them for ever.
+const MAX_PENDING_FRAMES = 8;
+
 export class H264Parser {
     constructor(data) {
         this._data = data;
@@ -122,27 +127,73 @@ export class H264Context {
     }
 
     _handleFrame(frame) {
-        let pending = this._pendingFrames.shift();
-        if (pending === undefined) {
-            throw new Error("Pending frame queue empty when receiving frame from decoder");
-        }
+        for (;;) {
+            const pending = this._pendingFrames.shift();
+            if (pending === undefined) {
+                frame.close();
+                return;
+            }
+            if (pending.failed) {
+                // The waiter was already failed (decoder reset, error or the
+                // pending cap); this frame belongs to the next waiter.
+                continue;
+            }
 
-        if (pending.timestamp != frame.timestamp) {
-            throw new Error("Video frame timestamp mismatch. Expected " +
-                frame.timestamp + " but but got " + pending.timestamp);
-        }
+            if (pending.timestamp != frame.timestamp) {
+                Log.Warn("Video frame timestamp mismatch. Expected " +
+                    pending.timestamp + " but got " + frame.timestamp);
+                this._failPending(pending);
+                frame.close();
+                return;
+            }
 
-        pending.frame = frame;
-        pending.ready = true;
-        pending.resolve();
+            pending.frame = frame;
+            pending.ready = true;
+            pending.resolve();
 
-        if (!pending.keep) {
-            frame.close();
+            if (!pending.keep) {
+                frame.close();
+            }
+            return;
         }
     }
 
     _handleError(e) {
-        throw new Error("Failed to decode frame: " + e.message);
+        Log.Warn("Video decoder error: " + (e && e.message ? e.message : e));
+        this._failAllPending();
+        this._closeDecoder();
+    }
+
+    // Resolve a waiter that will never get a frame. The display sees
+    // `failed` and drops the queued action instead of waiting on its promise.
+    _failPending(pending) {
+        if (!pending || pending.ready || pending.failed) return;
+        pending.failed = true;
+        pending.resolve();
+    }
+
+    _failAllPending() {
+        for (const pending of this._pendingFrames) this._failPending(pending);
+        this._pendingFrames = [];
+    }
+
+    _closeDecoder() {
+        const decoder = this._decoder;
+        this._decoder = null;
+        if (decoder && decoder.state !== 'closed') {
+            try {
+                decoder.close();
+            } catch (e) {
+                // Already closed by the browser.
+            }
+        }
+    }
+
+    // The context is being reset or evicted: release its decoder and fail
+    // any waiters so nothing waits on frames that will never come.
+    close() {
+        this._failAllPending();
+        this._closeDecoder();
     }
 
     _configureDecoder(profileIdc, constraintSet, levelIdc) {
@@ -165,6 +216,9 @@ export class H264Context {
     }
 
     _preparePendingFrame(timestamp) {
+        while (this._pendingFrames.length >= MAX_PENDING_FRAMES) {
+            this._failPending(this._pendingFrames.shift());
+        }
         let pending = {
             timestamp: timestamp,
             promise: null,
@@ -172,6 +226,7 @@ export class H264Context {
             frame: null,
             ready: false,
             keep: false,
+            failed: false,
         };
         pending.promise = new Promise((resolve) => {
             pending.resolve = resolve;
@@ -226,6 +281,7 @@ export class H264Context {
                 this._decoder.decode(chunk);
             } catch (e) {
                 Log.Warn("Failed to decode:", e);
+                this._failPending(result);
             }
         }
 
@@ -264,6 +320,8 @@ export default class H264Decoder {
         const maxContexts = 64;
         if (Object.keys(this._contexts).length >= maxContexts) {
             let oldestContextId = this._findOldestContextId();
+            const evicted = this._contexts[oldestContextId];
+            if (evicted) evicted.close();
             delete this._contexts[oldestContextId];
         }
         let context = new H264Context(width, height);
@@ -277,10 +335,14 @@ export default class H264Decoder {
     }
 
     _resetContext(x, y, width, height) {
-        delete this._contexts[this._contextId(x, y, width, height)];
+        const id = this._contextId(x, y, width, height);
+        const context = this._contexts[id];
+        if (context) context.close();
+        delete this._contexts[id];
     }
 
     _resetAllContexts() {
+        for (const context of Object.values(this._contexts)) context.close();
         this._contexts = {};
     }
 
