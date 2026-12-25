@@ -249,6 +249,10 @@ final class ForeignInputShield {
     private func handleFocusedViewerShortcut(type: CGEventType, event: CGEvent) -> Bool { false }
     private func enqueueForeignEvent(type: CGEventType, event: CGEvent, uid: uid_t) {}
     static func shouldDrop(sourcePID: Int64, sourceUID: Int64, currentUID: uid_t) -> Bool { false }
+    static func validSourceUID(_ sourceUID: Int64) -> uid_t? {
+        guard sourceUID >= 0, sourceUID <= Int64(UInt32.max) else { return nil }
+        return uid_t(sourceUID)
+    }
 
 ${startFn}
 

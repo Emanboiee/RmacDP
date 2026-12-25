@@ -161,7 +161,10 @@ test('critical memory pressure tears down once per session and never requests lo
     const input = `
 import Foundation
 final class Harness {
-    var desktopViewers = [Int]()
+    final class Viewer {
+        func hibernateForMemoryPressure() -> Bool { false }
+    }
+    var desktopViewers = [uid_t: Viewer]()
     var preparingViewer: Int?
     var probe: Int?
     var activeConnections = 0
@@ -180,7 +183,7 @@ final class Harness {
     func run() {
         for i in 1...100 {
             switch i % 4 {
-            case 0: desktopViewers = [504]
+            case 0: desktopViewers = [504: Viewer()]
             case 1: probe = 1
             case 2: preparingViewer = 1
             default: activeConnections = 1

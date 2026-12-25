@@ -32,7 +32,10 @@ cmp optimize-second-account.sh "$contents/Resources/LiteDesktop/optimize-second-
 test -x "$contents/Resources/LiteDesktop/optimize-second-account.sh"
 cmp Sources/viewer-relay.mjs "$contents/Resources/viewer-relay.mjs"
 cmp Sources/remote-clicker.js "$contents/Resources/noVNC-ARD/remote-clicker.js"
-diff -qr -x remote-clicker.js Vendor/noVNC-ARD "$contents/Resources/noVNC-ARD"
+for excluded in ard/hp/vendor/libav/sources ard/tests noVNC/app/locale; do
+    test ! -e "$contents/Resources/noVNC-ARD/$excluded"
+done
+diff -qr -x remote-clicker.js -x sources -x tests -x locale Vendor/noVNC-ARD "$contents/Resources/noVNC-ARD"
 for src in Sources/main.swift Sources/DesktopViewer.swift; do
     if [[ "$src" -nt "$executable" ]]; then
         echo "Viewer predates $src. Rebuild before deploying." >&2

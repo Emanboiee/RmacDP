@@ -62,6 +62,15 @@ const OP_PONG = 0xA;
 // messages are small (pointer/key/clipboard); keeping the frame cap tight
 // bounds the relay's heap under its 48 MiB V8 limit.
 export const MAX_TCP_MESSAGE = 2 * 1024 * 1024;
+// Default stall timeout for half-open TCP bridges (15 minutes; 0 disables it)
+export const DEFAULT_RELAY_STALL_TIMEOUT_MS = 15 * 60 * 1000;
+
+function envStallTimeoutMs() {
+    const raw = process.env.RMACDP_RELAY_STALL_TIMEOUT_MS;
+    if (raw === undefined || raw === '') return DEFAULT_RELAY_STALL_TIMEOUT_MS;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : DEFAULT_RELAY_STALL_TIMEOUT_MS;
+}
 // One channel byte and the largest possible UDP datagram
 const MAX_MEDIA_MESSAGE = 1 + 65535;
 // Media is real time: when the media client is this far behind, new datagrams
@@ -71,6 +80,9 @@ const MEDIA_BACKLOG_LIMIT = 4 * 1024 * 1024;
 const CLOSE_TIMEOUT_MS = 2000;
 // How long shutdown may wait for open sockets and the UDP ports to close
 const STOP_TIMEOUT_MS = 2000;
+// How far the WebSocket send buffer may back up before the bridge is
+// considered unresponsive (its drain events keep the idle clock alive).
+const STALL_BACKPRESSURE_BYTES = 32 * 1024;
 
 const CONTENT_TYPES = {
     '.html': 'text/html; charset=utf-8',
@@ -486,6 +498,8 @@ function serveStatic(webRoot, req, res) {
  *   maxTcpTargets     how many TCP bridges may be open at once (Infinity)
  *   log               function taking one line (console.log)
  *   countersMs        interval of the media counters line (5000)
+ *   stallTimeoutMs    silent-bridge watchdog timeout (15 min, 0 disables);
+ *                     also overridable with RMACDP_RELAY_STALL_TIMEOUT_MS
  * Resolves to { port, udpLocalPorts, close() } with the ports actually bound.
  */
 export async function startRelay(options = {}) {
@@ -502,9 +516,13 @@ export async function startRelay(options = {}) {
         authToken = null,
         log = console.log,
         countersMs = 5000,
+        stallTimeoutMs = envStallTimeoutMs(),
     } = options;
 
     if (!targetHost) throw new Error('a target host is required');
+    if (!Number.isFinite(stallTimeoutMs) || stallTimeoutMs < 0) {
+        throw new Error('stallTimeoutMs must be a non-negative number');
+    }
     if (udpLocalPorts.length !== udpPorts.length) {
         throw new Error('udpLocalPorts and udpPorts must list the same number of channels');
     }
@@ -561,8 +579,61 @@ export async function startRelay(options = {}) {
 
     const sockets = new Set();          // every accepted HTTP/WebSocket socket
     const targets = new Set();          // every TCP connection to the target
+    const bridges = new Set();          // active TCP bridges with a stall watchdog
     let hibernated = null;              // active RfbHibernateSession when WKWebView is torn down
     let nextId = 1;
+
+    // ---- half-open stall watchdog ----
+
+    // A periodic check derives its interval from the stall threshold: about
+    // a quarter of it, so tests can use milliseconds and production polls
+    // every few minutes, bounded to keep the timer cheap. Only the shared
+    // interval is cleared when the last bridge ends; per-bridge listeners are
+    // released by release() so a closed bridge holds no sockets or timers.
+    const stallIntervalMs = stallTimeoutMs > 0
+        ? Math.max(10, Math.min(60 * 1000, Math.ceil(stallTimeoutMs / 4)))
+        : 0;
+    let stallTimer = null;
+
+    function checkStalledBridges() {
+        const now = Date.now();
+        for (const bridge of bridges) {
+            if (!bridge.isActive()) continue;
+            const idle = now - bridge.lastActivity;
+            const blocked = bridge.ws.socket.writableLength > STALL_BACKPRESSURE_BYTES;
+            const stalled = bridge.stallReason(now, idle, blocked);
+            if (stalled) {
+                // Concise, bounded diagnostic: one line per teardown, never a
+                // per-packet log. stderr keeps it out of the port handshake.
+                console.error(`relay: stall #${bridge.id}: ${stalled} after ${idle} ms, closing bridge`);
+                bridge.abort(1011, 'Bridge stalled');
+            }
+        }
+    }
+
+    function startStallTimer() {
+        if (stallIntervalMs > 0 && stallTimer === null) {
+            stallTimer = setInterval(checkStalledBridges, stallIntervalMs);
+            stallTimer.unref();
+        }
+    }
+
+    function clearStallTimer() {
+        if (stallTimer !== null) {
+            clearInterval(stallTimer);
+            stallTimer = null;
+        }
+    }
+
+    // Release the per-bridge activity listeners without ending the TCP
+    // session. Used when WebSocket teardown hands the socket to hibernation.
+    function detachBridge(bridge) {
+        bridges.delete(bridge);
+        if (bridges.size === 0) clearStallTimer();
+        bridge.ws.socket.removeListener('data', bridge.note);
+        bridge.ws.socket.removeListener('drain', bridge.onWsDrain);
+        bridge.tcp.removeListener('drain', bridge.onTcpDrain);
+    }
 
     // ---- /media: WebSocket ↔ UDP ----
 
@@ -653,27 +724,91 @@ export async function startRelay(options = {}) {
         const tcp = net.connect({ host: targetIp, port: targetPort });
         let cause = null;
         let clientPaused = false;
+        let draining = false;
+        let hibernating = false;
+        let closed = false;
+        let lastActivity = Date.now();
+        const note = () => { lastActivity = Date.now(); };
+        const onTcpDrain = () => {
+            note();
+            if (!clientPaused) return;
+            clientPaused = false;
+            ws.socket.resume();
+        };
+        const onWsDrain = () => {
+            note();
+        };
+        const bridge = {
+            id,
+            tcp,
+            ws,
+            note,
+            onWsDrain,
+            onTcpDrain,
+            get lastActivity() { return lastActivity; },
+            isActive() {
+                return !closed && !hibernating && !tcp.destroyed && !ws.finished;
+            },
+            stallReason(now, idle, blocked) {
+                if (idle >= stallTimeoutMs) {
+                    return blocked ? 'silent and WebSocket backed up' : 'no traffic in either direction';
+                }
+                return null;
+            },
+            // Fatal teardown: break both halves so the viewer gets a close
+            // frame and a reconnectable error instead of hanging.
+            abort(code, reason) {
+                if (closed) return;
+                cause = cause || reason;
+                ws.close(code, reason);
+                tcp.destroy();
+            },
+        };
+        const resumeTcp = () => {
+            draining = false;
+            if (!closed && !tcp.destroyed) tcp.resume();
+        };
+        const release = () => {
+            if (closed) return;
+            closed = true;
+            detachBridge(bridge);
+        };
+
         targets.add(tcp);
+        bridges.add(bridge);
+        startStallTimer();
         tcp.setNoDelay(true);
         log(`tcp #${id}: open ${peer} -> ${targetHost}:${targetPort}`);
 
         // Bytes written before the connection is up are queued by the socket
         ws.onMessage = (data) => {
+            note();
             if (!tcp.write(data) && !clientPaused) {
                 clientPaused = true;
                 ws.socket.pause();
             }
         };
-        tcp.on('drain', () => {
-            if (!clientPaused) return;
-            clientPaused = false;
-            ws.socket.resume();
-        });
+        ws.socket.on('data', note);
+        ws.socket.on('drain', onWsDrain);
+        tcp.on('drain', onTcpDrain);
         const onTcpData = (chunk) => {
+            note();
             if (hibernated && hibernated.tcp === tcp) return;
             if (!ws.send(chunk)) {
-                tcp.pause();
-                ws.socket.once('drain', () => tcp.resume());
+                if (!draining) {
+                    draining = true;
+                    // Pause TCP so the relay cannot grow its buffers without
+                    // bound. WS drain events keep `lastActivity` advancing for
+                    // a healthy slow viewer; a viewer that never drains lets
+                    // the idle clock reach the stall threshold.
+                    tcp.pause();
+                    ws.socket.once('drain', resumeTcp);
+                }
+            } else if (draining) {
+                // The backlog cleared on its own: resume reading TCP.
+                draining = false;
+                ws.socket.removeListener('drain', resumeTcp);
+                tcp.resume();
             }
         };
         tcp.on('data', onTcpData);
@@ -682,13 +817,18 @@ export async function startRelay(options = {}) {
             if (hibernated && hibernated.tcp === tcp) {
                 // Keep the authenticated RFB TCP session alive while WKWebView
                 // is torn down; resume draining so the kernel buffer never fills.
+                hibernating = true;
+                detachBridge(bridge);
                 tcp.removeListener('data', onTcpData);
                 tcp.on('data', () => {});
                 tcp.resume();
                 log(`tcp #${id}: WebSocket closed (${code}), holding TCP socket for hibernated input`);
                 return;
             }
-            if (tcp.destroyed) return;
+            if (tcp.destroyed) {
+                release();
+                return;
+            }
             cause = cause || `client closed (${code})`;
             if (tcp.connecting) {
                 tcp.destroy();
@@ -701,8 +841,9 @@ export async function startRelay(options = {}) {
         });
         tcp.on('close', (hadError) => {
             targets.delete(tcp);
+            release();
             if (hibernated && hibernated.tcp === tcp) {
-                hibernated.closed = true;
+                hibernated.close();
                 hibernated = null;
             }
             if (hadError) {
@@ -811,7 +952,7 @@ export async function startRelay(options = {}) {
                         }
                         const [tcp] = targets;
                         const { RfbHibernateSession } = await import('./rfb-hibernate.mjs');
-                        if (hibernated) hibernated.closed = true;
+                        if (hibernated) hibernated.close();
                         hibernated = new RfbHibernateSession(tcp, state);
                         sendJson(res, 200, { hibernated: true });
                     }).catch(() => sendJson(res, 400, { error: 'Invalid hibernate state' }));
@@ -937,6 +1078,7 @@ export async function startRelay(options = {}) {
         if (!closing) {
             clearInterval(countersTimer);
             countersTimer = null;
+            clearStallTimer();
             if (hibernated) {
                 hibernated.close();
                 hibernated = null;
@@ -944,6 +1086,7 @@ export async function startRelay(options = {}) {
             const closed = new Promise(resolve => server.close(resolve));
             for (const socket of sockets) socket.destroy();
             for (const socket of targets) socket.destroy();
+            bridges.clear();
             // A peer that will not finish closing must not hold shutdown open,
             // and closing twice must be the same shutdown, not a second one.
             const all = Promise.all([closed, closeUdp()]);
