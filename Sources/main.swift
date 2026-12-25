@@ -6,6 +6,81 @@ import IOKit
 import LocalAuthentication
 import Security
 
+// BEGIN app-location-guard
+/// Detects launches from a disk image or macOS App Translocation folder, where
+/// the bundle path changes after eject/reboot and invalidates TCC approvals.
+enum AppLocationGuard: Equatable {
+    case normal, translocated, diskImage
+
+    static func classify(bundlePath: String) -> Self {
+        if bundlePath.contains("/AppTranslocation/") { return .translocated }
+        if bundlePath.hasPrefix("/Volumes/") { return .diskImage }
+        return .normal
+    }
+}
+// END app-location-guard
+
+// BEGIN upgrade-tcc-guard
+/// Ad-hoc re-signing changes the code signature, so macOS invalidates the
+/// Accessibility approval for the previous build. Warn only when a previously
+/// trusted version no longer matches the running one.
+enum UpgradeTCCGuard {
+    static let lastTrustedKey = "lastTrustedBundleVersion"
+
+    static func shouldWarn(currentVersion: String?, lastTrustedVersion: String?, isTrusted: Bool) -> Bool {
+        guard !isTrusted,
+              let current = currentVersion, !current.isEmpty,
+              let previous = lastTrustedVersion, !previous.isEmpty,
+              previous != current else { return false }
+        return true
+    }
+
+    static let tccResetAdvice = "RmacDP was updated — in Accessibility, remove (−) the old RmacDP entry and re-add it, then Relaunch."
+}
+// END upgrade-tcc-guard
+
+// BEGIN screen-sharing-access
+/// Reads the local Screen Sharing access list without modifying it.
+/// Uses `dseditgroup` read-only queries; the group is absent when macOS is in
+/// "All users" mode, so an absent group means unrestricted access.
+enum ScreenSharingAccess: Equatable {
+    case allowed, notAllowed, unknown
+
+    static func classify(groupExitCode: Int32?, memberExitCode: Int32?, memberOutput: String?) -> Self {
+        guard let groupExitCode else { return .unknown }
+        if groupExitCode != 0 {
+            let lowercase = (memberOutput ?? "").lowercased()
+            if lowercase.contains("group not found") || lowercase.contains("not found") {
+                return .allowed
+            }
+            return .unknown
+        }
+        guard let memberExitCode, let output = memberOutput else { return .unknown }
+        let lowercase = output.lowercased()
+        if lowercase.contains("is a member") { return .allowed }
+        if lowercase.contains("is not a member") { return .notAllowed }
+        if memberExitCode != 0 && lowercase.contains("group not found") { return .allowed }
+        return .unknown
+    }
+}
+// END screen-sharing-access
+
+// BEGIN input-monitoring-guard
+/// Input Monitoring is required for a real HID event tap (Fn/F1–F12 forwarding
+/// and full isolation from other users' synthetic HID events). Without it,
+/// ForeignInputShield falls back to a session tap.
+enum InputMonitoringGuard {
+    static let settingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+    static let warningTitle = "Input Monitoring"
+    static let warningTooltip = "Input Monitoring is off. Grant it so Fn+F1–F12 forwarding and full HID isolation work; otherwise RmacDP falls back to a session tap."
+
+    static func needsWarning(listenEventAccess: Bool, usingHIDTap: Bool, shieldActive: Bool) -> Bool {
+        if !listenEventAccess { return true }
+        return shieldActive && !usingHIDTap
+    }
+}
+// END input-monitoring-guard
+
 // BEGIN display-guard-core
 /// What CoreGraphics reports about this Mac's built-in panel on one reading.
 ///
@@ -805,6 +880,96 @@ enum LiteDesktopSetup: Equatable {
     }
 }
 // END lite-desktop-setup
+
+// BEGIN quick-setup
+/// Builds a single elevated `quick-setup.sh` invocation. Every user-supplied
+/// value is passed as `argv` and quoted with AppleScript's `quoted form of`,
+/// never interpolated into the AppleScript source itself.
+enum QuickSetup {
+    struct Options: Equatable {
+        var target: String
+        var invoker: String
+        var createUser: Bool = false
+        var fullName: String? = nil
+        var passwordFile: String? = nil
+        var enableSharing: Bool = false
+        var liteDesktop: Bool = false
+        var installLogout: Bool = false
+        var agentApp: String? = nil
+    }
+
+    /// Creates an exclusive 0600 temporary file for the account password.
+    /// Swift deletes it in a `defer` once the elevated script finishes so the
+    /// plaintext never lingers on disk.
+    static func writePasswordFile(_ password: String) -> String? {
+        let dir = NSTemporaryDirectory()
+        let name = ".rmacdp-quick-setup-\(getpid())-\(UUID().uuidString).pw"
+        let path = (dir as NSString).appendingPathComponent(name)
+        let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return nil }
+        let data = Data(password.utf8)
+        let written = data.withUnsafeBytes { raw -> Int in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(descriptor, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return -1
+                }
+                offset += n
+            }
+            return offset
+        }
+        guard written == data.count, fsync(descriptor) == 0, close(descriptor) == 0 else {
+            _ = close(descriptor)
+            unlink(path)
+            return nil
+        }
+        return path
+    }
+
+    /// Returns the exact `osascript` argv for the unified setup script, or nil
+    /// when the inputs are invalid or the bundled script is missing.
+    static func arguments(bundle: URL, options: Options, invoker: String = NSUserName()) -> [String]? {
+        let target = options.target
+        let effectiveInvoker = options.invoker.isEmpty ? invoker : options.invoker
+        guard LogoutGuard.isPlainShortName(target),
+              LogoutGuard.isPlainShortName(effectiveInvoker),
+              target != "root", target != effectiveInvoker else { return nil }
+        let script = bundle.appendingPathComponent("Contents/Resources/QuickSetup/quick-setup.sh").path
+        guard FileManager.default.fileExists(atPath: script) else { return nil }
+        if options.createUser {
+            guard let fullName = options.fullName, !fullName.isEmpty,
+                  let passwordFile = options.passwordFile,
+                  FileManager.default.fileExists(atPath: passwordFile) else { return nil }
+        }
+        if options.installLogout {
+            guard let agent = options.agentApp, FileManager.default.fileExists(atPath: agent) else { return nil }
+        }
+        guard options.createUser || options.enableSharing || options.liteDesktop || options.installLogout else {
+            return nil
+        }
+
+        var argv: [String] = ["-e", """
+            on run argv
+                set cmd to "/bin/bash " & quoted form of (item 1 of argv)
+                repeat with i from 2 to (count of argv)
+                    set cmd to cmd & " " & quoted form of (item i of argv)
+                end repeat
+                do shell script cmd with administrator privileges with prompt "Set up RmacDP’s second account."
+            end run
+            """, script, "--target", target, "--invoker", effectiveInvoker]
+        if options.createUser {
+            argv += ["--create-user", "--full-name", options.fullName ?? "",
+                     "--password-file", options.passwordFile ?? ""]
+        }
+        if options.enableSharing { argv.append("--enable-sharing") }
+        if options.liteDesktop { argv.append("--lite-desktop") }
+        if options.installLogout { argv += ["--install-logout", "--agent-app", options.agentApp ?? ""] }
+        return argv
+    }
+}
+// END quick-setup
 
 // BEGIN logout-guard-core
 /// What RmacDP may do about the account behind a closing viewer.
@@ -1695,6 +1860,15 @@ final class ForeignInputShield {
         return tap != nil
     }
 
+    /// True when the active tap is `.cghidEventTap` (requires Input Monitoring)
+    /// and false when it fell back to `.cgSessionEventTap`. Backed by an
+    /// associated object so start()/stop() slices compile in offline test stubs.
+    private static let hidTapKey = UnsafeRawPointer(bitPattern: 0x524D4143)!
+    private(set) var usingHIDTap: Bool {
+        get { (objc_getAssociatedObject(self, Self.hidTapKey) as? NSNumber)?.boolValue ?? false }
+        set { objc_setAssociatedObject(self, Self.hidTapKey, NSNumber(value: newValue), .OBJC_ASSOCIATION_RETAIN) }
+    }
+
     static func shouldDrop(sourcePID: Int64, sourceUID: Int64, currentUID: uid_t) -> Bool {
         ForeignInputTranslator.shouldDrop(sourcePID: sourcePID, sourceUID: sourceUID, currentUID: currentUID)
     }
@@ -1812,6 +1986,7 @@ final class ForeignInputShield {
             let userInfo = Unmanaged.passUnretained(self).toOpaque()
             // Prefer .cghidEventTap so leaked kCGHIDEventTap clicks/keys are
             // dropped before mutating WindowServer's shared HID button state.
+            var hidTapFailed = false
             let created = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
@@ -1819,14 +1994,17 @@ final class ForeignInputShield {
                 eventsOfInterest: mask,
                 callback: callback,
                 userInfo: userInfo
-            ) ?? CGEvent.tapCreate(
-                tap: .cgSessionEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: callback,
-                userInfo: userInfo
-            )
+            ) ?? {
+                hidTapFailed = true
+                return CGEvent.tapCreate(
+                    tap: .cgSessionEventTap,
+                    place: .headInsertEventTap,
+                    options: .defaultTap,
+                    eventsOfInterest: mask,
+                    callback: callback,
+                    userInfo: userInfo
+                )
+            }()
 
             guard let created else {
                 ready.signal()
@@ -1845,6 +2023,7 @@ final class ForeignInputShield {
                 self.tap = created
                 self.runLoopSource = source
                 self.tapRunLoop = runLoop
+                objc_setAssociatedObject(self, UnsafeRawPointer(bitPattern: 0x524D4143)!, NSNumber(value: !hidTapFailed), .OBJC_ASSOCIATION_RETAIN)
             }
             stateLock.unlock()
             if !canInstall {
@@ -2214,6 +2393,7 @@ final class ForeignInputShield {
         runLoopSource = nil
         tapRunLoop = nil
         tapThread = nil
+        objc_setAssociatedObject(self, UnsafeRawPointer(bitPattern: 0x524D4143)!, NSNumber(value: false), .OBJC_ASSOCIATION_RETAIN)
         stateLock.unlock()
 
         flushReleaseEvents(releases)
@@ -2545,8 +2725,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var launcherContent: NSStackView?
     private var sharingReady: Bool?
     private lazy var setupAction = NSButton(title: "Set Up", target: self, action: #selector(continueSetup))
+    private lazy var quickSetupButton = NSButton(title: "Quick Setup…", target: self, action: #selector(openQuickSetup))
     private let setupHint = NSTextField(wrappingLabelWithString: "")
     private var nextSetupStep: SetupStep = .checking
+    private var screenSharingAccess: ScreenSharingAccess = .unknown
+    private var screenSharingAccessTarget: String?
+    private var upgradeTCCWarning = false
+    private var userRequestedInputMonitoring = false
+    private var quickSetupInFlight = false
 
     // BEGIN guided-setup
     enum SetupStep: Equatable {
@@ -2572,7 +2758,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let copy: (String, String)
         switch step {
         case .runtime: copy = ("Check Files", "The viewer needs its bundled runtime and display files.")
-        case .accessibility: copy = ("Grant Access", "Allow RmacDP in Accessibility to keep remote input separate.")
+        case .accessibility: copy = ("Grant Access", upgradeTCCWarning
+            ? UpgradeTCCGuard.tccResetAdvice
+            : "Allow RmacDP in Accessibility to keep remote input separate.")
         case .restart: copy = ("Relaunch", "Restart RmacDP to activate the input shield.")
         case .checking: copy = ("", "Checking Screen Sharing…")
         case .sharing: copy = ("Open Sharing", "Turn on Screen Sharing and allow the second account.")
@@ -2609,6 +2797,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private lazy var screenSharingPill = makeSetupPill(title: "Screen Sharing", action: #selector(openScreenSharingSettings))
     private lazy var accessibilityPill = makeSetupPill(title: "Accessibility", action: #selector(requestAccessibilityPermission))
+    private lazy var inputMonitoringPill = makeSetupPill(title: InputMonitoringGuard.warningTitle,
+                                                        action: #selector(requestInputMonitoringPermission))
     private lazy var logoutHelperPill = makeSetupPill(title: "Logout Helper", action: #selector(showLogoutHelperHint))
     private lazy var runtimePill = makeSetupPill(title: "Node.js", action: #selector(showRuntimeHint))
     private lazy var relaunchPill: NSButton = {
@@ -2620,6 +2810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return button
     }()
     private var screenSharingProbe: NWConnection?
+    private var screenSharingAccessTask: Task<Void, Never>?
     /// One explicit Log Out & Reconnect, captured so a later reconnect can
     /// never target a different account, display configuration, or session.
     private struct LogoutReconnectPlan: Equatable {
@@ -2756,7 +2947,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let viewerRow = NSStackView(views: [connectionStatus, viewerSpacer, disconnect])
         viewerRow.spacing = 10
         viewerRow.alignment = .centerY
-        let form = NSStackView(views: [label, account])
+        quickSetupButton.bezelStyle = .rounded
+        quickSetupButton.controlSize = .small
+        quickSetupButton.toolTip = "Create or configure a second macOS account in one administrator prompt."
+        let form = NSStackView(views: [label, account, quickSetupButton])
         form.spacing = 8
         form.alignment = .centerY
         account.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -2794,7 +2988,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let heroHeader = makeExperimentalHeroHeader(title: title, instructions: instructions)
         let setupSpacer = NSView()
         setupSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let setupRow = NSStackView(views: [screenSharingPill, accessibilityPill, logoutHelperPill, runtimePill, setupSpacer, relaunchPill])
+        let setupRow = NSStackView(views: [screenSharingPill, accessibilityPill, inputMonitoringPill,
+                                           logoutHelperPill, runtimePill, setupSpacer, relaunchPill])
         setupRow.orientation = .horizontal
         setupRow.alignment = .centerY
         setupRow.spacing = 6
@@ -2951,6 +3146,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         window.makeFirstResponder(account)
         updateConnectButton()
         NSApp.activate(ignoringOtherApps: true)
+        // Non-blocking: a DMG or translocated launch breaks TCC approvals
+        // after eject/reboot, so nudge the user toward /Applications.
+        if AppLocationGuard.classify(bundlePath: Bundle.main.bundlePath) != .normal {
+            showAppLocationWarning()
+        }
         monitorMemoryPressure()
         startRelay(preferredPort: 15900)
     }
@@ -3059,6 +3259,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 status.stringValue = "Macro input shield is active. Ready to connect."
             }
         }
+        let currentAccount = account.stringValue
+        updateRecentAccounts()
+        account.stringValue = currentAccount
+        updateAccountHint()
         updateShieldBadge()
         refreshSetupStatus()
         updateConnectButton()
@@ -3088,14 +3292,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     private func refreshSetupStatus() {
         let axTrusted = AXIsProcessTrusted()
+        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if axTrusted {
+            if let currentVersion, !currentVersion.isEmpty {
+                UserDefaults.standard.set(currentVersion, forKey: UpgradeTCCGuard.lastTrustedKey)
+            }
+            upgradeTCCWarning = false
+        } else {
+            let lastTrusted = UserDefaults.standard.string(forKey: UpgradeTCCGuard.lastTrustedKey)
+            upgradeTCCWarning = UpgradeTCCGuard.shouldWarn(
+                currentVersion: currentVersion, lastTrustedVersion: lastTrusted, isTrusted: axTrusted)
+        }
+        let axHint: String
+        if axTrusted {
+            axHint = "Accessibility is enabled for RmacDP."
+        } else if upgradeTCCWarning {
+            axHint = "Click to open Accessibility. " + UpgradeTCCGuard.tccResetAdvice
+        } else {
+            axHint = "Click to open the Accessibility permission prompt."
+        }
         styleSetupPill(
             accessibilityPill,
             title: axTrusted ? "Accessibility" : "Grant Accessibility",
             ok: axTrusted,
-            hint: axTrusted
-                ? "Accessibility is enabled for RmacDP."
-                : "Click to open the Accessibility permission prompt."
+            hint: axHint
         )
+        updateInputMonitoringPill()
+        updateAccountHint()
 
         let hasNode = DesktopViewer.findNodeExecutable() != nil
         let hasNoVNC = Bundle.main.url(forResource: "ard", withExtension: "html", subdirectory: "noVNC-ARD") != nil
@@ -3132,6 +3355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                         ok: true,
                         hint: "macOS Screen Sharing is listening on port 5900."
                     )
+                    self.checkScreenSharingAccess(for: self.username)
                 }
             case .failed, .waiting:
                 probe?.cancel()
@@ -3139,6 +3363,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                     guard let self, self.screenSharingProbe === probe else { return }
                     self.screenSharingProbe = nil
                     self.sharingReady = false
+                    self.screenSharingAccess = .unknown
+                    self.screenSharingAccessTask?.cancel()
                     self.refreshLogoutSetup()
                     self.styleSetupPill(
                         self.screenSharingPill,
@@ -3160,14 +3386,354 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
     }
 
+    private func openUsersAndGroupsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Users-Groups-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func updateInputMonitoringPill() {
+        let needsAccess = InputMonitoringGuard.needsWarning(
+            listenEventAccess: CGPreflightListenEventAccess(),
+            usingHIDTap: inputShield.usingHIDTap,
+            shieldActive: inputShield.isActive
+        )
+        inputMonitoringPill.isHidden = !needsAccess
+        if needsAccess {
+            styleSetupPill(inputMonitoringPill,
+                           title: InputMonitoringGuard.warningTitle,
+                           ok: false,
+                           hint: InputMonitoringGuard.warningTooltip)
+        }
+    }
+
+    @objc private func requestInputMonitoringPermission() {
+        userRequestedInputMonitoring = true
+        _ = CGRequestListenEventAccess()
+        if let url = URL(string: InputMonitoringGuard.settingsURL) {
+            NSWorkspace.shared.open(url)
+        }
+        updateInputMonitoringPill()
+    }
+
+    /// Check whether `target` is on the Screen Sharing allow list once Sharing
+    /// is listening. Read-only: `dseditgroup` is never used to modify the group.
+    private func checkScreenSharingAccess(for target: String) {
+        guard LogoutGuard.isPlainShortName(target), target != NSUserName() else {
+            screenSharingAccess = .unknown
+            screenSharingAccessTarget = nil
+            return
+        }
+        if screenSharingAccessTarget == target, screenSharingAccess == .notAllowed { return }
+        screenSharingAccessTarget = target
+        screenSharingAccessTask?.cancel()
+        screenSharingAccessTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let group = self.readOnlyCommand("/usr/bin/dseditgroup", ["-o", "read", "com.apple.access_screensharing"])
+            let member = self.readOnlyCommand("/usr/bin/dseditgroup",
+                                              ["-o", "checkmember", "-m", target, "com.apple.access_screensharing"])
+            let result = ScreenSharingAccess.classify(
+                groupExitCode: group?.status,
+                memberExitCode: member?.status,
+                memberOutput: member?.output
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sharingReady == true,
+                      self.screenSharingAccessTarget == target, self.username == target else { return }
+                self.screenSharingAccess = result
+                self.updateScreenSharingPill()
+            }
+        }
+    }
+
+    private func updateScreenSharingPill() {
+        guard let ready = sharingReady else { return }
+        let target = screenSharingAccessTarget ?? ""
+        let unauthorized = ready && screenSharingAccess == .notAllowed && !target.isEmpty
+        styleSetupPill(
+            screenSharingPill,
+            title: unauthorized ? "Allow \(target)" : (ready ? "Screen Sharing" : "Enable Screen Sharing"),
+            ok: ready && !unauthorized,
+            hint: unauthorized
+                ? "Screen Sharing is on, but \(target) is not allowed to connect. Click Quick Setup or Sharing Settings to allow \(target)."
+                : (ready ? "macOS Screen Sharing is listening on port 5900."
+                         : "Click to open System Settings → Sharing → Screen Sharing.")
+        )
+        if unauthorized {
+            screenSharingPill.contentTintColor = .systemOrange
+            screenSharingPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
+        }
+    }
+
+    private func updateAccountHint() {
+        let empty = account.numberOfItems == 0 && username.isEmpty
+        account.placeholderString = empty
+            ? "No second account yet — click Quick Setup… or Create Account"
+            : "Choose an account or type its short name"
+        quickSetupButton.title = empty ? "Create Account…" : "Quick Setup…"
+        quickSetupButton.toolTip = empty
+            ? "Create a second standard account and configure RmacDP in one administrator prompt."
+            : "Create or configure a second macOS account in one administrator prompt."
+        if empty {
+            setupHint.stringValue = "No second macOS account yet. Use Quick Setup… to create one and enable Screen Sharing in one administrator prompt."
+        }
+    }
+
+    @objc private func openUsersAndGroupsSettingsAction() {
+        openUsersAndGroupsSettings()
+    }
+
     @objc private func requestAccessibilityPermission() {
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(opts)
-        if !trusted,
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        if !trusted {
+            if upgradeTCCWarning {
+                status.stringValue = UpgradeTCCGuard.tccResetAdvice
+            }
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
         }
         refreshSetupStatus()
+    }
+
+    private func showAppLocationWarning() {
+        let alert = NSAlert()
+        alert.messageText = "Move RmacDP to the Applications folder"
+        alert.informativeText = "RmacDP was launched from a disk image or an App Translocation folder. Accessibility and Input Monitoring permissions can break after ejecting the DMG or rebooting, and upgrades may prompt repeatedly. Copy RmacDP to /Applications and open it from there."
+        alert.addButton(withTitle: "Open Applications Folder")
+        alert.addButton(withTitle: "Continue Anyway")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications"))
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    // MARK: Unified Quick Setup sheet (one administrator prompt)
+
+    private static let quickSetupStateKey = UnsafeRawPointer(bitPattern: 0x524D4151)!
+
+    private struct QuickSetupSelection {
+        let target: String
+        let createUser: Bool
+        let fullName: String
+        let password: String
+        let enableSharing: Bool
+        let liteDesktop: Bool
+        let installLogout: Bool
+    }
+
+    private func makeQuickSetupAccessory(_ selection: QuickSetupSelection) -> NSView {
+        let createBox = NSButton(checkboxWithTitle: "Create new Standard account", target: nil, action: nil)
+        createBox.state = selection.createUser ? .on : .off
+        let shortName = NSTextField()
+        shortName.placeholderString = "Short name (e.g. second)"
+        shortName.stringValue = selection.target
+        shortName.setAccessibilityLabel("New account short name")
+        let fullName = NSTextField()
+        fullName.placeholderString = "Full name (optional)"
+        fullName.stringValue = selection.fullName
+        fullName.setAccessibilityLabel("New account full name")
+        let password = NSSecureTextField()
+        password.placeholderString = "Account password"
+        password.stringValue = selection.password
+        password.setAccessibilityLabel("New account password")
+        let accountFields = NSStackView(views: [shortName, fullName, password])
+        accountFields.orientation = .vertical
+        accountFields.alignment = .leading
+        accountFields.spacing = 6
+        accountFields.isHidden = !selection.createUser
+
+        let sharingBox = NSButton(
+            checkboxWithTitle: "Enable Screen Sharing & allow this account", target: nil, action: nil)
+        sharingBox.state = selection.enableSharing ? .on : .off
+        let liteBox = NSButton(
+            checkboxWithTitle: "Enable Lite Desktop Mode (saves ~700 MB–1 GB RAM)", target: nil, action: nil)
+        liteBox.state = selection.liteDesktop ? .on : .off
+        let logoutBox = NSButton(
+            checkboxWithTitle: "Install Automatic Logout Helper", target: nil, action: nil)
+        logoutBox.state = selection.installLogout ? .on : .off
+
+        let stack = NSStackView(views: [createBox, accountFields, sharingBox, liteBox, logoutBox])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Keep the checkbox states synchronized as the user toggles them,
+        // without needing an outlet to the alert's accessory view.
+        let state = QuickSetupState()
+        state.refresh = { [weak state] in
+            guard let state else { return }
+            accountFields.isHidden = createBox.state == .off
+            state.target = shortName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.fullName = fullName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            state.password = password.stringValue
+            state.createUser = createBox.state == .on
+            state.sharing = sharingBox.state == .on
+            state.lite = liteBox.state == .on
+            state.logout = logoutBox.state == .on
+        }
+        for field in [shortName, fullName, password] {
+            field.target = state
+            field.action = #selector(QuickSetupState.refresh(_:))
+        }
+        for box in [createBox, sharingBox, liteBox, logoutBox] {
+            box.target = state
+            box.action = #selector(QuickSetupState.refresh(_:))
+        }
+        state.refresh?()
+        objc_setAssociatedObject(stack, Self.quickSetupStateKey, state, .OBJC_ASSOCIATION_RETAIN)
+        return stack
+    }
+
+    private final class QuickSetupState: NSObject {
+        var refresh: (() -> Void)?
+        var target = ""
+        var fullName = ""
+        var password = ""
+        var createUser = false
+        var sharing = false
+        var lite = false
+        var logout = false
+        @objc func refresh(_ sender: Any?) { refresh?() }
+    }
+
+    @objc private func openQuickSetup() {
+        guard !quickSetupInFlight else { return }
+        let current = username
+        let hasSecondary = LogoutSetup.accountChoices(
+            recent: UserDefaults.standard.stringArray(forKey: "recentAccounts") ?? [],
+            homes: (try? FileManager.default.contentsOfDirectory(atPath: "/Users")) ?? [],
+            current: getuid()) { name in
+                guard let entry = getpwnam(name)?.pointee, let directory = entry.pw_dir else { return nil }
+                return (entry.pw_uid, String(cString: directory))
+            }.contains(current)
+        let createByDefault = !hasSecondary
+        let selection = QuickSetupSelection(
+            target: hasSecondary ? current : "",
+            createUser: createByDefault,
+            fullName: "",
+            password: "",
+            enableSharing: sharingReady != true || screenSharingAccess == .notAllowed,
+            liteDesktop: LiteDesktopSetup.inspect(current) == .standard,
+            installLogout: false
+        )
+        let alert = NSAlert()
+        alert.messageText = "Quick Setup…"
+        alert.informativeText = "Create or configure a second macOS account and its permissions with one administrator prompt."
+        alert.addButton(withTitle: "Run Quick Setup")
+        alert.addButton(withTitle: "Cancel")
+        let accessory = makeQuickSetupAccessory(selection)
+        accessory.frame = NSRect(x: 0, y: 0, width: 380, height: 190)
+        alert.accessoryView = accessory
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let state = objc_getAssociatedObject(accessory, Self.quickSetupStateKey) as? QuickSetupState else {
+            return
+        }
+        state.refresh?()
+        let target = state.target
+        if state.createUser {
+            guard LogoutGuard.isPlainShortName(target), target != "root", target != NSUserName() else {
+                status.stringValue = "Enter a valid short name for the new account (letters, digits, . _ -)."
+                return
+            }
+            guard !state.password.isEmpty else {
+                status.stringValue = "Enter a password for the new account."
+                return
+            }
+        } else {
+            guard LogoutGuard.isPlainShortName(target), target != NSUserName(),
+                  let entry = getpwnam(target)?.pointee, entry.pw_uid >= 501,
+                  entry.pw_uid != getuid() else {
+                status.stringValue = "Select or enter a valid secondary macOS account."
+                return
+            }
+        }
+        runQuickSetup(QuickSetupSelection(
+            target: target,
+            createUser: state.createUser,
+            fullName: state.fullName.isEmpty ? target : state.fullName,
+            password: state.password,
+            enableSharing: state.sharing,
+            liteDesktop: state.lite,
+            installLogout: state.logout
+        ))
+    }
+
+    private func runQuickSetup(_ selection: QuickSetupSelection) {
+        let invoker = NSUserName()
+        var passwordFile: String?
+        defer {
+            if let passwordFile { unlink(passwordFile) }
+        }
+        if selection.createUser {
+            guard let path = QuickSetup.writePasswordFile(selection.password) else {
+                status.stringValue = "Couldn’t create the private password file for Quick Setup."
+                return
+            }
+            passwordFile = path
+        }
+        let options = QuickSetup.Options(
+            target: selection.target,
+            invoker: invoker,
+            createUser: selection.createUser,
+            fullName: selection.createUser ? (selection.fullName.isEmpty ? selection.target : selection.fullName) : nil,
+            passwordFile: passwordFile,
+            enableSharing: selection.enableSharing,
+            liteDesktop: selection.liteDesktop,
+            installLogout: selection.installLogout,
+            agentApp: selection.installLogout ? LogoutSetup.agent : nil
+        )
+        guard let command = QuickSetup.arguments(bundle: Bundle.main.bundleURL, options: options, invoker: invoker) else {
+            status.stringValue = "Quick Setup script is missing. Open a complete RmacDP build."
+            return
+        }
+        quickSetupInFlight = true
+        updateConnectButton()
+        status.stringValue = "Waiting for administrator approval to set up \(selection.target)…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            task.arguments = command
+            task.standardOutput = FileHandle.nullDevice
+            let errors = Pipe()
+            task.standardError = errors
+            let message: String
+            let completed: Bool
+            do {
+                try task.run()
+                let data = errors.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                completed = task.terminationStatus == 0
+                if completed {
+                    message = "Quick Setup completed for \(selection.target)."
+                } else if detail.contains("(-128)") {
+                    message = "Quick Setup cancelled."
+                } else {
+                    message = "Quick Setup failed. " + String(detail.prefix(220))
+                }
+            } catch {
+                completed = false
+                message = "Couldn’t start Quick Setup. " + error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.quickSetupInFlight = false
+                self.updateRecentAccounts()
+                self.account.stringValue = selection.target
+                if completed && selection.createUser {
+                    self.savePassword(selection.password, for: selection.target)
+                }
+                self.refreshSetupStatus()
+                self.refreshLogoutSetup()
+                if completed && selection.enableSharing {
+                    self.checkScreenSharingAccess(for: selection.target)
+                }
+                self.updateConnectButton()
+                self.status.stringValue = message
+            }
+        }
     }
 
     private var installingLogoutFor: String?
@@ -3912,6 +4478,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
         loadSavedPassword(for: username)
         refreshLogoutSetup()
+        screenSharingAccess = .unknown
+        screenSharingAccessTarget = nil
+        screenSharingAccessTask?.cancel()
+        if sharingReady == true { checkScreenSharingAccess(for: username) }
     }
 
     func comboBoxSelectionDidChange(_ notification: Notification) {
@@ -4052,6 +4622,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         connect.title = differentAccount && name.count <= 18 ? "Connect to \(name)" : "Connect"
         let shieldReady = inputShield.isActive
         connect.isEnabled = ready && differentAccount && shieldReady
+        if connect.isEnabled {
+            connect.toolTip = nil
+        } else if !ready {
+            connect.toolTip = busy ? "Wait for the current connection to finish." : "Starting the local relay…"
+        } else if !shieldReady {
+            connect.toolTip = "Grant Accessibility and activate the input shield first."
+        } else if !differentAccount {
+            connect.toolTip = "Select or create a second macOS account first."
+        } else {
+            connect.toolTip = "Enable Screen Sharing first."
+        }
         reconnect.isEnabled = ready && lastAccount != nil && shieldReady
         if busy {
             busySpinner.startAnimation(nil)
@@ -4062,6 +4643,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         experimentalFirstPicker.isEnabled = pickersEnabled
         experimentalSecondPicker.isEnabled = pickersEnabled
         setupAction.isEnabled = pickersEnabled && logoutAttempts.isEmpty && installingLogoutFor == nil
+        let relaunchNeeded = (AXIsProcessTrusted() && !inputShield.isActive)
+            || upgradeTCCWarning
+            || (!CGPreflightListenEventAccess() && userRequestedInputMonitoring)
+        relaunchPill.isHidden = !relaunchNeeded
         relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
         // The color mode is negotiated when a viewer loads, so a live viewer
         // keeps the mode it was created with. Lock the checkbox while one is
