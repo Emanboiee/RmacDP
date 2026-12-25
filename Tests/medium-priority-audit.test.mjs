@@ -50,6 +50,11 @@ test('S2: installer validates helper source ownership and bundle signature', () 
     assert.match(installer, /\[0-7\]\[0-7\]\[2367\]\|\[0-7\]\[2367\]\[0-7\]\)/);
     assert.doesNotMatch(installer, /\*\[2367\]\*\)/);
     assert.match(installer, /\/usr\/bin\/codesign --verify --deep --strict "\$rmacdp_bundle_root"/);
+    // Bundled installer lives at *.app/Contents/Resources/LogoutSetup (3 levels
+    // below .app, not 2). Resolving only ../.. pointed codesign at Contents/.
+    assert.ok(installer.includes('*.app/Contents/Resources/LogoutSetup)'));
+    assert.ok(installer.includes('rmacdp_bundle_root=${repo_dir%/Contents/Resources/LogoutSetup}'));
+    assert.doesNotMatch(installer, /cd "\$repo_dir\/\.\.\/\.\."/);
 });
 
 test('S2: helper source mode check accepts 755/700/644 and refuses group/other write', () => {

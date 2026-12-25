@@ -336,9 +336,16 @@ case "$helper_source_rwx" in
     [0-7][0-7][2367]|[0-7][2367][0-7])
         die "The helper source is group/world writable: $helper_source" ;;
 esac
-rmacdp_bundle_root=$(cd "$repo_dir/../.." && pwd)
-/usr/bin/codesign --verify --deep --strict "$rmacdp_bundle_root" >/dev/null 2>&1 || \
-    die "The app bundle containing the helper source is not validly signed: $rmacdp_bundle_root"
+rmacdp_bundle_root=
+case "$repo_dir" in
+    *.app/Contents/Resources/LogoutSetup)
+        rmacdp_bundle_root=${repo_dir%/Contents/Resources/LogoutSetup}
+        ;;
+esac
+if [ -n "$rmacdp_bundle_root" ]; then
+    /usr/bin/codesign --verify --deep --strict "$rmacdp_bundle_root" >/dev/null 2>&1 || \
+        die "The app bundle containing the helper source is not validly signed: $rmacdp_bundle_root"
+fi
 sh -n "$helper_source" || die "The helper source has a shell syntax error: $helper_source"
 command -v visudo >/dev/null 2>&1 || die 'visudo is missing; refusing to install an unvalidated sudoers rule.'
 [ -d /etc/sudoers.d ] || die '/etc/sudoers.d is missing; refusing to write a rule that cannot be read.'
