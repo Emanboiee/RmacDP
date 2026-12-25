@@ -42,7 +42,7 @@ pid_swift_app=$!
 (
     rc=0
     /usr/bin/swiftc -typecheck Sources/LogoutAgent/main.swift || rc=1
-    for script in build-app.sh bundle-node.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh optimize-second-account.sh Sources/rmacdp-logout; do
+    for script in build-app.sh bundle-node.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh optimize-second-account.sh quick-setup.sh Sources/rmacdp-logout; do
         /bin/bash -n "$script" || { printf 'syntax error: %s\n' "$script"; rc=1; }
     done
     [ "$rc" -eq 0 ] && echo 'OK: LogoutAgent typecheck and shell script syntax'

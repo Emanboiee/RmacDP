@@ -114,6 +114,8 @@ before(() => {
                     '#!/bin/sh\n# bundled installer marker\nexit 0\n');
     writeExecutable(path.join(copy, 'optimize-second-account.sh'),
                     '#!/bin/sh\n# bundled lite desktop marker\nexit 0\n');
+    writeExecutable(path.join(copy, 'quick-setup.sh'),
+                    '#!/bin/bash\n# bundled quick setup marker\nexit 0\n');
     writeExecutable(path.join(copy, 'Sources', 'rmacdp-logout'),
                     '#!/bin/sh\n# bundled helper marker\nexit 0\n');
     fs.mkdirSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'ard', 'hp', 'vendor', 'libav', 'sources'), { recursive: true });
@@ -208,6 +210,11 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
     assert.equal(fs.readFileSync(liteScript, 'utf8'),
                  fs.readFileSync(path.join(copy, 'optimize-second-account.sh'), 'utf8'));
     assert.ok(fs.statSync(liteScript).mode & 0o111);
+
+    const quickSetup = path.join(built, 'Contents', 'Resources', 'QuickSetup', 'quick-setup.sh');
+    assert.equal(fs.readFileSync(quickSetup, 'utf8'),
+                 fs.readFileSync(path.join(copy, 'quick-setup.sh'), 'utf8'));
+    assert.ok(fs.statSync(quickSetup).mode & 0o111);
 
     const installerSource = fs.readFileSync(path.join(repository, 'install-logout-helper.sh'), 'utf8');
     assert.ok(installerSource.includes('helper_source=$repo_dir/Sources/rmacdp-logout'),

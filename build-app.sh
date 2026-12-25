@@ -30,7 +30,7 @@ if [[ "${1:-}" == --system-node ]]; then system_node=true; shift; fi
 for f in Sources/Info.plist Sources/RmacDP.entitlements.plist Sources/LogoutAgent.entitlements.plist Sources/Node.entitlements.plist \
          Sources/DesktopViewer.swift Sources/main.swift \
          Sources/remote-clicker.js Sources/viewer-relay.mjs \
-         install-logout-helper.sh Sources/rmacdp-logout optimize-second-account.sh; do
+         install-logout-helper.sh Sources/rmacdp-logout optimize-second-account.sh quick-setup.sh; do
   [[ -f "$f" ]] || die "missing source file: $f"
 done
 [[ -d Vendor/noVNC-ARD ]] || die "missing vendor directory: Vendor/noVNC-ARD"
@@ -93,6 +93,14 @@ lite_dir="$stage_app/Contents/Resources/LiteDesktop"
 mkdir -p "$lite_dir"
 cp optimize-second-account.sh "$lite_dir/optimize-second-account.sh"
 chmod 0755 "$lite_dir/optimize-second-account.sh"
+
+# --- bundled single-prompt quick setup ---------------------------------------
+# Lives next to LiteDesktop, LogoutSetup, and Helpers so its sibling lookups
+# work from Contents/Resources/QuickSetup/quick-setup.sh.
+quick_setup_dir="$stage_app/Contents/Resources/QuickSetup"
+mkdir -p "$quick_setup_dir"
+cp quick-setup.sh "$quick_setup_dir/quick-setup.sh"
+chmod 0755 "$quick_setup_dir/quick-setup.sh"
 
 # --- bundled logout agent ----------------------------------------------------
 # Package the standalone agent as-is. It is rebuilt only when it is missing:
