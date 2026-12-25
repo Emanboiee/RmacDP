@@ -173,6 +173,15 @@ test('a completed logout records the installation and OS, and a failure clears i
     assert.match(failure, /UserDefaults\.standard\.removeObject\(forKey: provenKey\)/);
 });
 
+test('checkPermission persists installation proof so System Events idle-exit does not revert ready to unknown', () => {
+    const check = agentSource.slice(agentSource.indexOf('@objc func checkPermission()'),
+                                    agentSource.indexOf('let app = NSApplication.shared'));
+    assert.match(check, /UserDefaults\.standard\.set\(fingerprint, forKey: "provenLogoutInstallation"\)/);
+    assert.match(check, /UserDefaults\.standard\.removeObject\(forKey: "provenLogoutInstallation"\)/);
+    assert.match(check, /onReadinessPublished\?\(readiness\)/);
+    assert.match(agentSource, /consent\.onReadinessPublished = \{ agent\.syncVerifiedReadiness\(\$0\) \}/);
+});
+
 test('readiness is published atomically with exact contents and user ownership', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rmacdp-readiness-'));
     const acks = path.join(directory, 'acks');

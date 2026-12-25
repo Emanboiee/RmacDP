@@ -137,6 +137,7 @@ final class ConsentDelegate: NSObject, NSApplicationDelegate {
     private let installation = SetupInvitation.installationID()
     private var nextCheck = Date().addingTimeInterval(4)
     private var retryItem: NSStatusItem?
+    var onReadinessPublished: ((AutomationReadiness) -> Void)?
 
     private func setRetryVisible(_ visible: Bool) {
         if !visible, let item = retryItem {
@@ -206,12 +207,24 @@ final class ConsentDelegate: NSObject, NSApplicationDelegate {
         let readiness: AutomationReadiness
         if allowed {
             readiness = .ready
+            // System Events auto-exits shortly after an AppleScript probe, so
+            // subsequent non-prompting checks see procNotFound (.unknown).
+            // Record the installation+OS proof right away so refreshReadiness()
+            // does not clobber a freshly verified .ready back to .unknown.
+            if let currentInstall = SetupInvitation.installationID() {
+                let fingerprint = "\(currentInstall)|\(ProcessInfo.processInfo.operatingSystemVersionString)"
+                UserDefaults.standard.set(fingerprint, forKey: "provenLogoutInstallation")
+            }
         } else if (error?[NSAppleScript.errorNumber] as? Int) == -1743 {
             readiness = .denied
+            UserDefaults.standard.removeObject(forKey: "provenLogoutInstallation")
         } else {
             readiness = .unknown
         }
         let reported = ReadinessReporter.publish(readiness)
+        if reported {
+            onReadinessPublished?(readiness)
+        }
         if allowed && reported { setRetryVisible(false) }
         let alert = NSAlert()
         alert.messageText = allowed ? "Logout permission is ready" : "Logout permission is missing"
@@ -278,6 +291,13 @@ final class RemoteLogoutAgent {
     private var provenFingerprint: String? {
         guard let currentInstall = currentInstallationID() else { return nil }
         return "\(currentInstall)|\(ProcessInfo.processInfo.operatingSystemVersionString)"
+    }
+
+    /// Updates the cached readiness immediately after ConsentDelegate verifies
+    /// permission so the 10-second poll does not overwrite it back to unknown.
+    func syncVerifiedReadiness(_ readiness: AutomationReadiness) {
+        lastReadiness = readiness
+        lastReadinessCheck = Date()
     }
 
     /// Rechecks Automation permission without prompting. The value is written
@@ -798,6 +818,7 @@ final class LiteDesktopReclaimer {
 let liteReclaimer = LiteDesktopReclaimer()
 
 agent.onBeforeLogout = { terminateUserAppsBeforeLogout() }
+consent.onReadinessPublished = { agent.syncVerifiedReadiness($0) }
 if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
     var compileErr: NSDictionary?
     _ = prewarmed.compileAndReturnError(&compileErr)
