@@ -3740,6 +3740,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         ))
     }
 
+    nonisolated private static func runAdminScript(
+        command: [String],
+        success: String,
+        cancelled: String,
+        failurePrefix: String,
+        launchErrorPrefix: String
+    ) -> (completed: Bool, message: String) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = command
+        task.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        task.standardError = errors
+        do {
+            try task.run()
+            let data = errors.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if task.terminationStatus == 0 {
+                return (true, success)
+            }
+            if detail.contains("(-128)") {
+                return (false, cancelled)
+            }
+            return (false, failurePrefix + String(detail.prefix(220)))
+        } catch {
+            return (false, launchErrorPrefix + error.localizedDescription)
+        }
+    }
+
     private func runQuickSetup(_ selection: QuickSetupSelection) {
         let invoker = NSUserName()
         var passwordFile: String?
@@ -3775,31 +3805,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             defer {
                 if let passwordFile { unlink(passwordFile) }
             }
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            task.arguments = command
-            task.standardOutput = FileHandle.nullDevice
-            let errors = Pipe()
-            task.standardError = errors
-            let message: String
-            let completed: Bool
-            do {
-                try task.run()
-                let data = errors.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                completed = task.terminationStatus == 0
-                if completed {
-                    message = "Quick Setup completed for \(selection.target)."
-                } else if detail.contains("(-128)") {
-                    message = "Quick Setup cancelled."
-                } else {
-                    message = "Quick Setup failed. " + String(detail.prefix(220))
-                }
-            } catch {
-                completed = false
-                message = "Couldn’t start Quick Setup. " + error.localizedDescription
-            }
+            let (completed, message) = Self.runAdminScript(
+                command: command,
+                success: "Quick Setup completed for \(selection.target).",
+                cancelled: "Quick Setup cancelled.",
+                failurePrefix: "Quick Setup failed. ",
+                launchErrorPrefix: "Couldn’t start Quick Setup. "
+            )
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.quickSetupInFlight = false
@@ -3903,30 +3915,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             ? "Waiting for administrator approval to enable Lite Desktop for \(target)…"
             : "Waiting for administrator approval to restore defaults for \(target)…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            task.arguments = command
-            task.standardOutput = FileHandle.nullDevice
-            let errors = Pipe()
-            task.standardError = errors
-            let message: String
-            do {
-                try task.run()
-                let data = errors.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                if task.terminationStatus == 0 {
-                    message = enable
-                        ? "Lite Desktop enabled for \(target). Sign \(target) out and back in for full RAM savings."
-                        : "Standard desktop restored for \(target). Sign \(target) out and back in to restore all services."
-                } else if detail.contains("(-128)") {
-                    message = "Lite Desktop change cancelled."
-                } else {
-                    message = "Lite Desktop update failed. " + String(detail.prefix(220))
-                }
-            } catch {
-                message = "Couldn’t run Lite Desktop optimizer. " + error.localizedDescription
-            }
+            let (_, message) = Self.runAdminScript(
+                command: command,
+                success: enable
+                    ? "Lite Desktop enabled for \(target). Sign \(target) out and back in for full RAM savings."
+                    : "Standard desktop restored for \(target). Sign \(target) out and back in to restore all services.",
+                cancelled: "Lite Desktop change cancelled.",
+                failurePrefix: "Lite Desktop update failed. ",
+                launchErrorPrefix: "Couldn’t run Lite Desktop optimizer. "
+            )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.updatingLiteDesktopFor = nil
@@ -4000,31 +3997,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         refreshLogoutSetup()
         status.stringValue = "Waiting for administrator approval to set up logout for \(target)…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            task.arguments = command
-            task.standardOutput = FileHandle.nullDevice
-            let errors = Pipe()
-            task.standardError = errors
-            let message: String
-            let completed: Bool
-            do {
-                try task.run()
-                let data = errors.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                let detail = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                completed = task.terminationStatus == 0
-                if completed {
-                    message = "Installed for \(target). Sign in directly and choose Check Permission."
-                } else if detail.contains("(-128)") {
-                    message = "Logout setup cancelled."
-                } else {
-                    message = "Logout setup failed. " + String(detail.prefix(220))
-                }
-            } catch {
-                completed = false
-                message = "Couldn’t start logout setup. " + error.localizedDescription
-            }
+            let (completed, message) = Self.runAdminScript(
+                command: command,
+                success: "Installed for \(target). Sign in directly and choose Check Permission.",
+                cancelled: "Logout setup cancelled.",
+                failurePrefix: "Logout setup failed. ",
+                launchErrorPrefix: "Couldn’t start logout setup. "
+            )
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.installingLogoutFor = nil

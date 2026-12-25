@@ -29,7 +29,7 @@ if [[ "${1:-}" == --system-node ]]; then system_node=true; shift; fi
 
 for f in Sources/Info.plist Sources/RmacDP.entitlements.plist Sources/LogoutAgent.entitlements.plist Sources/Node.entitlements.plist \
          Sources/DesktopViewer.swift Sources/main.swift \
-         Sources/remote-clicker.js Sources/viewer-relay.mjs \
+         Sources/viewer-relay.mjs \
          install-logout-helper.sh Sources/rmacdp-logout optimize-second-account.sh quick-setup.sh; do
   [[ -f "$f" ]] || die "missing source file: $f"
 done
@@ -75,7 +75,6 @@ rm -rf \
   "$stage_app/Contents/Resources/noVNC-ARD/ard/hp/vendor/libav/sources" \
   "$stage_app/Contents/Resources/noVNC-ARD/ard/tests" \
   "$stage_app/Contents/Resources/noVNC-ARD/noVNC/app/locale"
-cp Sources/remote-clicker.js "$stage_app/Contents/Resources/noVNC-ARD/remote-clicker.js"
 cp Sources/viewer-relay.mjs "$stage_app/Contents/Resources/viewer-relay.mjs"
 
 # --- bundled logout setup ----------------------------------------------------
