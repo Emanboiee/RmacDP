@@ -130,7 +130,45 @@ rmacdp_save_signing_identity() {
     printf 'saved signing identity for future builds: %s\n' "$name" >&2
 }
 
-# rmacdp_clear_signing_identity
+# rmacdp_sign_bundle IDENTITY BUNDLE ENTITLEMENTS
+#
+# Signs BUNDLE with the hardened runtime (and ENTITLEMENTS on the outer
+# bundle only). Nested executables and helper apps are signed first without
+# inheriting the viewer's entitlements, because `codesign --deep` applies
+# --options and --entitlements to nested code. Verification still runs
+# `codesign --verify --deep --strict`.
+rmacdp_sign_bundle() {
+    local identity=$1 bundle=$2 entitlements=${3:-} codesign_bin=${RMACDP_CODESIGN:-/usr/bin/codesign}
+    local repo_root helper agent_ent node_ent
+    repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    agent_ent="$repo_root/Sources/LogoutAgent.entitlements.plist"
+    node_ent="$repo_root/Sources/Node.entitlements.plist"
+    if [ -d "$bundle/Contents/Helpers" ]; then
+        while IFS= read -r helper; do
+            [ -n "$helper" ] || continue
+            if [ -f "$agent_ent" ] && [[ "$helper" == *"RmacDP Logout Agent.app" ]]; then
+                "$codesign_bin" --force --options runtime --entitlements "$agent_ent" --sign "$identity" "$helper" || return 1
+            else
+                "$codesign_bin" --force --options runtime --sign "$identity" "$helper" || return 1
+            fi
+        done <<< "$(find "$bundle/Contents/Helpers" -maxdepth 1 -name '*.app' -type d)"
+    fi
+    if [ -f "$bundle/Contents/MacOS/node" ]; then
+        # V8 needs allow-jit to reserve CodeRange under hardened runtime; never
+        # give node the viewer's apple-events entitlement.
+        if [ -f "$node_ent" ]; then
+            "$codesign_bin" --force --options runtime --entitlements "$node_ent" --sign "$identity" "$bundle/Contents/MacOS/node" || return 1
+        else
+            "$codesign_bin" --force --options runtime --sign "$identity" "$bundle/Contents/MacOS/node" || return 1
+        fi
+    fi
+    if [ -n "$entitlements" ]; then
+        "$codesign_bin" --force --options runtime --entitlements "$entitlements" --sign "$identity" "$bundle"
+    else
+        "$codesign_bin" --force --options runtime --sign "$identity" "$bundle"
+    fi
+}
+
 rmacdp_clear_signing_identity() {
     local config=$(rmacdp_signing_config_path)
     rm -f "$config"

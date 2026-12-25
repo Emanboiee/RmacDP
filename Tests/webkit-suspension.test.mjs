@@ -282,7 +282,7 @@ test('the mitigation adds no timer, activity, observer, or visibility spoof', ()
 
 test('no additional wakeup activity is introduced', () => {
     assert.equal((viewerSource.match(/beginActivity\(/g) ?? []).length, 1);
-    assert.equal((viewerSource.match(/endActivity\(/g) ?? []).length, 1);
+    assert.equal((viewerSource.match(/endActivity\(/g) ?? []).length, 2);
 });
 
 // ---------------------------------------------------------------------------

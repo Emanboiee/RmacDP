@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Launching the bundled Node.js relay and osascript helpers, and sending
+         Apple Events for logout when hardened runtime is enabled. -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+    <!-- Bundled Node.js child processes run with their own signature, but the
+         WebKit/JS host and any in-process JIT keep this opt-in narrow. -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>

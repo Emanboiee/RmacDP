@@ -9,7 +9,16 @@ setup="$contents/Resources/LogoutSetup"
 executable="$contents/MacOS/RmacDP"
 for bundle in "$app" "$agent"; do
     /usr/bin/codesign --verify --deep --strict "$bundle"
+    entitlements=$(/usr/bin/codesign -d --verbose=2 --entitlements - "$bundle" 2>&1)
+    signature_info=$(/usr/bin/codesign -d --verbose=4 "$bundle" 2>&1)
+    grep -q 'com.apple.security.automation.apple-events' <<<"$entitlements"
+    grep -q 'flags=.*runtime' <<<"$signature_info"
 done
+# Hardened runtime must still allow V8 to start; run the bundled node once.
+node_entitlements=$(/usr/bin/codesign -d --verbose=2 --entitlements - "$contents/MacOS/node" 2>&1)
+grep -q 'com.apple.security.cs.allow-jit' <<<"$node_entitlements"
+[[ "$node_entitlements" != *'apple-events'* ]]
+"$contents/MacOS/node" -e 'process.exit(process.versions.node ? 0 : 1)' 
 test "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = local.rmacdp.experimental
 test "$(plutil -extract CFBundleIdentifier raw "$agent/Contents/Info.plist")" = local.rmacdp.logout-agent
 test -x "$agent/Contents/MacOS/RmacDP Logout Agent"

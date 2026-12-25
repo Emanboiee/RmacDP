@@ -318,6 +318,65 @@ enum WebKitSuspensionMitigation {
 #endif
 
 #if RMACDP_EXPERIMENTAL
+// BEGIN idle-hibernation-policy
+/// Pure decisions for idle hibernation and the adaptive power-assertion budget.
+///
+/// Idle hibernation reuses Pause Video's low-RAM path: WebKit is torn down and
+/// the local relay keeps forwarding macro input. Manual Pause Video is never
+/// touched by the idle timer, and background macro input never resets the
+/// human-idle clock or wakes WebKit (it already runs through the relay).
+enum IdleHibernationPolicy {
+    static let defaultIdleMinutes = 15
+    static let allowedIdleMinutes = [0, 5, 10, 15, 30, 60]
+
+    static func normalizedIdleMinutes(_ minutes: Int) -> Int {
+        allowedIdleMinutes.contains(minutes) ? minutes : defaultIdleMinutes
+    }
+
+    static func idleInterval(minutes: Int) -> TimeInterval {
+        TimeInterval(normalizedIdleMinutes(minutes) * 60)
+    }
+
+    /// Whether the viewer should enter idle hibernation right now.
+    /// Only fires after all display proofs are in, never while manually paused
+    /// or already hibernated, and never when `idleMinutes` is 0 (off).
+    static func shouldHibernateIdle(idleMinutes: Int, now: Date, lastHumanActivity: Date,
+                                    miniaturizedSince: Date?,
+                                    stopped: Bool, connectionUp: Bool, frameSeen: Bool,
+                                    manualVideoPaused: Bool, webViewHibernated: Bool,
+                                    windowIsKey: Bool) -> Bool {
+        let limit = idleInterval(minutes: idleMinutes)
+        guard limit > 0, !stopped, connectionUp, frameSeen,
+              !manualVideoPaused, !webViewHibernated else { return false }
+        if let miniaturizedSince, now.timeIntervalSince(miniaturizedSince) >= min(limit, 60) {
+            return true
+        }
+        return !windowIsKey && now.timeIntervalSince(lastHumanActivity) >= limit
+    }
+
+    /// True when the user clicked back into or un-minimized an idle-hibernated
+    /// window. Auto-hibernation sets `autoHibernated` as soon as it enters;
+    /// resume on focus depends on that flag, not on the page-pause flag.
+    static func shouldWakeOnWindowFocus(webViewHibernated: Bool,
+                                        autoHibernated: Bool, stopped: Bool) -> Bool {
+        webViewHibernated && autoHibernated && !stopped
+    }
+
+    /// Whether to hold `.latencyCritical` power/CPU priority. Dropped while
+    /// WebKit is hibernated, manually paused, or idle with the window unfocused.
+    static func shouldHoldLatencyActivity(stopped: Bool, webViewHibernated: Bool,
+                                          manualVideoPaused: Bool, windowIsKey: Bool,
+                                          now: Date, lastHumanActivity: Date,
+                                          activeWindowSeconds: TimeInterval = 120) -> Bool {
+        guard !stopped, !webViewHibernated, !manualVideoPaused else { return false }
+        if windowIsKey { return true }
+        return now.timeIntervalSince(lastHumanActivity) < activeWindowSeconds
+    }
+}
+// END idle-hibernation-policy
+#endif
+
+#if RMACDP_EXPERIMENTAL
 /// Routes the fixed-resolution observer's messages back to its viewer.
 /// Kept as a separate handler so the existing framebuffer/dual message path
 /// (and its offline deadline tests) is untouched.
@@ -705,6 +764,23 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }()
     private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
+    /// Minutes of human inactivity (with the viewer unfocused, or minimized for
+    /// at least 1 minute) after which WebKit auto-hibernates. 0 disables it.
+    private var idleHibernateSetting: Int = IdleHibernationPolicy.defaultIdleMinutes
+    var idleHibernateMinutes: Int {
+        get { idleHibernateSetting }
+        set {
+            idleHibernateSetting = IdleHibernationPolicy.normalizedIdleMinutes(newValue)
+            scheduleIdleHibernationCheck()
+        }
+    }
+    private var idleHibernateTimer: Timer?
+    private var lastHumanActivity = Date()
+    private var miniaturizedSince: Date?
+    /// True only when the current hibernation was started by the idle timer,
+    /// so returning focus wakes it while a manual Pause stays paused.
+    private var autoHibernated = false
+    private var localActivityMonitor: Any?
 
     private var disconnectTitlebarButton: NSButton?
     private var lastSyncedPasteboardCount = -1
@@ -810,10 +886,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         super.init()
 #if RMACDP_EXPERIMENTAL
         installCredentials(username: username, password: password)
-        latencyActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Keep remote desktop input responsive while occluded"
-        )
+        lastHumanActivity = Date()
+        syncLatencyActivity()
+        installLocalActivityMonitor()
+        scheduleIdleHibernationCheck()
 #endif
         window.title = "RmacDP — \(username)"
         window.isReleasedWhenClosed = false
@@ -1723,6 +1799,15 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+#if RMACDP_EXPERIMENTAL
+        noteHumanActivity()
+        if IdleHibernationPolicy.shouldWakeOnWindowFocus(
+            webViewHibernated: webViewHibernated,
+            autoHibernated: autoHibernated, stopped: stopped) {
+            autoHibernated = false
+            wakeFromHibernation()
+        }
+#endif
         if autoSyncClipboard {
             syncLocalClipboardToRemote()
         }
@@ -1730,8 +1815,93 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     func windowDidResignKey(_ notification: Notification) {
+#if RMACDP_EXPERIMENTAL
+        syncLatencyActivity()
+#endif
         onFocusChanged?(false)
     }
+
+#if RMACDP_EXPERIMENTAL
+    func windowDidMiniaturize(_ notification: Notification) {
+        miniaturizedSince = Date()
+        syncLatencyActivity()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        miniaturizedSince = nil
+        noteHumanActivity()
+        if IdleHibernationPolicy.shouldWakeOnWindowFocus(
+            webViewHibernated: webViewHibernated,
+            autoHibernated: autoHibernated, stopped: stopped) {
+            autoHibernated = false
+            wakeFromHibernation()
+        }
+    }
+
+    private func installLocalActivityMonitor() {
+        localActivityMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        ) { [weak self] event in
+            guard let self, !self.stopped,
+                  self.window.isKeyWindow,
+                  event.window == nil || event.window === self.window else { return event }
+            self.noteHumanActivity()
+            return event
+        }
+    }
+
+    /// Human input resets the idle clock and restores full input latency
+    /// priority. Macro events forwarded through `forwardForeignInput` never
+    /// call this, so idle hibernation is not starved by a running macro.
+    private func noteHumanActivity() {
+        lastHumanActivity = Date()
+        syncLatencyActivity()
+    }
+
+    private func syncLatencyActivity() {
+        let shouldHold = IdleHibernationPolicy.shouldHoldLatencyActivity(
+            stopped: stopped, webViewHibernated: webViewHibernated,
+            manualVideoPaused: manualVideoPaused, windowIsKey: window.isKeyWindow,
+            now: Date(), lastHumanActivity: lastHumanActivity)
+        if shouldHold && latencyActivity == nil {
+            latencyActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Keep remote desktop input responsive while active or recently used"
+            )
+        } else if !shouldHold, let held = latencyActivity {
+            ProcessInfo.processInfo.endActivity(held)
+            latencyActivity = nil
+        }
+    }
+
+    private func scheduleIdleHibernationCheck() {
+        idleHibernateTimer?.invalidate()
+        idleHibernateTimer = nil
+        guard !stopped, idleHibernateMinutes > 0 else { return }
+        let timer = Timer(timeInterval: 30, target: self,
+                          selector: #selector(idleHibernationTick), userInfo: nil, repeats: true)
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        idleHibernateTimer = timer
+    }
+
+    @objc private func idleHibernationTick() {
+        guard !stopped else {
+            idleHibernateTimer?.invalidate()
+            idleHibernateTimer = nil
+            return
+        }
+        syncLatencyActivity()
+        if IdleHibernationPolicy.shouldHibernateIdle(
+            idleMinutes: idleHibernateMinutes, now: Date(),
+            lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
+            stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
+            manualVideoPaused: manualVideoPaused, webViewHibernated: webViewHibernated,
+            windowIsKey: window.isKeyWindow) {
+            setVideoPaused(true, autoHibernate: true)
+        }
+    }
+#endif
 
     private func syncLocalClipboardToRemote(force: Bool = false, completion: (() -> Void)? = nil) {
         guard !stopped, connectionUp, !webViewHibernated, let webView else {
@@ -1810,13 +1980,18 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// always starts from the page's fresh unpaused state.
     private func resetManualVideoPause() {
         manualVideoPaused = false
+        autoHibernated = false
         pauseToggleGeneration += 1
         updatePauseVideoButton()
+#if RMACDP_EXPERIMENTAL
+        syncLatencyActivity()
+#endif
     }
 
     @objc private func toggleManualVideoPause() {
         guard !stopped, connectionUp else { return }
         if webViewHibernated {
+            autoHibernated = false
             wakeFromHibernation()
             return
         }
@@ -1827,11 +2002,23 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 frameSeen: frameSeen, dualMode: dualMode, dualVerified: dualVerified,
                 fixedMode: fixedMode, fixedVerified: fixedVerified) else { return }
         }
-        guard let webView else { return }
-        let wantPaused = !manualVideoPaused
+        setVideoPaused(!manualVideoPaused, autoHibernate: false)
+    }
+
+    private func setVideoPaused(_ wantPaused: Bool, autoHibernate: Bool) {
+        guard !stopped, connectionUp, let webView else { return }
+        if wantPaused, autoHibernate {
+            guard IdleHibernationPolicy.shouldHibernateIdle(
+                idleMinutes: idleHibernateMinutes, now: Date(),
+                lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
+                stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
+                manualVideoPaused: manualVideoPaused, webViewHibernated: webViewHibernated,
+                windowIsKey: window.isKeyWindow) else { return }
+        }
+        autoHibernated = false
+        let flag = wantPaused ? "true" : "false"
         pauseToggleGeneration += 1
         let generation = pauseToggleGeneration
-        let flag = wantPaused ? "true" : "false"
         webView.evaluateJavaScript(
             "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(\(flag));"
         ) { [weak self] result, _ in
@@ -1842,15 +2029,21 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             case .rejected:
                 // Disconnected, stopped, or the page refused: never show
                 // Resume for a pause that is not in effect.
+                self.autoHibernated = false
                 self.resetManualVideoPause()
             case .paused, .resumed:
                 self.manualVideoPaused = wantPaused
+                self.autoHibernated = wantPaused && autoHibernate
+                if self.autoHibernated {
+                    self.noteHumanActivity()
+                }
                 self.webView?.evaluateJavaScript(
                     "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(\(flag));",
                     completionHandler: nil
                 )
                 if wantPaused {
-                    self.hibernateWebViewIfPossible(generation: generation)
+                    self.hibernateWebViewIfPossible(generation: generation,
+                                                     autoHibernate: autoHibernate)
                 } else {
                     if self.connectionUp && !self.frameSeen { self.armFirstFrameDeadline() }
                     self.dualCheckpoint()
@@ -1862,6 +2055,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 // is only granted after every proof, so one still armed here
                 // belongs to a display loss reported in the meantime.
                 self.updatePauseVideoButton()
+                self.syncLatencyActivity()
             }
         }
     }
@@ -1964,9 +2158,15 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         return req
     }
 
-    private func hibernateWebViewIfPossible(generation: Int) {
+    private func hibernateWebViewIfPossible(generation: Int, autoHibernate: Bool = false) {
         guard !stopped, connectionUp, manualVideoPaused, !webViewHibernated,
-              let webView, relayHTTPPort != nil, relay.token != nil else { return }
+              let webView, relayHTTPPort != nil, relay.token != nil else {
+            if autoHibernate {
+                autoHibernated = false
+                setVideoPaused(false, autoHibernate: false)
+            }
+            return
+        }
         webView.evaluateJavaScript(
             "window.__rmacdpExportHibernateState && window.__rmacdpExportHibernateState();"
         ) { [weak self] result, _ in
@@ -1974,14 +2174,29 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                   !self.stopped, self.connectionUp, self.manualVideoPaused, !self.webViewHibernated,
                   let json = result as? String, !json.isEmpty,
                   let body = json.data(using: .utf8),
-                  let req = self.relayControlRequest(path: "/__rmacdp/hibernate", body: body) else { return }
+                  let req = self.relayControlRequest(path: "/__rmacdp/hibernate", body: body) else {
+                if autoHibernate {
+                    self?.autoHibernated = false
+                    self?.setVideoPaused(false, autoHibernate: false)
+                }
+                return
+            }
             self.relaySession.dataTask(with: req) { [weak self] _, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async {
                     guard let self, error == nil, status == 200,
                           self.pauseToggleGeneration == generation,
                           !self.stopped, self.connectionUp, self.manualVideoPaused,
-                          !self.webViewHibernated else { return }
+                          !self.webViewHibernated else {
+                        if autoHibernate, let self {
+                            self.autoHibernated = false
+                            self.setVideoPaused(false, autoHibernate: false)
+                        }
+                        return
+                    }
+                    // Reset the human-idle clock before hibernating so focus
+                    // does not immediately count as idle again on wake.
+                    self.noteHumanActivity()
                     self.enterWebViewHibernation()
                 }
             }.resume()
@@ -2008,6 +2223,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
         showHibernatePlaceholder()
         updatePauseVideoButton()
+        syncLatencyActivity()
         logger.notice("WebKit hibernated during Pause Video (low-RAM mode active)")
     }
 
@@ -2074,6 +2290,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private func recreateWebViewAndReconnect(port: UInt16, token: String) {
         webViewHibernated = false
         manualVideoPaused = false
+        autoHibernated = false
+        lastHumanActivity = Date()
         frameSeen = false
         connectionPhase = .connecting
 
@@ -2166,6 +2384,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             fresh.load(URLRequest(url: url))
         }
         updatePauseVideoButton()
+        syncLatencyActivity()
         logger.notice("WebKit recreated to resume video")
     }
 
@@ -2325,6 +2544,12 @@ enum LogoutDelivery {
         cancelFirstFrameDeadline()
         cancelConnectingDeadline()
 #if RMACDP_EXPERIMENTAL
+        idleHibernateTimer?.invalidate()
+        idleHibernateTimer = nil
+        if let localActivityMonitor {
+            NSEvent.removeMonitor(localActivityMonitor)
+            self.localActivityMonitor = nil
+        }
         if let latencyActivity {
             ProcessInfo.processInfo.endActivity(latencyActivity)
             self.latencyActivity = nil

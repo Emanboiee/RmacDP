@@ -38,7 +38,7 @@ open "dist/RmacDP.app"
 
 The first build downloads a pinned Node.js archive and verifies its SHA-256 checksum. For an offline build using your own Node.js, run `bash build-app.sh --system-node`. Running the offline tests also requires Node.js.
 
-No paid Apple developer account is required. Builds use ad hoc signing by default. To reuse a local code-signing identity, run `bash signing-identity.sh save "Your Certificate Name"` before building. macOS may ask for Accessibility approval again after an upgrade.
+No paid Apple developer account is required. Builds use ad hoc signing by default. To reuse a local code-signing identity, run `bash signing-identity.sh save "Your Certificate Name"` before building. Both builds and the logout agent are signed with the hardened runtime and minimal entitlements (`com.apple.security.automation.apple-events` for logout, `com.apple.security.cs.allow-jit` for the viewer). Rebuilding after an upgrade can require re-approving Accessibility, and the first logout after enabling hardened runtime may ask once more for Automation permission on System Events.
 
 ## Using the viewer
 
@@ -54,7 +54,8 @@ Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shif
 - **Connecting** shows the account and current step. Cancel stops the connection attempt. During sign-out, **Hide** returns to the launcher while RmacDP continues checking whether logout finished.
 - **Always-on control:** You can click and type in the viewer window as soon as it connects.
 - **Pause Video (Low-RAM Mode):** Pauses video updates and hibernates WebKit (freeing ~180–500 MB of browser memory) while the local relay keeps the RFB session open for background macro inputs. Clicking **Resume Video** recreates WebKit and reattaches to the running desktop automatically.
-- **Saved password:** Your second account's password is encrypted at rest with AES-256-GCM (bound to your Mac and user account, `0600`, no Keychain popups) in `~/Library/Application Support/RmacDP Experimental/passwords.json`. Viewing or unlocking the password field requires Touch ID or your macOS login password.
+- **Auto-pause idle video:** By default, a viewer whose window is unfocused for 15 minutes (or minimized for 1 minute) auto-hibernates WebKit to free ~180–500 MB of RAM while macro input keeps running. Clicking or un-minimizing the window wakes it; manual **Pause Video** stays paused until you resume it. Toggle this under **Settings → Memory & Lite Desktop**.
+- **Saved password:** Your second account's password is encrypted at rest with AES-256-GCM in `~/Library/Application Support/RmacDP Experimental/passwords.json`. The file key is derived from a random 32-byte master secret stored in your login Keychain (never in the file, so hardware UUID alone cannot decrypt it) and the file is written `0600` from creation. Older vaults and plaintext vaults are migrated automatically on first read. Viewing or unlocking the password field requires Touch ID or your macOS login password.
 - **Disconnect Viewers** (`⌘⇧D`): Closes the viewers. With **Log the account out when the viewer closes** enabled, RmacDP requests a normal macOS logout and checks whether it finished. Unsaved work or a confirmation dialog can delay logout.
 
 ## Optional: Automatic logout helper
