@@ -1788,12 +1788,11 @@ final class ForeignInputShield {
             }
             let srcPID = event.getIntegerValueField(.eventSourceUnixProcessID)
             let srcUID = event.getIntegerValueField(.eventSourceUserID)
-            guard let uid = ForeignInputShield.validSourceUID(srcUID) else {
-                return Unmanaged.passUnretained(event)
-            }
             if ForeignInputShield.shouldDrop(sourcePID: srcPID, sourceUID: srcUID,
                                              currentUID: shield.currentUID) {
-
+                guard let uid = ForeignInputShield.validSourceUID(srcUID) else {
+                    return nil
+                }
                 shield.enqueueForeignEvent(type: type, event: event, uid: uid)
                 return nil
             }
@@ -5126,7 +5125,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         if readGroup.wait(timeout: .now() + max(0.05, timeout)) != .success {
             timedOut = true
         }
-        if exceeded || timedOut {
+        if timedOut {
+            // Terminate the wedged child first so its write end closes and the
+            // background reader exits cleanly without a concurrent FD close race.
+            if process.isRunning { process.terminate() }
+            let killDeadline = Date().addingTimeInterval(Self.readOnlyCommandKillGrace)
+            while process.isRunning && Date() < killDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            readGroup.wait()
+            try? handle.close()
+            return nil
+        }
+        if exceeded {
             // Close the read end first: a child blocked writing into a full
             // pipe gets EPIPE/EOF instead of ignoring SIGTERM forever.
             try? handle.close()
@@ -5138,8 +5151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
         if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         process.waitUntilExit()
-        try? handle.close()
-        if timedOut { return nil }
+        if !exceeded { try? handle.close() }
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 

@@ -350,6 +350,13 @@ struct WebContentRecoveryPolicy: Equatable {
         }
     }
 
+    /// Advances the tracked generation for a crash-recovery rebuild without
+    /// resetting the crash attempt counter, so a second crash inside the
+    /// healthy dwell still aborts instead of looping.
+    mutating func observeRecoveryRebuild(generation: Int) {
+        lastConnectionGeneration = generation
+    }
+
     /// Decides what one WebContent termination should do. Stale callbacks,
     /// torn-down viewers, dead relays, and exhausted budgets all refuse.
     mutating func decide(generation: Int, now: Date, stopped: Bool,
@@ -819,6 +826,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// stale WebContent termination callback can never resurrect old state.
     private var viewerGeneration = 0
     private var webContentRecovery = WebContentRecoveryPolicy()
+    private var pendingRecoveryRebuild = false
     private var occlusionPolicy = OcclusionHibernationPolicy()
     private var occlusionHibernateWork: DispatchWorkItem?
 
@@ -2399,7 +2407,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         frameSeen = false
         connectionPhase = .connecting
         viewerGeneration += 1
-        webContentRecovery.observeConnection(generation: viewerGeneration, now: Date())
+        if pendingRecoveryRebuild {
+            pendingRecoveryRebuild = false
+            webContentRecovery.observeRecoveryRebuild(generation: viewerGeneration)
+        } else {
+            webContentRecovery.observeConnection(generation: viewerGeneration, now: Date())
+        }
         cancelOcclusionDebounce()
         occlusionPolicy.reset()
 
@@ -2764,8 +2777,8 @@ enum LogoutDelivery {
         webView.navigationDelegate = nil
         webView.stopLoading()
         webView.removeFromSuperview()
-        webContentRecovery.observeConnection(generation: viewerGeneration, now: Date())
         if let port = relayHTTPPort, let token = relay.token {
+            pendingRecoveryRebuild = true
             recreateWebViewAndReconnect(port: port, token: token)
         } else {
             abort("web-content-terminated", message: "The embedded viewer crashed.")

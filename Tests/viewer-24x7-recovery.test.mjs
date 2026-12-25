@@ -103,6 +103,8 @@ for command in arguments.dropFirst() {
     case "connect":
         policy.observeConnection(generation: Int(parts[1])!,
                                  now: at(TimeInterval(parts[2])!))
+    case "rebuild":
+        policy.observeRecoveryRebuild(generation: Int(parts[1])!)
     case "crash":
         let decision = policy.decide(
             generation: Int(parts[1])!, now: at(TimeInterval(parts[2])!),
@@ -178,8 +180,7 @@ test('srcUID bounds check rejects out-of-range Int64 values and keeps valid uids
     assert.match(helper, /sourceUID >= 0, sourceUID <= Int64\(UInt32\.max\)/);
 
     const callback = between(mainSource, 'let srcPID = event.getIntegerValueField', 'if shield.handleFocusedViewerShortcut');
-    assert.match(callback, /guard let uid = ForeignInputShield\.validSourceUID\(srcUID\) else/);
-    assert.match(callback, /return Unmanaged\.passUnretained\(event\)/);
+    assert.match(callback, /if ForeignInputShield\.shouldDrop\([\s\S]*?guard let uid = ForeignInputShield\.validSourceUID\(srcUID\) else \{\s*return nil\s*\}/);
     assert.doesNotMatch(callback, /uid_t\(srcUID\)/);
 
     withTempDir((dir) => {
@@ -230,7 +231,7 @@ test('runReadOnlyCommand wall-clock deadline kills a silent sleeping child promp
     assert.match(body, /readGroup\.wait\(timeout: \.now\(\) \+ max\(0\.05, timeout\)\)/);
     assert.match(body, /process\.terminate\(\)/);
     assert.match(body, /kill\(process\.processIdentifier, SIGKILL\)/);
-    assert.match(body, /if timedOut \{ return nil \}/);
+    assert.match(body, /if timedOut \{[\s\S]*?readGroup\.wait\(\)[\s\S]*?return nil/);
     assert.match(mainSource, /readOnlyCommandTimeout: TimeInterval = 10/);
     assert.match(mainSource, /readOnlyCommandKillGrace: TimeInterval =/);
     assert.match(mainSource, /maxReadOnlyOutputBytes = 1024 \* 1024/);
@@ -318,6 +319,15 @@ test('WebContentRecoveryPolicy allows one recovery, aborts on second, resets aft
                 'crash:1:320:false:true:true'),
             'recover\nrecover\nabort');
 
+        // A recovery rebuild advances the generation without clearing the
+        // attempt budget, so a second crash inside the dwell still aborts.
+        assert.equal(
+            run(1,
+                'crash:1:10:false:true:true',
+                'rebuild:2',
+                'crash:2:20:false:true:true'),
+            'recover\nabort');
+
         // A new connection generation resets the budget.
         assert.equal(
             run(1,
@@ -341,6 +351,7 @@ test('WebContentRecoveryPolicy allows one recovery, aborts on second, resets aft
         'func webViewWebContentProcessDidTerminate(',
         'func webView(_ webView: WKWebView, didFailProvisionalNavigation');
     assert.match(handler, /webContentRecovery\.decide\(generation: generation/);
+    assert.match(handler, /pendingRecoveryRebuild = true/);
     assert.match(handler, /abort\("web-content-terminated"/);
     assert.match(handler, /recreateWebViewAndReconnect\(port: port, token: token\)/);
     assert.doesNotMatch(handler, /ardResolution/);
