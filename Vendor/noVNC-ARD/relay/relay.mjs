@@ -219,8 +219,9 @@ export class FrameReader {
         if (this.fragmentsLength > this.maxMessage) return this._fail(1009, 'Message too big');
         if (!fin) {
             // Copy the fragment so it does not pin the whole socket read
-            // buffer while the rest of the message is still arriving.
-            this.fragments.push(Buffer.from(payload));
+            // buffer while the rest of the message is still arriving. Skip
+            // empty fragments so they cannot accumulate outside the byte cap.
+            if (payload.length) this.fragments.push(Buffer.from(payload));
             return 0;
         }
         let message = payload;

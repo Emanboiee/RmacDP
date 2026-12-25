@@ -300,3 +300,23 @@ test('Dropping queued blits counts drops and requests a full refresh once per st
     view.blitImage(0, 0, 2, 2, pixels, 0, false);
     assert.equal(refreshes, 2, 'a later stall can request another refresh');
 });
+
+test('relay FrameReader ignores empty non-final fragments so they cannot accumulate outside the byte cap', async () => {
+    const { FrameReader } = await import(fileUrl('Vendor/noVNC-ARD/relay/relay.mjs'));
+    const messages = [];
+    let failed = null;
+    const reader = new FrameReader(1024 * 1024, {
+        onMessage: (opcode, payload) => messages.push(payload),
+        onControl() {},
+        onError(code) { failed = code; },
+    });
+    // Masked 0-byte non-final binary frame: 82 80 + 4-byte mask = 6 bytes.
+    const emptyFrame = (firstByte) => Buffer.from([firstByte, 0x80, 0, 0, 0, 0]);
+    reader.push(emptyFrame(0x02)); // non-final masked binary frame starts fragments
+    for (let i = 0; i < 20000; i++) reader.push(emptyFrame(0x00)); // non-final masked continuations
+    assert.equal(failed, null, '20k empty fragments stay within the byte cap');
+    assert.equal(reader.fragments.length, 0, 'empty non-final fragments must not be retained in the array');
+    reader.push(emptyFrame(0x80));
+    assert.equal(failed, null);
+    assert.equal(messages.length, 1, 'empty message still completes');
+});
