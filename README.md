@@ -54,7 +54,7 @@ Hold **⌘** or **⌥** and tap **Tab** to cycle through remote apps. Add **Shif
 - **Connecting** shows the account and current step. Cancel stops the connection attempt. During sign-out, **Hide** returns to the launcher while RmacDP continues checking whether logout finished.
 - **Always-on control:** You can click and type in the viewer window as soon as it connects.
 - **View Only / Take Control:** Click **View Only** in the viewer titlebar to keep your own mouse, scrolling and keyboard from reaching the remote desktop while the picture stays live and forwarded macro input keeps running. Click **Take Control** to restore local input. The choice is remembered across connections.
-- **Automatic Low-RAM hibernation:** By default, a viewer whose window is unfocused for 15 minutes (or minimized for 1 minute) auto-pauses video and hibernates WebKit to free ~180–500 MB of RAM while background macro input keeps running. Click the viewer window, un-minimize it, or click **Resume Video** on the placeholder to bring video back. Toggle this under **Settings → Memory & Lite Desktop**.
+- **Automatic Low-RAM hibernation:** By default, a viewer whose window is unfocused for 15 minutes (or minimized for 1 minute) auto-pauses video and hibernates WebKit to free ~180–500 MB of RAM while background macro input keeps running. A covered window pauses video immediately and escalates to hibernation after 30 seconds; high memory pressure hibernates live viewers with a 60-second dwell. Click the viewer window, un-minimize it, or click **Resume Video** on the placeholder to bring video back. Toggle idle hibernation under **Settings → Memory & Lite Desktop**.
 - **Saved password:** Your second account's password is encrypted at rest with AES-256-GCM in `~/Library/Application Support/RmacDP Experimental/passwords.json`. The file key is derived from a random 32-byte master secret stored in your login Keychain (never in the file, so hardware UUID alone cannot decrypt it) and the file is written `0600` from creation. Older vaults and plaintext vaults are migrated automatically on first read. Viewing or unlocking the password field requires Touch ID or your macOS login password.
 - **Disconnect Viewers** (`⌘⇧D`): Closes the viewers. With **Log the account out when the viewer closes** enabled, RmacDP requests a normal macOS logout and checks whether it finished. Unsaved work or a confirmation dialog can delay logout.
 
@@ -99,6 +99,16 @@ bash optimize-second-account.sh --status SHORT_NAME
 sudo bash optimize-second-account.sh --restore SHORT_NAME
 ```
 
+## 24/7 unattended sessions
+
+For long-running macro sessions:
+
+- Leave **Prevent idle sleep while RmacDP is open** on (it is on by default) so the Mac does not sleep and drop the virtual displays.
+- Turn **Log the account out when the viewer closes** **off** so RmacDP keeps every account signed in. Automatic logout stays opt-in via **Set Up Logout** / the logout helper.
+- Let automatic hibernation shed WebKit RAM: idle, minimized, covered/occluded, and memory-warning paths pause video and free ~180–500 MB while the local relay keeps forwarding macro input. Bringing the window back resumes video.
+- The built-in display guard stays active: if macOS deactivates your built-in panel while a viewer is open, RmacDP disconnects viewers without logging out to avoid blacking out the physical screen. Screen dimming or lock does not count as deactivation.
+- If Apple's off-console logout path ever triggers an `audiomxd` CPU spin or a frozen display, **restart the Mac** rather than repeatedly forcing a logout.
+
 ## Notes & current limits
 
 - **1 additional desktop for now:** RmacDP currently supports 1 extra macOS desktop at a time.
@@ -107,7 +117,8 @@ sudo bash optimize-second-account.sh --restore SHORT_NAME
 ## Safety & troubleshooting
 
 - **Built-in display guard:** RmacDP watches your Mac's built-in screen and automatically disconnects if macOS tries to deactivate it.
-- **Memory pressure:** If macOS hits critical memory pressure, RmacDP disconnects viewers automatically to keep your Mac responsive.
+- **Memory pressure:** On a `.warning`, RmacDP hibernates open viewers (at most once per 60 seconds) to free WebKit RAM while macro input keeps running. If macOS hits critical memory pressure, RmacDP disconnects viewers automatically to keep your Mac responsive.
+- **WebContent crash recovery:** One automatic WebKit rebuild per connection reattaches to the still-running local relay without requesting a new display resolution. A second crash soon after fails the viewer cleanly.
 - **Stuck or weird window resizing after disconnect:** macOS's Screen Sharing virtual display teardown can occasionally desync `WindowServer`. Holding **Option (`⌥`)** while dragging a window's bottom edge pulls a stuck title bar down, and logging out/rebooting resets `WindowServer`.
 - **Natro Macro note:** Natro Macro is Windows/AutoHotkey-only — use a macOS-compatible macro inside the second desktop.
 

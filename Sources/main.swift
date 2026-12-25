@@ -1699,6 +1699,14 @@ final class ForeignInputShield {
         ForeignInputTranslator.shouldDrop(sourcePID: sourcePID, sourceUID: sourceUID, currentUID: currentUID)
     }
 
+    /// CGEventSourceUserID is an Int64, but uid_t is UInt32. WindowServer can
+    /// report out-of-band values (such as -2 for external events), so reject
+    /// anything outside UInt32 before converting instead of trapping.
+    static func validSourceUID(_ sourceUID: Int64) -> uid_t? {
+        guard sourceUID >= 0, sourceUID <= Int64(UInt32.max) else { return nil }
+        return uid_t(sourceUID)
+    }
+
     func reset(uid: uid_t) {
         stateLock.lock()
         let releases = translator.drainReleaseEvents(for: uid)
@@ -1780,10 +1788,13 @@ final class ForeignInputShield {
             }
             let srcPID = event.getIntegerValueField(.eventSourceUnixProcessID)
             let srcUID = event.getIntegerValueField(.eventSourceUserID)
+            guard let uid = ForeignInputShield.validSourceUID(srcUID) else {
+                return Unmanaged.passUnretained(event)
+            }
             if ForeignInputShield.shouldDrop(sourcePID: srcPID, sourceUID: srcUID,
                                              currentUID: shield.currentUID) {
 
-                shield.enqueueForeignEvent(type: type, event: event, uid: uid_t(srcUID))
+                shield.enqueueForeignEvent(type: type, event: event, uid: uid)
                 return nil
             }
             if shield.handleFocusedViewerShortcut(type: type, event: event) {
@@ -2752,7 +2763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         account.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let defaults = UserDefaults.standard
-        keepAwake.state = defaults.bool(forKey: "keepAwake") ? .on : .off
+        keepAwake.state = (defaults.object(forKey: "keepAwake") as? Bool ?? true) ? .on : .off
         minimizeLauncher.state = defaults.bool(forKey: "minimizeLauncher") ? .on : .off
         logOutOnClose.state = logsOutOnClose ? .on : .off
         forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
@@ -4920,11 +4931,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// Mac) is not monitored, so a lid that is already closed cannot cause a
     /// false disconnect. Enumeration failures keep the monitor alive because
     /// they say nothing about the panel; they also do not reset the debounce.
-    ///
-    /// In the experimental build, a dual-display viewer adds a bounded
-    /// failure guard on top: it warns when protection starts unavailable and
-    /// fails safe after a long unreadable streak. Single viewers never feed
-    /// it, so their behavior is unchanged.
+    /// Screen dimming or locking leaves the panel `.active` in CoreGraphics,
+    /// so `keepAwake` running does not confuse a dimmed screen with a
+    /// deactivated display. A dual-display viewer adds a bounded failure guard
+    /// on top: it warns when protection starts unavailable and fails safe
+    /// after a long unreadable streak. Single viewers never feed it.
     private func monitorBuiltInDisplay() {
         guard consoleDisplayMonitor == nil else { return }
         let initial = currentBuiltInDisplayState()
@@ -5004,8 +5015,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return
         }
         guard event.contains(.warning) else { return }
-        if desktopViewers.isEmpty && probe == nil && activeConnections == 0 {
+        handleMemoryPressureWarning()
+    }
+
+    /// Minimum dwell between memory-warning hibernations so a burst of
+    /// `.warning` notifications cannot thrash WebContent.
+    private static let memoryWarningHibernateDwell: TimeInterval = 60
+    private var lastMemoryWarningHibernate = Date.distantPast
+
+    private func handleMemoryPressureWarning() {
+        guard !desktopViewers.isEmpty else {
             status.stringValue = "Memory pressure is high."
+            return
+        }
+        let now = Date()
+        let canHibernate = now.timeIntervalSince(lastMemoryWarningHibernate)
+            >= Self.memoryWarningHibernateDwell
+        var hibernated = 0
+        if canHibernate {
+            for userID in desktopViewers.keys {
+                if desktopViewers[userID]?.hibernateForMemoryPressure() == true {
+                    hibernated += 1
+                }
+            }
+            if hibernated > 0 { lastMemoryWarningHibernate = now }
+        }
+        if hibernated > 0 {
+            status.stringValue = "Memory pressure is high. Video paused to save memory while macro input keeps running."
         } else {
             status.stringValue = "Memory pressure is high. Disconnect a viewer if this Mac slows down."
         }
@@ -5042,8 +5078,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         Self.runReadOnlyCommand(path, arguments)
     }
 
+    /// Wall-clock ceiling for a diagnostic command. A silent or wedged child
+    /// (for example `log show --last 6h`) must never strand a caller forever.
+    nonisolated private static let readOnlyCommandTimeout: TimeInterval = 10
+    nonisolated private static let readOnlyCommandKillGrace: TimeInterval = 1.5
+
     nonisolated private static func runReadOnlyCommand(_ path: String,
-                                 _ arguments: [String]) -> (status: Int32, output: String)? {
+                                 _ arguments: [String],
+                                 timeout: TimeInterval = readOnlyCommandTimeout) -> (status: Int32, output: String)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -5053,37 +5095,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         do {
             try process.run()
         } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
             return nil
         }
         let handle = pipe.fileHandleForReading
+        // Close the parent's write end so EOF arrives when the child exits.
+        try? pipe.fileHandleForWriting.close()
         var data = Data()
         data.reserveCapacity(16 * 1024)
-        while data.count <= Self.maxReadOnlyOutputBytes {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break }
-            data.append(chunk)
+        var exceeded = false
+        var timedOut = false
+        // A single bounded reader drains stdout/stderr until EOF, so a silent
+        // child never wedges the caller and a fast child cannot fill the pipe.
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                if data.count + chunk.count > Self.maxReadOnlyOutputBytes {
+                    exceeded = true
+                    data.append(chunk.prefix(max(0, Self.maxReadOnlyOutputBytes - data.count)))
+                    break
+                }
+                data.append(chunk)
+            }
+            readGroup.leave()
         }
-        let exceeded = data.count > Self.maxReadOnlyOutputBytes
-        if exceeded {
-            data = data.prefix(Self.maxReadOnlyOutputBytes)
+        if readGroup.wait(timeout: .now() + max(0.05, timeout)) != .success {
+            timedOut = true
+        }
+        if exceeded || timedOut {
             // Close the read end first: a child blocked writing into a full
             // pipe gets EPIPE/EOF instead of ignoring SIGTERM forever.
             try? handle.close()
-            process.terminate()
+            if process.isRunning { process.terminate() }
         }
-        if exceeded {
-            // Bound the wait: a child that ignores SIGTERM must not block the
-            // caller, so give it a short grace period and then kill it.
-            let deadline = Date().addingTimeInterval(2)
-            while process.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-            }
+        let killDeadline = Date().addingTimeInterval(Self.readOnlyCommandKillGrace)
+        while process.isRunning && Date() < killDeadline {
+            Thread.sleep(forTimeInterval: 0.02)
         }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         process.waitUntilExit()
-        if !exceeded { try? handle.close() }
+        try? handle.close()
+        if timedOut { return nil }
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 

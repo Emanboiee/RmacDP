@@ -317,6 +317,121 @@ enum IdleHibernationPolicy {
 }
 // END idle-hibernation-policy
 
+// BEGIN web-content-recovery-policy
+/// Bounded automatic recovery from a WebContent crash. The local relay stays
+/// alive across one recovery, so the WKWebView can be rebuilt without sending
+/// `ardResolution` (which would re-mode the physical display). A second crash
+/// inside the budget aborts the viewer instead of looping forever.
+struct WebContentRecoveryPolicy: Equatable {
+    static let healthyDwell: TimeInterval = 300
+
+    let recoveryBudget: Int
+    let healthyDwell: TimeInterval
+    private(set) var attempts = 0
+    private(set) var lastConnectionGeneration = 0
+    private(set) var lastHealthyAt = Date.distantPast
+
+    init(recoveryBudget: Int = 1, healthyDwell: TimeInterval = Self.healthyDwell) {
+        self.recoveryBudget = max(0, recoveryBudget)
+        self.healthyDwell = max(0, healthyDwell)
+    }
+
+    /// Records the start of a new connection. A healthy stretch past the dwell
+    /// clears the recovery budget; a torn-down or restarted connection never
+    /// inherits an old crash streak.
+    mutating func observeConnection(generation: Int, now: Date) {
+        if generation != lastConnectionGeneration {
+            lastConnectionGeneration = generation
+            attempts = 0
+            lastHealthyAt = now
+        } else if now.timeIntervalSince(lastHealthyAt) >= healthyDwell {
+            attempts = 0
+            lastHealthyAt = now
+        }
+    }
+
+    /// Decides what one WebContent termination should do. Stale callbacks,
+    /// torn-down viewers, dead relays, and exhausted budgets all refuse.
+    mutating func decide(generation: Int, now: Date, stopped: Bool,
+                         relayAlive: Bool, connectionEstablished: Bool) -> Bool {
+        guard !stopped, relayAlive, connectionEstablished,
+              generation == lastConnectionGeneration else { return false }
+        if now.timeIntervalSince(lastHealthyAt) >= healthyDwell {
+            attempts = 0
+            lastHealthyAt = now
+        }
+        guard attempts < recoveryBudget else { return false }
+        attempts += 1
+        lastHealthyAt = now
+        return true
+    }
+}
+// END web-content-recovery-policy
+
+// BEGIN memory-warning-policy
+/// Pure dwell gate for memory-warning hibernation. `.warning` can fire in
+/// bursts, so WebKit is only asked to hibernate once per dwell window.
+struct MemoryWarningPolicy: Equatable {
+    static let dwell: TimeInterval = 60
+
+    let dwell: TimeInterval
+    private(set) var lastHibernateAt = Date.distantPast
+
+    init(dwell: TimeInterval = Self.dwell) { self.dwell = max(0, dwell) }
+
+    mutating func shouldHibernate(now: Date, hasViewers: Bool) -> Bool {
+        guard hasViewers, now.timeIntervalSince(lastHibernateAt) >= dwell else { return false }
+        lastHibernateAt = now
+        return true
+    }
+}
+// END memory-warning-policy
+
+// BEGIN occlusion-hibernation-policy
+/// Pure decisions for covered-window video pause and the 30-second escalation
+/// into full WebKit hibernation. Forwarded macro input keeps running over the
+/// local relay throughout, so a covered window never needs unthrottled WebKit.
+struct OcclusionHibernationPolicy: Equatable {
+    static let hibernateDebounce: TimeInterval = 30
+
+    let debounce: TimeInterval
+    private(set) var occludedAt: Date?
+    private(set) var paused = false
+
+    init(debounce: TimeInterval = Self.hibernateDebounce) {
+        self.debounce = max(0, debounce)
+    }
+
+    /// True when the first occluded tick should pause video updates.
+    /// Completely idempotent while already occluded.
+    mutating func observe(occluded: Bool, at now: Date) -> Bool {
+        guard occluded else {
+            occludedAt = nil
+            paused = false
+            return false
+        }
+        if occludedAt == nil {
+            occludedAt = now
+            paused = true
+            return true
+        }
+        return false
+    }
+
+    /// True when the covered window has stayed occluded long enough to
+    /// escalate into hibernation.
+    func shouldHibernate(at now: Date) -> Bool {
+        guard let occludedAt else { return false }
+        return now.timeIntervalSince(occludedAt) >= debounce
+    }
+
+    mutating func reset() {
+        occludedAt = nil
+        paused = false
+    }
+}
+// END occlusion-hibernation-policy
+
 /// Routes the fixed-resolution observer's messages back to its viewer.
 /// Kept as a separate handler so the existing framebuffer/dual message path
 /// (and its offline deadline tests) is untouched.
@@ -700,6 +815,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// exporting relay state, before WebKit is torn down.
     private var idleHibernationInFlight = false
     private var localActivityMonitor: Any?
+    /// Bumped on every WKWebView rebuild, hibernation wake, and teardown so a
+    /// stale WebContent termination callback can never resurrect old state.
+    private var viewerGeneration = 0
+    private var webContentRecovery = WebContentRecoveryPolicy()
+    private var occlusionPolicy = OcclusionHibernationPolicy()
+    private var occlusionHibernateWork: DispatchWorkItem?
 
     private var disconnectTitlebarButton: NSButton?
     private var lastSyncedPasteboardCount = -1
@@ -1080,8 +1201,14 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         // Drain stderr so a dying relay can never block on a full pipe, but
         // keep only a bounded byte count; relay output may contain paths.
         errorOutput.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let count = handle.availableData.count
-            guard count > 0 else { return }
+            let data = handle.availableData
+            // EOF closes the pipe before terminationHandler on some macOS
+            // versions; clearing the handler stops Dispatch from busy-spinning.
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let count = data.count
             DispatchQueue.main.async { self?.countStderr(count) }
         }
         process.terminationHandler = { [weak self] finished in
@@ -1193,6 +1320,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         expectedURL = url
         window.center()
         timing?.mark(.pageLoad)
+        viewerGeneration += 1
+        webContentRecovery.observeConnection(generation: viewerGeneration, now: Date())
         window.makeKeyAndOrderFront(nil)
         webView.load(URLRequest(url: url))
         return true
@@ -1708,6 +1837,38 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         onFocusChanged?(false)
     }
 
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard !stopped else { return }
+        let occluded = !window.occlusionState.contains(.visible)
+        if occluded {
+            guard occlusionPolicy.observe(occluded: true, at: Date()) else { return }
+            if connectionUp && !webViewHibernated && !idleHibernationInFlight {
+                autoHibernated = false
+                setPageVideoPaused(true)
+                cancelOcclusionDebounce()
+                armOcclusionHibernateDebounce()
+            } else if connectionUp && idleHibernationInFlight {
+                cancelOcclusionDebounce()
+                armOcclusionHibernateDebounce()
+            }
+        } else {
+            let wasOccluded = occlusionPolicy.occludedAt != nil
+            occlusionPolicy.reset()
+            cancelOcclusionDebounce()
+            guard wasOccluded else { return }
+            if webViewHibernated {
+                if autoHibernated || wasOccluded {
+                    autoHibernated = false
+                    wakeFromHibernation()
+                }
+            } else if idleHibernationInFlight {
+                resetIdleHibernationAttempt(resumePageVideo: true)
+            } else if connectionUp {
+                setPageVideoPaused(false)
+            }
+        }
+    }
+
     func windowDidMiniaturize(_ notification: Notification) {
         miniaturizedSince = Date()
         syncLatencyActivity()
@@ -1866,10 +2027,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         hibernationGeneration += 1
         if resumePageVideo, wasInFlight, !webViewHibernated, connectionUp, !stopped,
            let webView {
-            webView.evaluateJavaScript(
-                "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(false);",
-                completionHandler: nil
-            )
+            setPageVideoPaused(false)
             webView.evaluateJavaScript(
                 "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(false);",
                 completionHandler: nil
@@ -1879,21 +2037,21 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         syncLatencyActivity()
     }
 
-    /// Automatic low-RAM hibernation request. The idle timer (including the
-    /// minimized path) is the only caller. Page video updates are paused just
-    /// before exporting relay state so the hibernated session is quiescent;
-    /// the relay then keeps forwarding background macro input.
-    private func beginIdleHibernation() {
+    /// Pauses or resumes RFB framebuffer updates without re-modeming displays.
+    private func setPageVideoPaused(_ paused: Bool) {
+        guard let webView else { return }
+        webView.evaluateJavaScript(
+            "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(\(paused));",
+            completionHandler: nil
+        )
+    }
+
+    /// Shared hibernation entry for idle, memory-warning, and occlusion paths.
+    /// The caller owns the `autoHibernated` reason when waking on focus.
+    private func beginAutomaticHibernation() {
         guard !stopped, connectionUp, !webViewHibernated, !idleHibernationInFlight,
               let webView else { return }
-        guard IdleHibernationPolicy.shouldHibernateIdle(
-            idleMinutes: idleHibernateMinutes, now: Date(),
-            lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
-            stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
-            webViewHibernated: webViewHibernated,
-            windowIsKey: window.isKeyWindow) else { return }
         idleHibernationInFlight = true
-        autoHibernated = true
         hibernationGeneration += 1
         let generation = hibernationGeneration
         webView.evaluateJavaScript(
@@ -1911,6 +2069,88 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             )
             self.hibernateWebViewIfPossible(generation: generation)
         }
+    }
+
+    /// Idle low-RAM hibernation path: checks the idle/minimize policy, marks
+    /// the hibernation as auto-wakeable, then pauses video and exports relay
+    /// state through `beginAutomaticHibernation()`.
+    private func beginIdleHibernation() {
+        guard IdleHibernationPolicy.shouldHibernateIdle(
+            idleMinutes: idleHibernateMinutes, now: Date(),
+            lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
+            stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
+            webViewHibernated: webViewHibernated,
+            windowIsKey: window.isKeyWindow) else { return }
+        autoHibernated = true
+        hibernationGeneration += 1
+        // Same pause-then-export sequence as the other automatic paths.
+        guard !stopped, connectionUp, !webViewHibernated, !idleHibernationInFlight,
+              let webView else { return }
+        idleHibernationInFlight = true
+        let generation = hibernationGeneration
+        webView.evaluateJavaScript(
+            "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(true);"
+        ) { [weak self] result, _ in
+            guard let self, self.hibernationGeneration == generation else { return }
+            guard !self.stopped, self.connectionUp, !self.webViewHibernated,
+                  (result as? Bool) == true else {
+                self.resetIdleHibernationAttempt(resumePageVideo: true)
+                return
+            }
+            self.webView?.evaluateJavaScript(
+                "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(true);",
+                completionHandler: nil
+            )
+            self.hibernateWebViewIfPossible(generation: generation)
+        }
+    }
+
+    /// Called by main on `.warning` memory pressure. Returns true when this
+    /// viewer accepted the hibernation request so main can enforce its dwell.
+    func hibernateForMemoryPressure() -> Bool {
+        guard !stopped, connectionUp, !webViewHibernated else { return false }
+        if idleHibernationInFlight {
+            // An idle/occlusion hibernation is already exporting state.
+            return true
+        }
+        occlusionPolicy.reset()
+        cancelOcclusionDebounce()
+        autoHibernated = false
+        beginAutomaticHibernation()
+        return true
+    }
+
+    /// Schedules the covered-window escalation to full WebKit hibernation.
+    private func armOcclusionHibernateDebounce() {
+        cancelOcclusionDebounce()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped,
+                  !self.window.occlusionState.contains(.visible),
+                  self.occlusionPolicy.shouldHibernate(at: Date()) else { return }
+            self.autoHibernated = false
+            self.beginAutomaticHibernation()
+        }
+        occlusionHibernateWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + OcclusionHibernationPolicy.hibernateDebounce,
+                                      execute: work)
+    }
+
+    private func cancelOcclusionDebounce() {
+        occlusionHibernateWork?.cancel()
+        occlusionHibernateWork = nil
+    }
+
+    /// Orders the window out, pauses video, and escalates into hibernation so
+    /// a hidden viewer never leaves unthrottled WebKit running.
+    func hideViewer() {
+        guard !stopped else { return }
+        window.orderOut(nil)
+        guard connectionUp, !webViewHibernated else { return }
+        guard occlusionPolicy.observe(occluded: true, at: Date()) else { return }
+        setPageVideoPaused(true)
+        autoHibernated = false
+        beginAutomaticHibernation()
+        armOcclusionHibernateDebounce()
     }
 
     /// Invokes a private single-BOOL WebKit setter only if the selector exists
@@ -2130,9 +2370,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
               let port = relayHTTPPort, let token = relay.token,
               let wakeReq = relayControlRequest(path: "/__rmacdp/wake", body: Data("{}".utf8)) else { return }
         hibernationGeneration += 1
+        viewerGeneration += 1
         let generation = hibernationGeneration
         autoHibernated = false
         idleHibernationInFlight = false
+        cancelOcclusionDebounce()
+        occlusionPolicy.reset()
         pasteClipboardButton?.isEnabled = false
         hibernateOverlay?.removeFromSuperview()
         hibernateOverlay = nil
@@ -2155,6 +2398,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         lastHumanActivity = Date()
         frameSeen = false
         connectionPhase = .connecting
+        viewerGeneration += 1
+        webContentRecovery.observeConnection(generation: viewerGeneration, now: Date())
+        cancelOcclusionDebounce()
+        occlusionPolicy.reset()
 
         let configuration = WKWebViewConfiguration()
         // Same persistent store as the initial viewer so settings chosen in
@@ -2422,6 +2669,9 @@ enum LogoutDelivery {
             self.latencyActivity = nil
         }
         cancelDualDeadline()
+        cancelOcclusionDebounce()
+        occlusionPolicy.reset()
+        viewerGeneration += 1
         if dualHandlerInstalled {
             webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.dualMessageName)
             dualHandlerInstalled = false
@@ -2484,7 +2734,42 @@ enum LogoutDelivery {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }
-        abort("web-content-terminated", message: "The embedded viewer crashed.")
+        let relayAlive = process.isRunning && relayHTTPPort != nil
+        let generation = viewerGeneration
+        guard webContentRecovery.decide(generation: generation, now: Date(),
+                                        stopped: stopped, relayAlive: relayAlive,
+                                        connectionEstablished: connectionUp && startupSettled) else {
+            abort("web-content-terminated", message: "The embedded viewer crashed.")
+            return
+        }
+        note("web-content-recover")
+        logger.warning("WebContent terminated; rebuilding WebKit against the live relay")
+        cancelFirstFrameDeadline()
+        cancelConnectingDeadline()
+        cancelOcclusionDebounce()
+        occlusionPolicy.reset()
+        idleHibernationInFlight = false
+        autoHibernated = false
+        hibernationGeneration += 1
+        viewerGeneration += 1
+        if dualHandlerInstalled {
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.dualMessageName)
+            dualHandlerInstalled = false
+        }
+        if fixedHandlerInstalled {
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.fixedMessageName)
+            fixedHandlerInstalled = false
+        }
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageName)
+        webView.navigationDelegate = nil
+        webView.stopLoading()
+        webView.removeFromSuperview()
+        webContentRecovery.observeConnection(generation: viewerGeneration, now: Date())
+        if let port = relayHTTPPort, let token = relay.token {
+            recreateWebViewAndReconnect(port: port, token: token)
+        } else {
+            abort("web-content-terminated", message: "The embedded viewer crashed.")
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
