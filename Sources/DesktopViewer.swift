@@ -2067,9 +2067,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                         }
                         return
                     }
-                    // Reset the human-idle clock before hibernating so focus
-                    // does not immediately count as idle again on wake.
-                    self.noteHumanActivity()
+                    // Reset the human-idle clock directly: noteHumanActivity()
+                    // would cancel an in-flight idle hibernation and clear
+                    // `autoHibernated` before `enterWebViewHibernation()`.
+                    self.lastHumanActivity = Date()
                     self.enterWebViewHibernation()
                 }
             }.resume()

@@ -194,3 +194,12 @@ test('stable, input, login, and foreground safeguards are preserved', () => {
     assert.match(viewerSource, /func windowShouldClose\(_ sender: NSWindow\) -> Bool/);
     assert.match(viewerSource, /guard !stopped, connectionUp else \{ return \}/);
 });
+
+test('idle hibernation completion resets the idle clock without cancelling in-flight hibernation', () => {
+    const desktop = fs.readFileSync(path.join(root, 'Sources/DesktopViewer.swift'), 'utf8');
+    const start = desktop.indexOf('private func hibernateWebViewIfPossible');
+    const end = desktop.indexOf('private func enterWebViewHibernation', start);
+    const block = desktop.slice(start, end);
+    assert.match(block, /self\.lastHumanActivity = Date\(\)\s*\n\s*self\.enterWebViewHibernation\(\)/);
+    assert.doesNotMatch(block, /self\.noteHumanActivity\(\)/, 'noteHumanActivity cancels in-flight hibernation and clears autoHibernated');
+});
