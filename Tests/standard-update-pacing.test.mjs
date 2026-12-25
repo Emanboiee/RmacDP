@@ -418,7 +418,7 @@ describe('hidden page timer starvation', () => {
         const disconnect = extractMethod(RFB_SRC, '_disconnect');
         ok(/addEventListener\(\s*'visibilitychange'/.test(connect));
         ok(/removeEventListener\(\s*'visibilitychange'/.test(disconnect));
-        ok(/_cancelMessageResume\(\)/.test(disconnect));
+        ok(/_cancelMessageResume\(\)|_disposeMessageResumeChannel\(\)/.test(disconnect));
     });
 
     it('never runs two continuations at once', () => {
@@ -680,6 +680,16 @@ describe('pacing gate', () => {
     it('uses a small, non-zero turn budget', () => {
         ok(UPDATE_TURN_MAX_MS > 0 && UPDATE_TURN_MAX_MS <= 16);
         equal(UPDATE_TURN_MAX_UPDATES, 1);
+    });
+
+    it('posts at most one MessageChannel resume per pending turn', () => {
+        const src = extractMethod(RFB_SRC, '_scheduleMessageResume');
+        const cancel = extractMethod(RFB_SRC, '_cancelMessageResume');
+        ok(/typeof MessageChannel !== 'undefined'/.test(src));
+        ok(/if \(!this\._messageResumeChannelPending\)/.test(src));
+        ok(/this\._messageResumeChannelPending = true/.test(src));
+        ok(/this\._messageResumeChannelPending = false/.test(cancel));
+        ok(/this\._messageResumeChannelPending = false;/.test(RFB_SRC));
     });
 });
 

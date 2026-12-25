@@ -173,6 +173,7 @@ export default class RFB extends EventTargetMixin {
         this._messageResumePending = false;
         this._messageResumeTimer = null;
         this._messageResumeRun = null;
+        this._messageResumeChannelPending = false;
         this._messageResumeChannel = null;
         this._messagePacingActive = false;
         this._messageTurnStart = 0;
@@ -1103,6 +1104,7 @@ export default class RFB extends EventTargetMixin {
         const run = () => {
             this._messageResumePending = false;
             this._messageResumeRun = null;
+            this._messageResumeChannelPending = false;
             this._messageResumeTimer = null;
             if (this._rfbConnectionState === 'connected') {
                 this._handleMessage();
@@ -1121,18 +1123,29 @@ export default class RFB extends EventTargetMixin {
                 this._messageResumeChannel = channel;
             }
             this._messageResumeRun = run;
-            this._messageResumeChannel.port2.postMessage(0);
+            // Only one posted message may be in flight per channel: posting a
+            // second before delivery would fire an extra resume for one yield.
+            if (!this._messageResumeChannelPending) {
+                this._messageResumeChannelPending = true;
+                this._messageResumeChannel.port2.postMessage(0);
+            }
         } else {
             this._messageResumeTimer = setTimeout(run, 0);
         }
     }
 
     _cancelMessageResume() {
+        // Keep _messageResumeChannelPending true while a posted message is
+        // still queued: _handleVisibilityChange cancels and immediately
+        // reschedules, and clearing the flag here would post a second message
+        // for a single yield. The queued message becomes a no-op because
+        // _messageResumeRun was cleared.
         this._messageResumePending = false;
         this._messageResumeRun = null;
         if (this._messageResumeTimer !== null) {
             clearTimeout(this._messageResumeTimer);
             this._messageResumeTimer = null;
+            this._messageResumeChannelPending = false;
         }
     }
 

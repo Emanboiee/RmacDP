@@ -1317,23 +1317,18 @@ enum ForeignInputEvent: Equatable {
     case mouse(x: Int, y: Int, mask: Int)
     case key(keysym: UInt32, down: Bool)
     case scroll(x: Int, y: Int, dx: Int, dy: Int)
+    /// Sorted-key JSON equivalents without Foundation dictionary/serialization
+    /// allocation on the CGEventTap hot path. All fields are integers or Bool.
 
     func jsonString() -> String? {
-        let dict: [String: Any]
         switch self {
         case .mouse(let x, let y, let mask):
-            dict = ["kind": "mouse", "x": x, "y": y, "mask": mask]
+            return "{\"kind\":\"mouse\",\"mask\":\(mask),\"x\":\(x),\"y\":\(y)}"
         case .key(let keysym, let down):
-            dict = ["kind": "key", "keysym": keysym, "down": down]
+            return "{\"down\":\(down ? "true" : "false"),\"keysym\":\(keysym),\"kind\":\"key\"}"
         case .scroll(let x, let y, let dx, let dy):
-            dict = ["kind": "scroll", "x": x, "y": y, "dx": dx, "dy": dy]
+            return "{\"dx\":\(dx),\"dy\":\(dy),\"kind\":\"scroll\",\"x\":\(x),\"y\":\(y)}"
         }
-        guard let data = try? JSONSerialization.data(
-            withJSONObject: dict, options: [.sortedKeys]),
-              let text = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return text
     }
 }
 
@@ -1620,11 +1615,15 @@ struct ForeignInputTranslator {
 /// Apple's ScreensharingAgent injects RFB events with `kCGSessionEventTap`,
 /// forwarded events stay inside the remote session and never loop back.
 final class ForeignInputShield {
+    /// Upper bound on waiting for CGEvent.tapCreate before returning to the UI.
+    private static let startTimeout: TimeInterval = 0.5
     private let stateLock = NSLock()
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var tapRunLoop: CFRunLoop?
     private var tapThread: Thread?
+    private var cancelled = false
+    private var tapStartGeneration = 0
     private let currentUID = getuid()
     private var prompted = false
     private var translator = ForeignInputTranslator()
@@ -1737,6 +1736,14 @@ final class ForeignInputShield {
     @discardableResult
     func start(promptForAccessibility: Bool) -> Bool {
         if isActive { return true }
+        stateLock.lock()
+        // A previous failed attempt or stop() must not poison a retry. Give
+        // this attempt its own generation so an older worker can never install
+        // its tap after a newer start()/stop().
+        cancelled = false
+        tapStartGeneration += 1
+        let attemptGeneration = tapStartGeneration
+        stateLock.unlock()
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.keyUp.rawValue) |
@@ -1821,14 +1828,26 @@ final class ForeignInputShield {
 
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
             let runLoop = CFRunLoopGetCurrent()
+
+            // Install atomically only if this attempt is still current. A
+            // timeout or stop() racing tap creation invalidates `created`
+            // instead of leaving an unmanaged live tap behind.
+            stateLock.lock()
+            let canInstall = !self.cancelled && self.tapStartGeneration == attemptGeneration
+            if canInstall {
+                self.tap = created
+                self.runLoopSource = source
+                self.tapRunLoop = runLoop
+            }
+            stateLock.unlock()
+            if !canInstall {
+                CFMachPortInvalidate(created)
+                ready.signal()
+                return
+            }
+
             CFRunLoopAddSource(runLoop, source, .commonModes)
             CGEvent.tapEnable(tap: created, enable: true)
-
-            self.stateLock.lock()
-            self.tap = created
-            self.runLoopSource = source
-            self.tapRunLoop = runLoop
-            self.stateLock.unlock()
 
             ready.signal()
             CFRunLoopRun()
@@ -1839,11 +1858,17 @@ final class ForeignInputShield {
         tapThread = thread
         stateLock.unlock()
         thread.start()
-        ready.wait()
+        // Bound the main-thread wait: a stalled CGEvent.tapCreate must never
+        // freeze the launcher. If the tap appears later, the thread still
+        // installs its run loop source; isActive below reports the result.
+        _ = ready.wait(timeout: .now() + Self.startTimeout)
 
         let started = isActive
         if !started {
             stateLock.lock()
+            if self.tapStartGeneration == attemptGeneration {
+                self.cancelled = true
+            }
             tapThread = nil
             stateLock.unlock()
             if promptForAccessibility && !prompted {
@@ -2039,6 +2064,12 @@ final class ForeignInputShield {
             self.onForwardBatch?(uid, payload)
         }
     }
+    /// Cap pending JSON events per UID while the main queue is busy. Mouse
+    /// motion can arrive faster than WebKit can consume it; keeping the newest
+    /// events (and always reaching main for a drain) avoids unbounded heap
+    /// growth on the CGEventTap thread.
+    private static let maxPendingForeignEventsPerUID = 2048
+
 
     private func enqueueForeignEvent(type: CGEventType, event: CGEvent, uid: uid_t) {
         let shouldScheduleDrain: Bool
@@ -2046,7 +2077,44 @@ final class ForeignInputShield {
         let translated = translateLocked(type: type, event: event, uid: uid)
         let encoded = translated.compactMap { $0.jsonString() }
         if !encoded.isEmpty {
-            pendingByUID[uid, default: []].append(contentsOf: encoded)
+            var pending = pendingByUID[uid] ?? []
+            pending.append(contentsOf: encoded)
+            if pending.count > Self.maxPendingForeignEventsPerUID {
+                // Dropping arbitrary oldest events can split a press/release
+                // pair and leave a remote key or button stuck down. Prefer to
+                // drop motion-only mouse events; if the queue is still over
+                // the cap, drop oldest complete release/press-safe pairs.
+                let overflow = pending.count - Self.maxPendingForeignEventsPerUID
+                var dropIndices: Set<Int> = []
+                for i in 0..<min(overflow, pending.count) {
+                    if pending[i].contains("\"kind\":\"mouse\"") && !pending[i].contains("\"mask\":0") {
+                        dropIndices.insert(i)
+                    }
+                }
+                if !dropIndices.isEmpty {
+                    pending = pending.enumerated().compactMap { dropIndices.contains($0.offset) ? nil : $0.element }
+                }
+                if pending.count > Self.maxPendingForeignEventsPerUID {
+                    // Only drop from the front in releases-first pairs: remove
+                    // a key-up together with its preceding key-down when both
+                    // are still buffered, otherwise drop the oldest event.
+                    var excess = pending.count - Self.maxPendingForeignEventsPerUID
+                    var i = 0
+                    while i < pending.count && excess > 0 {
+                        let isUp = pending[i].contains("\"down\":false")
+                        let isMouseUp = pending[i].contains("\"kind\":\"mouse\"") && pending[i].contains("\"mask\":0")
+                        if (isUp || isMouseUp) && i > 0 && pending[i - 1].contains("\"down\":true") {
+                            pending.removeSubrange((i - 1)...i)
+                            excess -= 2
+                            i = max(0, i - 1)
+                        } else {
+                            pending.removeFirst()
+                            excess -= 1
+                        }
+                    }
+                }
+            }
+            pendingByUID[uid] = pending
             if !drainScheduled {
                 drainScheduled = true
                 shouldScheduleDrain = true
@@ -2123,6 +2191,8 @@ final class ForeignInputShield {
     func stop() {
         setFocusedViewerUID(nil)
         stateLock.lock()
+        cancelled = true
+        tapStartGeneration += 1
         let releases = translator.drainAllReleaseEvents()
         pendingByUID.removeAll()
         drainScheduled = false
@@ -5185,19 +5255,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             pendingDisplayConfiguration = requestedDisplays
             timing.mark(.account)
             connecting(userID, username, "Checking Screen Sharing…")
-            startProbe()
-            // The probe callbacks run on the main queue. Prepare one hidden
-            // viewer before yielding, without assigning credentials or loading a page.
+            // Prepare one hidden viewer before yielding, without assigning
+            // credentials or loading a page. Its relay --prepare handshake
+            // runs concurrently with the 5900 probe below.
             do {
                 preparingViewer = try DesktopViewer.prepare(username: username, relayPort: port.rawValue,
                                                             timing: timing)
             } catch {
-                let pending = probe
-                probe = nil
-                pending?.cancel()
-                endConnecting()
                 status.stringValue = error.localizedDescription
+                endConnecting()
+                return
             }
+            startProbe()
         }
 #else
         startProbe()
@@ -5207,22 +5276,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             let connection = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
             probe = connection
             updateConnectButton()
+            let probeQueue = DispatchQueue(label: "rmacdp.sharing-probe", qos: .utility)
             status.stringValue = "Checking Screen Sharing…"
             connection.stateUpdateHandler = { [weak self, weak connection] state in
                 guard let self, let connection else { return }
                 switch state {
                 case .ready:
                     connection.receive(minimumIncompleteLength: 12, maximumLength: 12) { data, _, _, _ in
-                        self.finishProbe(connection, available: data?.starts(with: Data("RFB ".utf8)) == true,
-                                         username: username, userID: userID, port: port)
+                        DispatchQueue.main.async {
+                            self.finishProbe(connection, available: data?.starts(with: Data("RFB ".utf8)) == true,
+                                             username: username, userID: userID, port: port)
+                        }
                     }
                 case .failed:
-                    self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+                    DispatchQueue.main.async {
+                        self.finishProbe(connection, available: false, username: username, userID: userID, port: port)
+                    }
                 default:
                     break
                 }
             }
-            connection.start(queue: .main)
+            connection.start(queue: probeQueue)
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak connection] in
                 if let connection {
                     self.finishProbe(connection, available: false, username: username, userID: userID, port: port)

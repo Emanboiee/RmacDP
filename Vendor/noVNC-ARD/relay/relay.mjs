@@ -717,13 +717,21 @@ export async function startRelay(options = {}) {
         const buf = Buffer.from(candidate, 'utf8');
         return buf.length === expectedTokenBuf.length && crypto.timingSafeEqual(buf, expectedTokenBuf);
     }
+    // `__Host-` binds the cookie to this exact host without subdomains and
+    // requires Secure; older WebKit builds ignore Secure cookies on plain
+    // localhost HTTP, so accept both the new and legacy names on input while
+    // issuing the shortest-lived cookie we can.
+    const RELAY_COOKIE = '__Host-rmacdp_relay';
+    const RELAY_COOKIE_LEGACY = 'rmacdp_relay';
+    const RELAY_COOKIE_MAX_AGE = 3600;
     function cookieToken(req) {
         const header = req.headers.cookie;
         if (!header) return null;
         for (const part of header.split(';')) {
             const eq = part.indexOf('=');
             if (eq < 0) continue;
-            if (part.slice(0, eq).trim() === 'rmacdp_relay') {
+            const name = part.slice(0, eq).trim();
+            if (name === RELAY_COOKIE || name === RELAY_COOKIE_LEGACY) {
                 return part.slice(eq + 1).trim();
             }
         }
@@ -784,7 +792,9 @@ export async function startRelay(options = {}) {
                 return;
             }
             if (fromQuery) {
-                res.setHeader('Set-Cookie', `rmacdp_relay=${authToken}; Path=/; HttpOnly; SameSite=Strict`);
+                const secure = url.protocol === 'https:' || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+                res.setHeader('Set-Cookie',
+                    `${secure ? RELAY_COOKIE : RELAY_COOKIE_LEGACY}=${authToken}; Path=/; Max-Age=${RELAY_COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict${secure}`);
             }
             if (req.method === 'POST' && fromHeader && url.pathname.startsWith('/__rmacdp/')) {
                 if (url.pathname === '/__rmacdp/hibernate') {

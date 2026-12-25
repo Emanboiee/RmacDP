@@ -15,6 +15,11 @@ export default class Display {
         this._drawCtx = null;
 
         this._renderQ = [];  // queue drawing actions for in-order rendering
+        // Bound RGBA blits buffered while waiting on an image/video frame:
+        // 24 MiB is 3 full 1080p RGBA frames, independent of the network
+        // receive queue cap.
+        this._renderQBlitBytes = 0;
+        this._maxRenderQBlitBytes = 24 * 1024 * 1024;
         this._flushPromise = null;
 
         // the full frame buffer (logical canvas) size
@@ -204,11 +209,14 @@ export default class Display {
 
         const canvas = this._backbuffer;
         if (canvas.width !== width || canvas.height !== height) {
-
-            // We have to save the canvas data since changing the size will clear it
-            let saveImg = null;
+            // Copy the previous contents on the GPU without a CPU
+            // getImageData/putImageData round trip (8+ MB at 1080p).
+            let preserved = null;
             if (canvas.width > 0 && canvas.height > 0) {
-                saveImg = this._drawCtx.getImageData(0, 0, canvas.width, canvas.height);
+                preserved = document.createElement('canvas');
+                preserved.width = canvas.width;
+                preserved.height = canvas.height;
+                preserved.getContext('2d').drawImage(canvas, 0, 0);
             }
 
             if (canvas.width !== width) {
@@ -218,8 +226,8 @@ export default class Display {
                 canvas.height = height;
             }
 
-            if (saveImg) {
-                this._drawCtx.putImageData(saveImg, 0, 0);
+            if (preserved) {
+                this._drawCtx.drawImage(preserved, 0, 0);
             }
         }
 
@@ -429,11 +437,9 @@ export default class Display {
 
     blitImage(x, y, width, height, arr, offset, fromQueue) {
         if (this._renderQ.length !== 0 && !fromQueue) {
-            // NB(directxman12): it's technically more performant here to use preallocated arrays,
-            // but it's a lot of extra work for not a lot of payoff -- if we're using the render queue,
-            // this probably isn't getting called *nearly* as much
             const newArr = new Uint8Array(width * height * 4);
-            newArr.set(new Uint8Array(arr.buffer, 0, newArr.length));
+            newArr.set(new Uint8Array(arr.buffer, arr.byteOffset + offset,
+                                      newArr.length));
             this._renderQPush({
                 'type': 'blit',
                 'data': newArr,
@@ -442,6 +448,7 @@ export default class Display {
                 'width': width,
                 'height': height,
             });
+            this._trimRenderQBlits();
         } else {
             // NB(directxman12): arr must be an Type Array view
             let data = new Uint8ClampedArray(arr.buffer,
@@ -520,10 +527,24 @@ export default class Display {
 
     _renderQPush(action) {
         this._renderQ.push(action);
+        if (action.type === 'blit') {
+            this._renderQBlitBytes += action.data.length;
+        }
         if (this._renderQ.length === 1) {
             // If this can be rendered immediately it will be, otherwise
             // the scanner will wait for the relevant event
             this._scanRenderQ();
+        }
+    }
+
+    /// Drop the oldest queued blits when an image/video decode stalls the
+    /// queue, so stale rectangles cannot accumulate unbounded RGBA buffers.
+    _trimRenderQBlits() {
+        while (this._renderQBlitBytes > this._maxRenderQBlitBytes) {
+            const index = this._renderQ.findIndex(a => a.type === 'blit');
+            if (index < 0) break;
+            const [removed] = this._renderQ.splice(index, 1);
+            this._renderQBlitBytes -= removed.data.length;
         }
     }
 
@@ -603,7 +624,10 @@ export default class Display {
             }
 
             if (ready) {
-                this._renderQ.shift();
+                const done = this._renderQ.shift();
+                if (done.type === 'blit') {
+                    this._renderQBlitBytes -= done.data.length;
+                }
             }
         }
 

@@ -288,6 +288,7 @@ test('relay authToken gates HTTP and WebSocket upgrades with an HttpOnly cookie'
         assert.match(setCookie, new RegExp(`rmacdp_relay=${token}`));
         assert.match(setCookie, /HttpOnly/i);
         assert.match(setCookie, /SameSite=Strict/i);
+        assert.match(setCookie, /Max-Age=3600/i);
 
         assert.equal(await upgradeStatus(relay.port, '/websockify', {
             'Sec-WebSocket-Protocol': 'binary',
@@ -303,4 +304,29 @@ test('relay authToken gates HTTP and WebSocket upgrades with an HttpOnly cookie'
     }
 });
 
-
+test('client frame cap bounds relay heap without dropping normal RFB messages', async () => {
+    assert.ok(MAX_TCP_MESSAGE <= 2 * 1024 * 1024,
+        `frame cap ${MAX_TCP_MESSAGE} exceeds the tightened relay heap budget`);
+    const token = 'test-relay-frame-cap-0123456789abcdef';
+    const received = [];
+    const target = await startMockTarget(chunk => received.push(chunk));
+    const relay = await startTestRelay({ targetPort: target.port, authToken: token });
+    try {
+        const ws = await openWebSocket(
+            `ws://127.0.0.1:${relay.port}/websockify?relayToken=${token}`, 'binary');
+        try {
+            // 100 fragmented input events must reach the target intact.
+            const payload = crypto.randomBytes(600);
+            for (let i = 0; i < 100; i++) ws.send(payload);
+            const until = Date.now() + 2000;
+            const bytes = () => received.reduce((n, c) => n + c.length, 0);
+            while (bytes() < 100 * payload.length && Date.now() < until) await delay(10);
+            assert.equal(bytes(), 100 * payload.length, 'fragmented client messages arrived whole');
+        } finally {
+            ws.close();
+        }
+    } finally {
+        await relay.close();
+        await target.close();
+    }
+});

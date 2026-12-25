@@ -404,7 +404,11 @@
             const host = UI.getSetting('host') || window.location.hostname;
             const port = UI.getSetting('port') || window.location.port;
             const scheme = UI.getSetting('encrypt') ? 'wss' : 'ws';
-            return scheme + '://' + host + (port ? ':' + port : '') + '/' + ardMediaPath;
+            const url = scheme + '://' + host + (port ? ':' + port : '') + '/' + ardMediaPath;
+            // The relay cookie expires after an hour; carry the page's
+            // relayToken so a reconnect from a long-lived page still passes.
+            const relayToken = _ardUrlParams.get('relayToken');
+            return relayToken ? url + '?relayToken=' + encodeURIComponent(relayToken) : url;
         }
 
         // ---------------------------------------------------------------
@@ -617,7 +621,9 @@
                     resolve(ok);
                 };
                 try {
-                    ws = new WebSocket(url + '?probe', MEDIA_SUBPROTOCOL);
+                    const probeUrl = new URL(url);
+                    probeUrl.searchParams.set('probe', '1');
+                    ws = new WebSocket(probeUrl.href, MEDIA_SUBPROTOCOL);
                 } catch (e) {
                     finish(false);
                     return;

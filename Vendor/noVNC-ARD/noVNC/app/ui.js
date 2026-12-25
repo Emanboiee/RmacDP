@@ -1076,6 +1076,15 @@ const UI = {
             url.protocol = (window.location.protocol === "https:") ? 'wss:' : 'ws:';
         }
 
+        // The relay cookie expires after an hour, and the WebSocket handshake
+        // is authenticated by that cookie or by ?relayToken. Carry the token
+        // the page was opened with so a reconnect from a long-lived page does
+        // not get a 403 once the cookie is gone.
+        const relayToken = new URLSearchParams(window.location.search).get('relayToken');
+        if (relayToken && !url.searchParams.has('relayToken')) {
+            url.searchParams.set('relayToken', relayToken);
+        }
+
         if (UI.getSetting('keep_device_awake')) {
             UI.wakeLockManager.acquire();
         }
