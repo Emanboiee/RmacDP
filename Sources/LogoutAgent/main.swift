@@ -407,9 +407,11 @@ final class RemoteLogoutAgent {
 
 let agent = RemoteLogoutAgent()
 
-/// Closes regular user apps in this off-console session before kAEReallyLogOut
-/// so stubborn apps (e.g. RobloxPlayer) cannot block or abort macOS logout.
-/// Runs sequentially before loginwindow logout so WindowServer teardown never races.
+/// Closes regular user apps and third-party accessory apps (e.g. RobloxMenuBar,
+/// menu-bar macro helpers under /Applications or /Users) in this off-console
+/// session before kAEReallyLogOut so stubborn apps cannot block or abort macOS
+/// logout. Runs sequentially before loginwindow logout so WindowServer teardown
+/// never races.
 func terminateUserAppsBeforeLogout() {
     let myPID = getpid()
     let protectedBundles: Set<String> = [
@@ -418,11 +420,20 @@ func terminateUserAppsBeforeLogout() {
         "com.apple.loginwindow",
         "com.apple.systemuiserver",
     ]
+    let userAccessoryPrefixes = ["/Applications/", "/Users/"]
     let targets = NSWorkspace.shared.runningApplications.filter { app in
-        app.activationPolicy == .regular
-            && app.processIdentifier != myPID
-            && !app.isTerminated
-            && !protectedBundles.contains(app.bundleIdentifier?.lowercased() ?? "")
+        guard app.processIdentifier != myPID, !app.isTerminated else { return false }
+        let bundleID = app.bundleIdentifier?.lowercased() ?? ""
+        if protectedBundles.contains(bundleID) || bundleID.hasPrefix("local.rmacdp.") {
+            return false
+        }
+        if app.activationPolicy == .regular { return true }
+        if app.activationPolicy == .accessory,
+           let execPath = app.executableURL?.path,
+           userAccessoryPrefixes.contains(where: { execPath.hasPrefix($0) }) {
+            return true
+        }
+        return false
     }
     guard !targets.isEmpty else { return }
 

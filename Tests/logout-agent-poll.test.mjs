@@ -275,12 +275,14 @@ final class FakeApp {
     let processIdentifier: pid_t
     let bundleIdentifier: String?
     let executableURL: URL?
-    let activationPolicy = NSApplicationActivationPolicy.regular
+    let activationPolicy: NSApplicationActivationPolicy
     var isTerminated = false
-    init(pid: pid_t, bundleIdentifier: String?, executablePath: String? = nil) {
+    init(pid: pid_t, bundleIdentifier: String?, executablePath: String? = nil,
+         activationPolicy: NSApplicationActivationPolicy = .regular) {
         self.processIdentifier = pid
         self.bundleIdentifier = bundleIdentifier
         self.executableURL = executablePath.map { URL(fileURLWithPath: $0) }
+        self.activationPolicy = activationPolicy
     }
     func terminate() -> Bool { reportedBundleIDs.append(bundleIdentifier); return false }
     func forceTerminate() -> Bool { return false }
@@ -297,16 +299,25 @@ ${stubbedReclaimer}
 ${body}
 let stubborn = FakeApp(pid: pid_t(${stubbornPID}), bundleIdentifier: "com.apple.Terminal",
                        executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")
+let userAccessory = FakeApp(pid: pid_t(999996), bundleIdentifier: "com.roblox.RobloxMenuBar",
+                            executablePath: "/Applications/Roblox.app/Contents/MacOS/RobloxMenuBar.app/Contents/MacOS/RobloxMenuBar",
+                            activationPolicy: .accessory)
+let systemAccessory = FakeApp(pid: pid_t(999995), bundleIdentifier: "com.apple.ScreensharingAgent",
+                              executablePath: "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
+                              activationPolicy: .accessory)
+let rmacdpAccessory = FakeApp(pid: pid_t(999994), bundleIdentifier: "local.rmacdp.logout-agent",
+                              executablePath: "/Users/owner/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent",
+                              activationPolicy: .accessory)
 let protectedApp = FakeApp(pid: pid_t(999999), bundleIdentifier: "com.apple.finder")
-apps = [stubborn, protectedApp]
+apps = [stubborn, userAccessory, systemAccessory, rmacdpAccessory, protectedApp]
 let uid = getuid()
 IdentityFixture.line = "\\(stubborn.processIdentifier) \\(uid) /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 let started = Date()
 terminateUserAppsBeforeLogout()
 let elapsed = Date().timeIntervalSince(started)
 precondition(elapsed < 3.0, "termination budget exceeded: \\(elapsed)s")
-precondition(reportedBundleIDs == ["com.apple.Terminal"],
-    "the stubborn target was asked to terminate")
+precondition(reportedBundleIDs == ["com.apple.Terminal", "com.roblox.RobloxMenuBar"],
+    "regular apps and third-party /Applications accessory apps must be terminated, never system or RmacDP agents: \\(reportedBundleIDs)")
 // Give the kernel a brief moment to reap the SIGKILLed child before probing.
 var reaped = false
 for _ in 0..<20 {

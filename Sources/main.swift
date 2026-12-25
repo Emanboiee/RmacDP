@@ -753,7 +753,7 @@ enum LogoutSetup {
         switch self {
         case .invalid: return "Select a different local user account to set up automatic logout."
         case .install: return "This account hasn’t been set up for automatic logout."
-        case .repair: return "The logout helper or its agent is missing. Run setup to repair it."
+        case .repair: return "The logout helper or agent is missing or outdated compared to this version of RmacDP. Run setup to update it."
         case .permission: return "Sign in directly to the second account. Choose Check Permission when prompted or click Finish Setup in the menu bar. Allow System Events, then save your work and log out from the Apple menu."
         case .denied: return "In the second account, click Finish Setup in the menu bar. Choose Open Automation and enable System Events under RmacDP Logout Agent."
         case .ready: return "Automatic logout is ready for this account. macOS may still ask apps to save changes during logout."
@@ -807,14 +807,35 @@ enum LogoutSetup {
         }
         return map["\(uid)"] == fingerprint
     }
+    static func installedFilesCurrent(
+        installedHelper: String = LogoutGuard.helperPath,
+        bundledHelper: String = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Resources/LogoutSetup/Sources/rmacdp-logout").path,
+        installedAgent: String = agent + "/Contents/MacOS/RmacDP Logout Agent",
+        bundledAgent: String = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/RmacDP Logout Agent.app/Contents/MacOS/RmacDP Logout Agent").path
+    ) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: bundledHelper),
+           !fm.contentsEqual(atPath: installedHelper, andPath: bundledHelper) {
+            return false
+        }
+        if fm.fileExists(atPath: bundledAgent),
+           !fm.contentsEqual(atPath: installedAgent, andPath: bundledAgent) {
+            return false
+        }
+        return true
+    }
+
     static func inspect(_ name: String) -> Self {
         guard LogoutGuard.isPlainShortName(name), let uid = getpwnam(name)?.pointee.pw_uid,
               uid >= 501, uid != getuid() else { return .invalid }
         let marker = support + "/installed-\(uid)"
         let record = support + "/acks/readiness-\(uid)"
-        let files = [LogoutGuard.helperPath, agent + "/Contents/MacOS/RmacDP Logout Agent"].allSatisfy {
+        let filesPresent = [LogoutGuard.helperPath, agent + "/Contents/MacOS/RmacDP Logout Agent"].allSatisfy {
             regular($0, owner: 0) && FileManager.default.isExecutableFile(atPath: $0)
         }
+        let files = filesPresent && installedFilesCurrent()
         var permission: String?
         var st = stat()
         if regular(record, owner: uid), lstat(record, &st) == 0, st.st_size <= 32,
@@ -844,6 +865,46 @@ enum LogoutSetup {
     }
 }
 // END logout-setup
+
+// BEGIN connect-requirements
+/// Essential prerequisites required before opening a remote session.
+/// When automatic logout is enabled, the logout helper and agent must be
+/// installed, up to date with this bundle, and verified ready before Connect
+/// unlocks so a session cannot get stuck unable to sign out.
+enum ConnectRequirements: Equatable {
+    case ready
+    case busy
+    case relayStarting
+    case shieldRequired
+    case accountRequired
+    case sharingRequired
+    case sharingAccessRequired(String)
+    case logoutRequired(LogoutSetup)
+
+    static func evaluate(
+        relayReady: Bool,
+        busy: Bool,
+        shieldActive: Bool,
+        differentAccount: Bool,
+        accountName: String,
+        sharingReady: Bool?,
+        sharingAccess: ScreenSharingAccess,
+        logsOutOnClose: Bool,
+        logoutState: LogoutSetup
+    ) -> Self {
+        if busy { return .busy }
+        if !relayReady { return .relayStarting }
+        if !shieldActive { return .shieldRequired }
+        if !differentAccount { return .accountRequired }
+        if sharingReady != true { return .sharingRequired }
+        if sharingAccess == .notAllowed { return .sharingAccessRequired(accountName) }
+        if logsOutOnClose && logoutState != .ready { return .logoutRequired(logoutState) }
+        return .ready
+    }
+
+    var isReady: Bool { self == .ready }
+}
+// END connect-requirements
 
 // BEGIN lite-desktop-setup
 enum LiteDesktopSetup: Equatable {
@@ -3465,6 +3526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             screenSharingPill.contentTintColor = .systemOrange
             screenSharingPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
         }
+        updateConnectButton()
     }
 
     private func updateAccountHint() {
@@ -3753,6 +3815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                        ok: state == .ready && !disabled, hint: hint)
         logoutHelperPill.isEnabled = installingLogoutFor == nil
         refreshLiteDesktopSetup()
+        updateConnectButton()
     }
 
     private func refreshLiteDesktopSetup() {
@@ -4626,19 +4689,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let pickersEnabled = !busy && desktopViewers.isEmpty
         connect.title = differentAccount && name.count <= 18 ? "Connect to \(name)" : "Connect"
         let shieldReady = inputShield.isActive
-        connect.isEnabled = ready && differentAccount && shieldReady
-        if connect.isEnabled {
+        let logoutState = differentAccount ? LogoutSetup.inspect(name) : .invalid
+        let targetSharingAccess: ScreenSharingAccess =
+            (screenSharingAccessTarget == name) ? screenSharingAccess : .unknown
+        let requirement = ConnectRequirements.evaluate(
+            relayReady: port != nil,
+            busy: busy,
+            shieldActive: shieldReady,
+            differentAccount: differentAccount,
+            accountName: name,
+            sharingReady: sharingReady,
+            sharingAccess: targetSharingAccess,
+            logsOutOnClose: logsOutOnClose,
+            logoutState: logoutState
+        )
+        connect.isEnabled = ready && requirement.isReady
+        switch requirement {
+        case .ready:
             connect.toolTip = nil
-        } else if !ready {
-            connect.toolTip = busy ? "Wait for the current connection to finish." : "Starting the local relay…"
-        } else if !shieldReady {
+        case .busy:
+            connect.toolTip = "Wait for the current connection to finish."
+        case .relayStarting:
+            connect.toolTip = "Starting the local relay…"
+        case .shieldRequired:
             connect.toolTip = "Grant Accessibility and activate the input shield first."
-        } else if !differentAccount {
+        case .accountRequired:
             connect.toolTip = "Select or create a second macOS account first."
-        } else {
+        case .sharingRequired:
             connect.toolTip = "Enable Screen Sharing first."
+        case .sharingAccessRequired(let accountName):
+            connect.toolTip = "Allow \(accountName) in Screen Sharing first (use Quick Setup or Sharing Settings)."
+        case .logoutRequired(let state):
+            switch state {
+            case .repair:
+                connect.toolTip = "Update or repair the logout helper before connecting (or turn off automatic logout in Settings)."
+            case .permission, .denied:
+                connect.toolTip = "Finish logout permission in the second account before connecting (or turn off automatic logout in Settings)."
+            default:
+                connect.toolTip = "Set up automatic logout before connecting (or turn off automatic logout in Settings)."
+            }
         }
-        reconnect.isEnabled = ready && lastAccount != nil && shieldReady
+        let reconnectReady: Bool
+        if let last = lastAccount, !last.isEmpty,
+           last.caseInsensitiveCompare(NSUserName()) != .orderedSame {
+            let lastSharingAccess: ScreenSharingAccess =
+                (screenSharingAccessTarget == last) ? screenSharingAccess : .unknown
+            reconnectReady = ConnectRequirements.evaluate(
+                relayReady: port != nil,
+                busy: busy,
+                shieldActive: shieldReady,
+                differentAccount: true,
+                accountName: last,
+                sharingReady: sharingReady,
+                sharingAccess: lastSharingAccess,
+                logsOutOnClose: logsOutOnClose,
+                logoutState: LogoutSetup.inspect(last)
+            ).isReady
+        } else {
+            reconnectReady = false
+        }
+        reconnect.isEnabled = ready && reconnectReady
         if busy {
             busySpinner.startAnimation(nil)
         } else {
@@ -5901,6 +6011,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         guard let user = getpwnam(username), user.pointee.pw_uid != getuid() else {
             status.stringValue = "Enter the short name of a different macOS account."
             return
+        }
+        if sharingReady == false {
+            status.stringValue = "Enable Screen Sharing in System Settings before connecting."
+            updateConnectButton()
+            return
+        }
+        if screenSharingAccessTarget == username, screenSharingAccess == .notAllowed {
+            status.stringValue = "Allow \(username) in Screen Sharing before connecting (use Quick Setup or Sharing Settings)."
+            updateConnectButton()
+            return
+        }
+        if logsOutOnClose {
+            let logoutState = LogoutSetup.inspect(username)
+            if logoutState != .ready {
+                status.stringValue = logoutState == .repair
+                    ? "Update or repair the logout helper before connecting (or turn off automatic logout in Settings)."
+                    : "Finish automatic logout setup before connecting (or turn off automatic logout in Settings)."
+                refreshLogoutSetup()
+                return
+            }
         }
         let userID = user.pointee.pw_uid
         if !runningUserOwnsConsole {

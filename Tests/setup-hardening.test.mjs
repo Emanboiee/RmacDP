@@ -320,3 +320,91 @@ test('launcher wiring: live account refresh, Input Monitoring pill, relaunch pil
     assert.match(runner, /DispatchQueue\.global\(qos: \.userInitiated\)/);
     assert.doesNotMatch(runner, /sudo/);
 });
+
+test('ConnectRequirements gates Connect on Screen Sharing, account access, and up-to-date Logout Ready', () => {
+    const sharingAccess = markedBlock('screen-sharing-access');
+    const logoutCore = main.slice(main.indexOf('struct LogoutGuard {'),
+                                  main.indexOf('    /// Runs the narrow helper')) + '\n}\n';
+    const logoutSetup = main.slice(main.indexOf('enum LogoutSetup {'),
+                                   main.indexOf('    static func inspect(')) + '\n}\n';
+    const connectReqs = markedBlock('connect-requirements');
+    const dir = mkdtempSync(join(tmpdir(), 'rmacdp-connect-reqs-'));
+    try {
+        const installedHelper = join(dir, 'installed-helper');
+        const bundledHelper = join(dir, 'bundled-helper');
+        const installedAgent = join(dir, 'installed-agent');
+        const bundledAgent = join(dir, 'bundled-agent');
+        writeFileSync(installedHelper, 'v1');
+        writeFileSync(bundledHelper, 'v1');
+        writeFileSync(installedAgent, 'agent-v1');
+        writeFileSync(bundledAgent, 'agent-v1');
+
+        const swiftSource = `
+import Foundation
+${sharingAccess}
+${logoutCore}
+${logoutSetup}
+${connectReqs}
+
+func eval(
+    relayReady: Bool = true,
+    busy: Bool = false,
+    shieldActive: Bool = true,
+    differentAccount: Bool = true,
+    sharingReady: Bool? = true,
+    sharingAccess: ScreenSharingAccess = .allowed,
+    logsOutOnClose: Bool = true,
+    logoutState: LogoutSetup = .ready
+) -> ConnectRequirements {
+    ConnectRequirements.evaluate(
+        relayReady: relayReady,
+        busy: busy,
+        shieldActive: shieldActive,
+        differentAccount: differentAccount,
+        accountName: "macro",
+        sharingReady: sharingReady,
+        sharingAccess: sharingAccess,
+        logsOutOnClose: logsOutOnClose,
+        logoutState: logoutState
+    )
+}
+
+precondition(eval() == .ready)
+precondition(eval(busy: true) == .busy)
+precondition(eval(relayReady: false) == .relayStarting)
+precondition(eval(shieldActive: false) == .shieldRequired)
+precondition(eval(differentAccount: false) == .accountRequired)
+precondition(eval(sharingReady: false) == .sharingRequired)
+precondition(eval(sharingReady: nil) == .sharingRequired)
+precondition(eval(sharingAccess: .notAllowed) == .sharingAccessRequired("macro"))
+// Automatic logout ON requires .ready (blocks .install, .repair/outdated, .permission, .denied).
+precondition(eval(logsOutOnClose: true, logoutState: .install) == .logoutRequired(.install))
+precondition(eval(logsOutOnClose: true, logoutState: .repair) == .logoutRequired(.repair))
+precondition(eval(logsOutOnClose: true, logoutState: .permission) == .logoutRequired(.permission))
+precondition(eval(logsOutOnClose: true, logoutState: .denied) == .logoutRequired(.denied))
+// Automatic logout OFF (24/7 mode) does not require logout setup.
+precondition(eval(logsOutOnClose: false, logoutState: .install) == .ready)
+precondition(eval(logsOutOnClose: false, logoutState: .repair) == .ready)
+
+// Outdated installed helper or agent is flagged by installedFilesCurrent().
+precondition(LogoutSetup.installedFilesCurrent(
+    installedHelper: ${JSON.stringify(installedHelper)},
+    bundledHelper: ${JSON.stringify(bundledHelper)},
+    installedAgent: ${JSON.stringify(installedAgent)},
+    bundledAgent: ${JSON.stringify(bundledAgent)}
+))
+try! Data("agent-v2".utf8).write(to: URL(fileURLWithPath: ${JSON.stringify(bundledAgent)}))
+precondition(!LogoutSetup.installedFilesCurrent(
+    installedHelper: ${JSON.stringify(installedHelper)},
+    bundledHelper: ${JSON.stringify(bundledHelper)},
+    installedAgent: ${JSON.stringify(installedAgent)},
+    bundledAgent: ${JSON.stringify(bundledAgent)}
+))
+print("ok")
+`;
+        const out = runSwift(swiftSource);
+        assert.equal(out.trim(), 'ok');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
