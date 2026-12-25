@@ -1623,6 +1623,7 @@ final class ForeignInputShield {
     private var tapRunLoop: CFRunLoop?
     private var tapThread: Thread?
     private var cancelled = false
+    private var tapStartGeneration = 0
     private let currentUID = getuid()
     private var prompted = false
     private var translator = ForeignInputTranslator()
@@ -1735,6 +1736,14 @@ final class ForeignInputShield {
     @discardableResult
     func start(promptForAccessibility: Bool) -> Bool {
         if isActive { return true }
+        stateLock.lock()
+        // A previous failed attempt or stop() must not poison a retry. Give
+        // this attempt its own generation so an older worker can never install
+        // its tap after a newer start()/stop().
+        cancelled = false
+        tapStartGeneration += 1
+        let attemptGeneration = tapStartGeneration
+        stateLock.unlock()
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.keyUp.rawValue) |
@@ -1817,25 +1826,28 @@ final class ForeignInputShield {
                 return
             }
 
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
+            let runLoop = CFRunLoopGetCurrent()
+
+            // Install atomically only if this attempt is still current. A
+            // timeout or stop() racing tap creation invalidates `created`
+            // instead of leaving an unmanaged live tap behind.
             stateLock.lock()
-            let isCancelled = self.cancelled
+            let canInstall = !self.cancelled && self.tapStartGeneration == attemptGeneration
+            if canInstall {
+                self.tap = created
+                self.runLoopSource = source
+                self.tapRunLoop = runLoop
+            }
             stateLock.unlock()
-            if isCancelled {
+            if !canInstall {
                 CFMachPortInvalidate(created)
                 ready.signal()
                 return
             }
 
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
-            let runLoop = CFRunLoopGetCurrent()
             CFRunLoopAddSource(runLoop, source, .commonModes)
             CGEvent.tapEnable(tap: created, enable: true)
-
-            self.stateLock.lock()
-            self.tap = created
-            self.runLoopSource = source
-            self.tapRunLoop = runLoop
-            self.stateLock.unlock()
 
             ready.signal()
             CFRunLoopRun()
@@ -1854,7 +1866,9 @@ final class ForeignInputShield {
         let started = isActive
         if !started {
             stateLock.lock()
-            self.cancelled = true
+            if self.tapStartGeneration == attemptGeneration {
+                self.cancelled = true
+            }
             tapThread = nil
             stateLock.unlock()
             if promptForAccessibility && !prompted {
@@ -2178,6 +2192,7 @@ final class ForeignInputShield {
         setFocusedViewerUID(nil)
         stateLock.lock()
         cancelled = true
+        tapStartGeneration += 1
         let releases = translator.drainAllReleaseEvents()
         pendingByUID.removeAll()
         drainScheduled = false

@@ -179,3 +179,116 @@ for ev in cases { print(ev.jsonString() ?? "nil") }
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('Swift: ForeignInputShield start retries after failure/stop and rejects late taps after timeout', { skip: !hasSwift }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rmacdp-shield-start-'));
+    try {
+        function sliceFn(signature) {
+            const startIdx = main.indexOf(signature);
+            assert.ok(startIdx >= 0, `missing ${signature}`);
+            let i = main.indexOf('{', startIdx);
+            let depth = 0;
+            for (; i < main.length; i++) {
+                if (main[i] === '{') depth++;
+                else if (main[i] === '}') { depth--; if (depth === 0) return main.slice(startIdx, i + 1); }
+            }
+            throw new Error('unbalanced braces');
+        }
+        const startFn = sliceFn('    @discardableResult\n    func start(promptForAccessibility: Bool) -> Bool {');
+        const stopFn = sliceFn('    func stop() {');
+        const swift = `
+import Foundation
+import CoreGraphics
+import ApplicationServices
+
+// Test stub for CGEvent.tapCreate so start()'s real worker logic runs without Accessibility.
+enum TapMode { case fail, slow, normal }
+var tapMode: TapMode = .fail
+
+extension CGEvent {
+    static func tapCreate(
+        tap: CGEventTapLocation, place: CGEventTapPlacement, options: CGEventTapOptions,
+        eventsOfInterest: CGEventMask, callback: @escaping CGEventTapCallBack, userInfo: UnsafeMutableRawPointer?
+    ) -> CFMachPort? {
+        switch tapMode {
+        case .fail: return nil
+        case .slow: Thread.sleep(forTimeInterval: 0.5)
+        case .normal: break
+        }
+        // Create a real non-tap mach port so CFRunLoopSource/CFMachPortCreateRunLoopSource work.
+        var port: mach_port_t = 0
+        guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &port) == KERN_SUCCESS else { return nil }
+        return CFMachPortCreateWithPort(kCFAllocatorDefault, port, nil, nil, nil)
+    }
+}
+
+final class ForeignInputShield {
+    private static let startTimeout: TimeInterval = 0.2
+    let stateLock = NSLock()
+    private var tap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var tapRunLoop: CFRunLoop?
+    private var tapThread: Thread?
+    private let currentUID = getuid()
+    var cancelled = false
+    var tapStartGeneration = 0
+    private var prompted = false
+    var onStop: (() -> Void)?
+    var isActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return tap != nil
+    }
+    private struct Translator { mutating func drainAllReleaseEvents() -> [uid_t: [String]] { [:] } }
+    private var translator = Translator()
+    private var pendingByUID: [uid_t: [String]] = [:]
+    private var drainScheduled = false
+    private func setFocusedViewerUID(_ uid: uid_t?) {}
+    private func flushReleaseEvents(_ releases: [uid_t: [String]]) {}
+    private func reenableTap() {}
+    private func handleFocusedViewerShortcut(type: CGEventType, event: CGEvent) -> Bool { false }
+    private func enqueueForeignEvent(type: CGEventType, event: CGEvent, uid: uid_t) {}
+    static func shouldDrop(sourcePID: Int64, sourceUID: Int64, currentUID: uid_t) -> Bool { false }
+
+${startFn}
+
+${stopFn}
+}
+
+let shield = ForeignInputShield()
+
+// 1. First start fails (no Accessibility yet) -> cancelled=true. Retry after failure MUST succeed.
+tapMode = .fail
+precondition(!shield.start(promptForAccessibility: false), "expected first start to fail")
+precondition(shield.cancelled, "expected cancelled after failed start")
+tapMode = .normal
+precondition(shield.start(promptForAccessibility: false), "retry after failed start must succeed")
+precondition(shield.isActive, "tap should be active after retry")
+shield.stop()
+precondition(!shield.isActive, "stop() must clear tap")
+
+// 2. Timeout race: slow tap creation (0.5s) past the 0.2s timeout -> start returns false,
+//    and when the slow tap arrives it must NOT install (isActive stays false after 0.7s).
+tapMode = .slow
+precondition(!shield.start(promptForAccessibility: false), "slow tap creation must time out")
+Thread.sleep(forTimeInterval: 0.7)
+precondition(!shield.isActive, "timed-out worker must never leave a live tap installed")
+
+// 3. Next attempt after timeout succeeds (cancelled reset works after timeout too).
+tapMode = .normal
+precondition(shield.start(promptForAccessibility: false), "start after timeout must succeed")
+precondition(shield.isActive)
+print("SHIELD-START-OK")
+`;
+        const src = join(dir, 'shield.swift');
+        const bin = join(dir, 'shield');
+        writeFileSync(src, swift);
+        const c = spawnSync('/usr/bin/swiftc', [src, '-o', bin], { encoding: 'utf8' });
+        assert.equal(c.status, 0, c.stderr);
+        const r = spawnSync(bin, [], { encoding: 'utf8', timeout: 10000 });
+        assert.equal(r.status, 0, `status=${r.status} stderr=${r.stderr}`);
+        assert.equal(r.stdout.trim(), 'SHIELD-START-OK');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
