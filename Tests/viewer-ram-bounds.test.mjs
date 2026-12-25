@@ -320,3 +320,12 @@ test('relay FrameReader ignores empty non-final fragments so they cannot accumul
     assert.equal(failed, null);
     assert.equal(messages.length, 1, 'empty message still completes');
 });
+
+test('non-ARD _negotiateServerInit transitions to connected and returns true', () => {
+    const rfbSrc = readFileSync(join(root, 'Vendor/noVNC-ARD/noVNC/core/rfb.js'), 'utf8');
+    const fnStart = rfbSrc.indexOf('    _negotiateServerInit() {');
+    assert.ok(fnStart >= 0);
+    const fnEnd = rfbSrc.indexOf('    _sendEncodings() {', fnStart);
+    const body = rfbSrc.slice(fnStart, fnEnd);
+    assert.match(body, /this\._updateConnectionState\('connected'\);\s*\n\s*RFB\.messages\.fbUpdateRequest\(this\._sock, false, 0, 0, this\._fbWidth, this\._fbHeight\);[\s\S]*return true;/);
+});

@@ -139,6 +139,7 @@ if ! "$system_node"; then
     mkdir -p "$agent_stage/Sources"
     cp build-logout-agent.sh signing-identity.sh "$agent_stage/"
     ditto Sources/LogoutAgent "$agent_stage/Sources/LogoutAgent"
+    cp Sources/LogoutAgent.entitlements.plist "$agent_stage/Sources/LogoutAgent.entitlements.plist"
     bash "$agent_stage/build-logout-agent.sh"
     logout_agent_app="$agent_stage/RmacDP Logout Agent.app"
   fi

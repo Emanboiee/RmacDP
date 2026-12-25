@@ -2388,16 +2388,14 @@ export default class RFB extends EventTargetMixin {
 
         RFB.messages.pixelFormat(this._sock, this._fbDepth, true);
         this._sendEncodings();
-        // ARD ServerInit carries the initial screen dimensions; ask for a
-        // non-incremental full framebuffer update after connection state is
-        // connected, and log any memory-pressure blit drops encountered.
-        if (this._rfbConnectionState === 'connected') {
-            RFB.messages.fbUpdateRequest(this._sock, false, 0, 0,
-                                         this._fbWidth, this._fbHeight);
-        }
+        // Ask for a non-incremental full framebuffer update after connection
+        // state is connected, and log any memory-pressure blit drops.
+        this._updateConnectionState('connected');
+        RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
         if (this._display && this._display._droppedRenderQBlits > 0) {
             Log.Warn(`RFB: dropped ${this._display._droppedRenderQBlits} queued blit(s) under memory pressure`);
         }
+        return true;
     }
 
     _sendEncodings() {
