@@ -25,7 +25,7 @@ function extractAssignment(source, marker) {
 
 function overflowError() {
     return Object.assign(
-        new Error('Receive queue buffer exceeded 41943040 bytes'),
+        new Error('Receive queue buffer exceeded 6291456 bytes'),
         { ardReceiveOverflow: true });
 }
 
@@ -40,7 +40,10 @@ describe('receive queue overflow error', () => {
             '../Vendor/noVNC-ARD/noVNC/core/websock.js');
 
         const sock = new Websock();
-        sock._rQbufferSize = 12 * 1024 * 1024;
+        sock.init();
+        strictEqual(sock._rQbufferSize, 2 * 1024 * 1024,
+            'initial receive queue should be 2 MiB');
+        sock._rQbufferSize = 6 * 1024 * 1024;
         sock._rQlen = sock._rQbufferSize;
         sock._rQi = 0;
 
@@ -48,6 +51,47 @@ describe('receive queue overflow error', () => {
             ok(err instanceof ReceiveQueueOverflowError);
             strictEqual(err.ardReceiveOverflow, true);
             strictEqual(err.name, 'ReceiveQueueOverflowError');
+            return true;
+        });
+    });
+
+    it('compacts consumed bytes and grows by doubling instead of 8x', async () => {
+        globalThis.window = { console };
+        const { default: Websock, ReceiveQueueOverflowError } = await import(
+            '../Vendor/noVNC-ARD/noVNC/core/websock.js');
+
+        const sock = new Websock();
+        sock.init();
+        // 1 MiB consumed prefix followed by 1.5 MiB pending; 1.5 MiB fits
+        // in the 2 MiB buffer after compaction, so no resize is needed.
+        sock._rQi = 1024 * 1024;
+        sock._rQlen = sock._rQi + 1500 * 1024;
+        // copyWithin keeps the tail bytes at their current indices; the first
+        // pending byte is at _rQi and moves to index 0 on compaction.
+        const marker = sock._rQi;
+        sock._rQ[marker] = 90;
+        sock._expandCompactRQ(1);
+        strictEqual(sock._rQbufferSize, 2 * 1024 * 1024);
+        strictEqual(sock._rQi, 0);
+        strictEqual(sock._rQlen, 1500 * 1024);
+        strictEqual(sock._rQ[0], 90);
+
+        // Requiring more than 2 MiB grows to 2x (pending + minFit), not 8x.
+        sock._expandCompactRQ(1024 * 1024);
+        strictEqual(sock._rQbufferSize, 2 * (1500 * 1024 + 1024 * 1024));
+
+        // Preserve contents across the resize.
+        sock._rQ[0] = 42;
+        sock._expandCompactRQ(1024 * 1024);
+        strictEqual(sock._rQ[0], 42);
+
+        // Once at the 6 MiB cap, a message that cannot fit fails explicitly.
+        sock._rQbufferSize = 6 * 1024 * 1024;
+        sock._rQlen = 5 * 1024 * 1024;
+        sock._rQi = 0;
+        throws(() => sock._expandCompactRQ(2 * 1024 * 1024), (err) => {
+            ok(err instanceof ReceiveQueueOverflowError);
+            strictEqual(err.ardReceiveOverflow, true);
             return true;
         });
     });

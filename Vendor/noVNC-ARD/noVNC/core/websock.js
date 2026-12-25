@@ -17,7 +17,7 @@ import * as Log from './util/logging.js';
 // this has performance issues in some versions Chromium, and
 // doesn't gain a tremendous amount of performance increase in Firefox
 // at the moment.  It may be valuable to turn it on in the future.
-const MAX_RQ_GROW_SIZE = 12 * 1024 * 1024;  // 12 MiB
+const MAX_RQ_GROW_SIZE = 6 * 1024 * 1024;  // 6 MiB
 
 // The receive queue is full and cannot grow any further. The message that
 // could not be appended is lost, so the byte stream now has a gap and must
@@ -64,7 +64,7 @@ export default class Websock {
 
         this._rQi = 0;           // Receive queue index
         this._rQlen = 0;         // Next write position in the receive queue
-        this._rQbufferSize = 1024 * 1024 * 4; // Receive queue buffer size (4 MiB)
+        this._rQbufferSize = 1024 * 1024 * 2; // Receive queue buffer size (2 MiB)
         // called in init: this._rQ = new Uint8Array(this._rQbufferSize);
         this._rQ = null; // Receive queue
 
@@ -325,15 +325,15 @@ export default class Websock {
     // performance reasons we combine these two actions to avoid
     // unnecessary copying.
     _expandCompactRQ(minFit) {
-        // if we're using less than 1/8th of the buffer even with the incoming bytes, compact in place
-        // instead of resizing
-        const requiredBufferSize =  (this._rQlen - this._rQi + minFit) * 8;
+        // Compact in place when the incoming bytes fit after discarding the
+        // consumed prefix; otherwise grow by doubling, with a headroom margin
+        // for the next message.
+        const pending = this._rQlen - this._rQi;
+        const requiredBufferSize = pending + minFit;
         const resizeNeeded = this._rQbufferSize < requiredBufferSize;
 
         if (resizeNeeded) {
-            // Make sure we always *at least* double the buffer size, and have at least space for 8x
-            // the current amount of data
-            this._rQbufferSize = Math.max(this._rQbufferSize * 2, requiredBufferSize);
+            this._rQbufferSize = Math.max(this._rQbufferSize * 2, requiredBufferSize * 2);
         }
 
         // we don't want to grow unboundedly

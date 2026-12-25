@@ -676,7 +676,7 @@ if let prewarmed = RemoteLogoutAgent.makeLogoutScript() {
 agent.refreshReadiness(force: true)
 
 // Wake immediately (<5 ms) when rmacdp-logout writes a request file, instead
-// of waiting up to 500 ms for the fallback poll timer.
+// of waiting up to 2 s for the fallback poll timer.
 var requestDirWatcher: DispatchSourceFileSystemObject?
 let requestDirFD = open("/Library/Application Support/RmacDP", O_EVTONLY)
 if requestDirFD >= 0 {
@@ -695,13 +695,15 @@ if requestDirFD >= 0 {
     requestDirWatcher = source
 }
 
-// Reuse the existing poll. A virtual login may become a direct login later.
-let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+// Fallback poll for a virtual login that later becomes a direct login.
+// Logout requests wake immediately via requestDirWatcher; the rare
+// reclaimer/consent checks self-throttle, so a 2 s fallback is ample.
+let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
     agent.poll()
     liteReclaimer.tick(isOffConsole: LiteDesktopReclaimer.currentSessionIsOffConsole())
     consent.offerSetup(readiness: agent.lastReadiness ?? .unknown)
 }
-timer.tolerance = 0.1
+timer.tolerance = 0.2
 agent.poll()
 withExtendedLifetime(requestDirWatcher) {
     app.run()

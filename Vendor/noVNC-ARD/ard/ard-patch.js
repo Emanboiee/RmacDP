@@ -1588,10 +1588,10 @@ RFB.prototype.ardExportHibernateState = function () {
 
 // Receive-queue backpressure for embedded Standard ARD sessions: when the
 // server pushes high-bandwidth 3D frames faster than the paced JS decoder
-// drains them, pause AutoFBUpdate well before Websock's 12 MiB overflow
+// drains them, pause AutoFBUpdate well before Websock's 6 MiB overflow
 // limit and resume once the backlog drains.
-const ardBackpressureHighWater = 4 * 1024 * 1024;
-const ardBackpressureLowWater = 1 * 1024 * 1024;
+const ardBackpressureHighWater = 2 * 1024 * 1024;
+const ardBackpressureLowWater = 512 * 1024;
 
 RFB.prototype._ardCheckReceiveBackpressure = function () {
     if (!this._rfbAppleARD || !this._ardEmbeddedViewer || this._ardHp != null) {
