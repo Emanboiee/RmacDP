@@ -383,7 +383,7 @@ before(() => {
     harness = path.join(temporaryDirectory, 'dual-deadline-harness');
     fs.writeFileSync(sourcePath, harnessSource);
     const compiled = spawnSync(
-        SWIFTC, ['-D', 'RMACDP_EXPERIMENTAL', '-parse-as-library', sourcePath, '-o', harness],
+        SWIFTC, ['-parse-as-library', sourcePath, '-o', harness],
         { encoding: 'utf8' });
     assert.equal(compiled.status, 0, `swiftc failed:\n${compiled.stderr}`);
 });

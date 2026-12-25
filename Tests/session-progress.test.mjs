@@ -14,7 +14,7 @@ function between(s, a, b) {
 }
 
 test('real AppKit progress view lays out, yields to login dialogs and clears on pixels or failure', () => {
-    const overlay = between(viewer, 'final class SessionProgressView', '\n#endif');
+    const overlay = between(viewer, 'final class SessionProgressView', '\n/// One monotonic timestamp');
     const logic = between(viewer, 'private enum ConnectionPhase', '    /// Bumped whenever');
     const swift = `
 import AppKit
@@ -93,7 +93,7 @@ Harness().run()
     const dir = mkdtempSync(join(tmpdir(), 'rmacdp-session-'));
     try {
         writeFileSync(join(dir, 'main.swift'), swift);
-        execFileSync('swiftc', ['-D','RMACDP_EXPERIMENTAL','main.swift','-o','progress'], {cwd:dir});
+        execFileSync('swiftc', ['main.swift','-o','progress'], {cwd:dir});
         execFileSync(join(dir,'progress'), [], {timeout:15000});
     } finally { rmSync(dir,{recursive:true,force:true}); }
 });

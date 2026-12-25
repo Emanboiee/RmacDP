@@ -745,11 +745,3 @@ test('the username lock is injected with the target and console account', () => 
     const init = functionSlice(viewerSource, 'init(username: String, password: String? = nil, relay: Relay? = nil)');
     assert.match(init, /FixedResolutionLock\.script\(username: username,[\s\S]*?consoleUserName: NSUserName\(\)\)/);
 });
-
-test('both sources typecheck with the experimental flag', () => {
-    const result = spawnSync('/usr/bin/swiftc',
-                             ['-typecheck', '-D', 'RMACDP_EXPERIMENTAL',
-                              'Sources/DesktopViewer.swift', 'Sources/main.swift'],
-                             { cwd: root, encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-});

@@ -17,41 +17,11 @@ readonly stage_app="$stage_root/$app_name.app"
 readonly bundle_id="local.rmacdp.experimental"
 readonly executable_name="$app_name"
 
-readonly stable_executable_sha256="5ec44f8ff37e5200a12a1eb431dcd9bc6d66ec8e1e4913d93e886e658e04a424"
-readonly stable_resources_sha256="017d646caf3065f0ff30f6ab05e31346159dc5ed9174fb6a9af206647fee5b60"
-
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-resources_manifest_hash() {
-  local app="$1"
-  ( cd "$app/Contents/Resources" \
-      && find . -type f -print0 \
-      | LC_ALL=C sort -z \
-      | xargs -0 shasum -a 256 \
-      | shasum -a 256 ) \
-    | awk '{print $1}'
-}
-
-check_baseline() {
-  [[ -d "$stable_app" ]] || die "stable app not found: $stable_app"
-  local exe res
-  exe=$(shasum -a 256 "$stable_app/Contents/MacOS/RmacDP" | awk '{print $1}')
-  res=$(resources_manifest_hash "$stable_app")
-  printf 'stable executable sha256: %s\n' "$exe"
-  printf 'stable resources  sha256: %s\n' "$res"
-  [[ "$exe" == "$stable_executable_sha256" ]] \
-    || printf 'note: executable differs from the recorded baseline\n'
-  [[ "$res" == "$stable_resources_sha256" ]] \
-    || printf 'note: resources differ from the recorded baseline\n'
-}
-
-if [[ "${1:-}" == "--baseline" ]]; then
-  check_baseline
-  exit 0
-fi
 system_node=false
 if [[ "${1:-}" == --system-node ]]; then system_node=true; shift; fi
-[[ $# -eq 0 ]] || die "usage: $0 [--baseline | --system-node]"
+[[ $# -eq 0 ]] || die "usage: $0 [--system-node]"
 
 # Hard guard: the install target must never be the stable bundle.
 [[ "$app_path" != "$stable_app" ]] || die "refusing to build over the stable app"
@@ -96,9 +66,15 @@ if ! "$system_node"; then
 fi
 plutil -lint "$plist" >/dev/null
 
-# --- resources (all current vendor files) ----------
+# --- resources (runtime vendor files only) ----------
 cp Sources/Icons/RmacDP{Dark,Light}.icns "$stage_app/Contents/Resources/"
 ditto Vendor/noVNC-ARD "$stage_app/Contents/Resources/noVNC-ARD"
+# Keep LGPL source tarballs, vendor unit tests, and unused noVNC locales in git,
+# not inside the distributed app bundle (~16.7 MB saved).
+rm -rf \
+  "$stage_app/Contents/Resources/noVNC-ARD/ard/hp/vendor/libav/sources" \
+  "$stage_app/Contents/Resources/noVNC-ARD/ard/tests" \
+  "$stage_app/Contents/Resources/noVNC-ARD/noVNC/app/locale"
 cp Sources/remote-clicker.js "$stage_app/Contents/Resources/noVNC-ARD/remote-clicker.js"
 cp Sources/viewer-relay.mjs "$stage_app/Contents/Resources/viewer-relay.mjs"
 
@@ -148,7 +124,7 @@ mkdir -p "$stage_app/Contents/Helpers"
 ditto "$logout_agent_app" "$stage_app/Contents/Helpers/RmacDP Logout Agent.app"
 
 # --- compile -----------------------------------------------------------------
-"$swiftc" -target "$target" -O -D RMACDP_EXPERIMENTAL \
+"$swiftc" -target "$target" -O \
   Sources/DesktopViewer.swift Sources/main.swift \
   -o "$stage_app/Contents/MacOS/$executable_name"
 

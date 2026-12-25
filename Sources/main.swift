@@ -1,12 +1,10 @@
 import AppKit
 import Network
 import SystemConfiguration
-#if RMACDP_EXPERIMENTAL
 import CryptoKit
 import IOKit
 import LocalAuthentication
 import Security
-#endif
 
 // BEGIN display-guard-core
 /// What CoreGraphics reports about this Mac's built-in panel on one reading.
@@ -82,7 +80,6 @@ struct BuiltInDisplayGuard: Equatable {
 }
 // END display-guard-core
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN dual-guard-core
 /// What the dual-display guard asks for after one built-in panel reading.
 enum DualDisplayGuardAction: Equatable {
@@ -158,9 +155,7 @@ struct DualDisplayFailureGuard: Equatable {
     }
 }
 // END dual-guard-core
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN fixed-resolution-guard
 /// What can be proven about the GUI session on the physical display, and
 /// whether the account a fixed-size request targets is signed out. Every
@@ -649,7 +644,6 @@ struct FixedResolutionGuard: Equatable {
 }
 // END fixed-resolution-guard
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN logout-setup
 enum LogoutSetup {
     // Discover ordinary home folders only. Keep custom home locations usable by typing.
@@ -811,7 +805,6 @@ enum LiteDesktopSetup: Equatable {
     }
 }
 // END lite-desktop-setup
-#endif
 
 // BEGIN logout-guard-core
 /// What RmacDP may do about the account behind a closing viewer.
@@ -2229,7 +2222,6 @@ final class ForeignInputShield {
         }
     }
 }
-#endif
 
 final class Relay {
     private let queue = DispatchQueue(label: "rmacdp.relay")
@@ -2318,7 +2310,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return arguments[1]
     }()
     private let account = NSComboBox()
-#if RMACDP_EXPERIMENTAL
     private let passwordField: NSSecureTextField = {
         let field = NSSecureTextField()
         field.placeholderString = "Account password (auto-saved)"
@@ -2383,14 +2374,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return field
     }()
     private var updatingLiteDesktopFor: String?
-#endif
     private let connectionStatus = NSTextField(labelWithString: "Starting local relay…")
     private lazy var reconnect = NSButton(title: "Reconnect", target: self, action: #selector(reconnectViewer))
     private lazy var disconnect = NSButton(title: "Disconnect Viewers", target: self, action: #selector(disconnectViewer))
     private var activeConnections = 0
     private var openingViewer = false
     private var preparingViewer: DesktopViewer?
-#if RMACDP_EXPERIMENTAL
     private let sessionProgress = SessionProgressView()
     private var connectionTicket = UUID()
     private var connectingUID: uid_t?
@@ -2451,10 +2440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             self?.sessionProgress.hide()
         }
     }
-#endif
     private var lastAccount: String?
     private let connect = NSButton()
-#if RMACDP_EXPERIMENTAL
     private final class StatusBannerLabel: NSTextField {
         override var stringValue: String {
             didSet { applySeverityColor() }
@@ -2480,9 +2467,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private let status = StatusBannerLabel(wrappingLabelWithString: "Keep RmacDP open while viewing the second desktop.")
-#else
-    private let status = NSTextField(wrappingLabelWithString: "Keep RmacDP open while viewing the second desktop.")
-#endif
     private lazy var keepAwake = NSButton(checkboxWithTitle: "Prevent idle sleep while RmacDP is open",
                                           target: self, action: #selector(updateLaunchOptions))
     private lazy var minimizeLauncher = NSButton(checkboxWithTitle: "Minimize RmacDP after opening the viewer",
@@ -2496,10 +2480,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         checkboxWithTitle: "Prefer 16-bit color at all resolutions",
         target: self, action: #selector(updateLaunchOptions)
     )
-#if RMACDP_EXPERIMENTAL
     private let inputShield = ForeignInputShield()
     private var viewerKeyMonitor: Any?
-#endif
     private var sleepActivity: NSObjectProtocol?
     private var relay: Relay?
     private var port: NWEndpoint.Port?
@@ -2508,7 +2490,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var memoryPressureMonitor: DispatchSourceMemoryPressure?
     private var builtInDisplayGuard = BuiltInDisplayGuard()
 
-#if RMACDP_EXPERIMENTAL
     /// Resolution menu choices for one virtual display. DesktopViewer receives
     /// them as "WIDTHxHEIGHT@N", where N is the 1-based display number.
     private static let experimentalResolutionChoices = ["1280x720", "1366x768", "1600x900", "1920x1080"]
@@ -2704,7 +2685,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// Running helper requests, kept alive until they exit so their
     /// termination handlers are not lost.
     private var pendingLogoutRequests: [Process] = []
-#endif
 
     private var appearanceObservation: NSKeyValueObservation?
     private let launcherIcon = NSImageView()
@@ -2726,40 +2706,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         window.title = "RmacDP"
         window.isReleasedWhenClosed = false
         if !isOffConsole {
-#if RMACDP_EXPERIMENTAL
             window.setContentSize(NSSize(width: 540, height: 520))
-#else
-            window.setContentSize(NSSize(width: 520, height: 330))
-#endif
         }
 
-#if RMACDP_EXPERIMENTAL
         let title = NSTextField(labelWithString: "RmacDP")
         title.font = .systemFont(ofSize: 20, weight: .bold)
         setupHint.stringValue = "Checking this Mac…"
         let instructions = setupHint
         instructions.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         instructions.textColor = .secondaryLabelColor
-#else
-        let title = NSTextField(labelWithString: "Open a second desktop")
-        title.font = .systemFont(ofSize: 23, weight: .semibold)
-        let instructions = NSTextField(wrappingLabelWithString:
-            "Create a standard macOS account and allow it in System Settings → General → Sharing → Screen Sharing.")
-        instructions.textColor = .secondaryLabelColor
-#endif
 
-#if RMACDP_EXPERIMENTAL
         let label = NSTextField(labelWithString: "Account")
         label.alignment = .right
         label.widthAnchor.constraint(equalToConstant: 76).isActive = true
-#else
-        let label = NSTextField(labelWithString: "Account short name")
-#endif
-#if RMACDP_EXPERIMENTAL
         account.placeholderString = "Choose an account or type its short name"
-#else
-        account.placeholderString = "e.g. macro-user"
-#endif
         lastAccount = UserDefaults.standard.string(forKey: "account")
         updateRecentAccounts()
         account.stringValue = launchAccount ?? lastAccount ?? ""
@@ -2773,17 +2733,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         connect.target = self
         connect.action = #selector(connectViewer)
         connect.isEnabled = false
-#if RMACDP_EXPERIMENTAL
         connect.bezelColor = .systemBlue
         disconnect.bezelColor = .systemRed
-#endif
 
         status.textColor = .secondaryLabelColor
         reconnect.isEnabled = false
         connectionStatus.textColor = .secondaryLabelColor
         connectionStatus.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         disconnect.isEnabled = false
-#if RMACDP_EXPERIMENTAL
         let viewerSpacer = NSView()
         viewerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let viewerRow = NSStackView(views: [connectionStatus, viewerSpacer, disconnect])
@@ -2792,19 +2749,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let form = NSStackView(views: [label, account])
         form.spacing = 8
         form.alignment = .centerY
-#else
-        let viewerRow = NSStackView(views: [connectionStatus, disconnect])
-        viewerRow.spacing = 12
-        let form = NSStackView(views: [label, account, connect, reconnect])
-        form.spacing = 8
-#endif
         account.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let defaults = UserDefaults.standard
         keepAwake.state = defaults.bool(forKey: "keepAwake") ? .on : .off
         minimizeLauncher.state = defaults.bool(forKey: "minimizeLauncher") ? .on : .off
         logOutOnClose.state = logsOutOnClose ? .on : .off
-#if RMACDP_EXPERIMENTAL
         forwardShortcutsBox.state = (defaults.object(forKey: "forwardSystemShortcuts") as? Bool ?? true) ? .on : .off
         preferThousandsBox.state = defaults.bool(forKey: "preferThousands") ? .on : .off
         autoSyncClipboardBox.state = (defaults.object(forKey: "autoSyncClipboard") as? Bool ?? false) ? .on : .off
@@ -2827,12 +2777,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             self.inputShield.setFocusedViewerUID(uid)
             return self.inputShield.handleFocusedViewerShortcut(type: cg.type, event: cg) ? nil : event
         }
-#endif
         updateLaunchOptions()
 
         var launcherViews: [NSView] = [title, instructions, form, viewerRow, keepAwake, minimizeLauncher,
                                        logOutOnClose]
-#if RMACDP_EXPERIMENTAL
         let heroHeader = makeExperimentalHeroHeader(title: title, instructions: instructions)
         let setupSpacer = NSView()
         setupSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -2939,16 +2887,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         status.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
 
         launcherViews = [heroHeader, setupRow, tabContainer, connectStack, settingsStack, statusDivider]
-#endif
         let content = NSStackView(views: launcherViews)
         content.addArrangedSubview(status)
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 14
         content.translatesAutoresizingMaskIntoConstraints = false
-#if RMACDP_EXPERIMENTAL
         launcherContent = content
-#endif
         let view = NSView()
         view.addSubview(content)
         NSLayoutConstraint.activate([
@@ -2958,7 +2903,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             status.widthAnchor.constraint(equalTo: content.widthAnchor),
             content.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -16),
         ])
-#if RMACDP_EXPERIMENTAL
         heroHeader.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         setupRow.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         tabContainer.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
@@ -2976,18 +2920,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         viewerRow.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
         displayCard.widthAnchor.constraint(equalTo: connectStack.widthAnchor).isActive = true
         experimentalWarning.widthAnchor.constraint(lessThanOrEqualTo: displayCard.widthAnchor, constant: -24).isActive = true
-#else
-        form.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        instructions.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-#endif
         window.contentView = view
         window.isMovableByWindowBackground = true
         window.layoutIfNeeded()
-#if RMACDP_EXPERIMENTAL
         fitExperimentalWindowHeight()
         refreshSetupStatus()
         prewarmAccountCheckIfNeeded()
-#endif
         if let visible = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
             let size = window.frame.size
             let x = visible.midX - size.width / 2
@@ -3012,7 +2950,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return true
     }
 
-#if RMACDP_EXPERIMENTAL
     private func updateShieldBadge() {
         let active = inputShield.isActive
         shieldBadge.title = active ? "Shield On" : "Shield Required"
@@ -3115,9 +3052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         updateShieldBadge()
         refreshSetupStatus()
         updateConnectButton()
-#if RMACDP_EXPERIMENTAL
         prewarmAccountCheckIfNeeded()
-#endif
     }
 
     private func makeSetupPill(title: String, action: Selector) -> NSButton {
@@ -3939,10 +3874,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             window.setContentSize(NSSize(width: max(520, current.width), height: targetHeight))
         }
     }
-#endif
 
     func controlTextDidChange(_ notification: Notification) {
-#if RMACDP_EXPERIMENTAL
         if let field = notification.object as? NSTextField,
            field === passwordField || field === visiblePasswordField {
             let val = field.stringValue
@@ -3963,28 +3896,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             }
             return
         }
-#endif
         updateConnectButton()
-#if RMACDP_EXPERIMENTAL
         if let pending = pendingPasswordSave, username != pending.account {
             flushPendingPasswordSave()
         }
-#endif
-#if RMACDP_EXPERIMENTAL
         loadSavedPassword(for: username)
         refreshLogoutSetup()
-#endif
     }
 
     func comboBoxSelectionDidChange(_ notification: Notification) {
         DispatchQueue.main.async {
             self.updateConnectButton()
-#if RMACDP_EXPERIMENTAL
             self.flushPendingPasswordSave()
             self.loadSavedPassword(for: self.username)
             self.refreshLogoutSetup()
             self.prewarmAccountCheckIfNeeded(force: true)
-#endif
         }
     }
 
@@ -3993,7 +3919,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         UserDefaults.standard.set(enabled, forKey: "keepAwake")
         UserDefaults.standard.set(minimizeLauncher.state == .on, forKey: "minimizeLauncher")
         UserDefaults.standard.set(logOutOnClose.state == .on, forKey: "logOutOnClose")
-#if RMACDP_EXPERIMENTAL
         refreshLogoutSetup()
         UserDefaults.standard.set(preferThousandsBox.state == .on, forKey: "preferThousands")
         let forwardShortcuts = forwardShortcutsBox.state == .on
@@ -4012,7 +3937,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
         updateShieldBadge()
         updateConnectButton()
-#endif
         if enabled, sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: .idleSystemSleepDisabled, reason: "Keep the remote desktop available"
@@ -4023,7 +3947,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
     }
 
-#if RMACDP_EXPERIMENTAL
     /// What to hand DesktopViewer: [] lets it choose, otherwise one
     /// "WIDTHxHEIGHT@1" entry per virtual display. The @1 is the 1x scale the
     /// viewer accepts; display identity comes from the entry order.
@@ -4073,7 +3996,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         experimentalWarning.stringValue = dual ? Self.dualWarningText : Self.fixedWarningText
         fitExperimentalWindowHeight()
     }
-#endif
 
     private var isOffConsole: Bool {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
@@ -4090,31 +4012,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         recent = Array(recent.prefix(8))
         defaults.set(recent, forKey: "recentAccounts")
         account.removeAllItems()
-#if RMACDP_EXPERIMENTAL
         let homes = (try? FileManager.default.contentsOfDirectory(atPath: "/Users")) ?? []
         let choices = LogoutSetup.accountChoices(recent: recent, homes: homes, current: getuid()) { name in
             guard let entry = getpwnam(name)?.pointee, let directory = entry.pw_dir else { return nil }
             return (entry.pw_uid, String(cString: directory))
         }
         account.addItems(withObjectValues: choices)
-#else
-        account.addItems(withObjectValues: recent)
-#endif
     }
 
     private func updateConnectionStatus() {
         guard let port else { return }
-#if RMACDP_EXPERIMENTAL
         let viewerCount = max(desktopViewers.count, activeConnections)
         let label = viewerCount == 1 ? "1 viewer" : "\(viewerCount) viewers"
         connectionStatus.stringValue = "Relay \(port.rawValue)  ·  \(label)"
         disconnect.title = desktopViewers.count > 1 ? "Disconnect All" : "Disconnect"
         disconnect.isEnabled = activeConnections > 0 || !desktopViewers.isEmpty
-#else
-        let tunnels = activeConnections == 1 ? "1 open tunnel" : "\(activeConnections) open tunnels"
-        connectionStatus.stringValue = "127.0.0.1:\(port.rawValue)  ·  \(tunnels)"
-        disconnect.isEnabled = activeConnections > 0 || !desktopViewers.isEmpty
-#endif
     }
 
     private var username: String {
@@ -4128,7 +4040,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let busy = probe != nil || openingViewer
         let pickersEnabled = !busy && desktopViewers.isEmpty
         connect.title = differentAccount && name.count <= 18 ? "Connect to \(name)" : "Connect"
-#if RMACDP_EXPERIMENTAL
         let shieldReady = inputShield.isActive
         connect.isEnabled = ready && differentAccount && shieldReady
         reconnect.isEnabled = ready && lastAccount != nil && shieldReady
@@ -4142,10 +4053,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         experimentalSecondPicker.isEnabled = pickersEnabled
         setupAction.isEnabled = pickersEnabled && logoutAttempts.isEmpty && installingLogoutFor == nil
         relaunchPill.isEnabled = pickersEnabled && logoutCompletionTimers.isEmpty
-#else
-        connect.isEnabled = ready && differentAccount
-        reconnect.isEnabled = ready && lastAccount != nil
-#endif
         // The color mode is negotiated when a viewer loads, so a live viewer
         // keeps the mode it was created with. Lock the checkbox while one is
         // open or connecting so its state always matches what is running.
@@ -4213,7 +4120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         consoleDisplayMonitor = nil
         builtInDisplayGuard = BuiltInDisplayGuard()
         openingViewer = false
-#if RMACDP_EXPERIMENTAL
         connectionTicket = UUID()
         if connectingUID != nil { endConnecting() }
         let closing = Array(desktopViewers.keys)
@@ -4270,18 +4176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         dualDisplayFailureGuard.reset()
         updateConnectButton()
         updateConnectionStatus()
-#else
-        for viewer in desktopViewers.values { viewer.stop() }
-        let closing = Array(desktopViewers.keys)
-        desktopViewers.removeAll()
-        relay?.disconnectViewers()
-        updateConnectButton()
-        updateConnectionStatus()
-        status.stringValue = "Viewers disconnected. Use Reconnect to open the last account."
-        if logsOutOnClose, let userID = closing.first {
-            logOutAccount(userID, username: lastAccount ?? "the account")
-        }
-#endif
     }
 
     /// Emergency path for the menu bar. The regular disconnect is idempotent, so
@@ -4291,21 +4185,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     }
 
     private func stopViewer(for userID: uid_t) {
-#if RMACDP_EXPERIMENTAL
         // A logout watch belongs to the account, not this viewer: it keeps
         // running after the viewer closes and is cancelled only by a reopen,
         // a safety disconnect, or its own bounded completion.
         inputShield.reset(uid: userID)
-#endif
         desktopViewers.removeValue(forKey: userID)?.stop()
-#if RMACDP_EXPERIMENTAL
         viewerDisplayConfigurations.removeValue(forKey: userID)
         // Only the last dual viewer ending clears the streak; a remaining
         // single viewer keeps the base guard, not this one.
         if !hasDualViewer {
             dualDisplayFailureGuard.reset()
         }
-#endif
         if desktopViewers.isEmpty {
             consoleDisplayMonitor?.cancel()
             consoleDisplayMonitor = nil
@@ -4323,36 +4213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         UserDefaults.standard.object(forKey: "logOutOnClose") as? Bool ?? true
     }
 
-#if !RMACDP_EXPERIMENTAL
-    /// Ends another account's graphical session.
-    ///
-    /// macOS only lets root boot a user's GUI domain out, so this relies on the
-    /// one-time rule in /etc/sudoers.d/rmacdp. `sudo -n` never prompts: without
-    /// that rule the logout fails quietly and the viewer still closes.
-    private func logOutAccount(_ userID: uid_t, username: String) {
-        guard userID != getuid() else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = ["-n", "/bin/launchctl", "bootout", "gui/\(userID)"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] process in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.status.stringValue = process.terminationStatus == 0
-                    ? "Closed \(username)'s desktop and logged the account out."
-                    : "Closed \(username)'s desktop. The account stayed signed in: the logout rule is missing."
-            }
-        }
-        do {
-            try process.run()
-        } catch {
-            status.stringValue = "Closed \(username)'s desktop. Could not log the account out: \(error.localizedDescription)"
-        }
-    }
-#endif
 
-#if RMACDP_EXPERIMENTAL
     /// Caches a verified LogoutComplete log snapshot for a stale /dev/console
     /// state so the second pre-load guard check and subsequent connects skip
     /// redundant 6-hour `log show` CLI scans. Invalidated immediately whenever
@@ -4986,10 +4847,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         terminationTimer = nil
         NSApp.reply(toApplicationShouldTerminate: true)
     }
-#endif
 
     func applicationWillTerminate(_ notification: Notification) {
-#if RMACDP_EXPERIMENTAL
         preparingViewer?.stop()
         preparingViewer = nil
         terminationTimer?.invalidate()
@@ -4998,7 +4857,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         logoutCompletionTimers.removeAll()
         flushPendingPasswordSave()
         logoutAttempts.removeAll()
-#endif
         for viewer in desktopViewers.values { viewer.stop() }
         desktopViewers.removeAll()
     }
@@ -5022,7 +4880,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return builtIns.contains { CGDisplayIsActive($0) != 0 } ? .active : .inactive
     }
 
-#if RMACDP_EXPERIMENTAL
     /// True while any open viewer was started with two virtual displays.
     private var hasDualViewer: Bool {
         viewerDisplayConfigurations.values.contains { $0.count == 2 }
@@ -5052,7 +4909,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             break
         }
     }
-#endif
 
     /// Disconnects viewers if macOS deactivates a built-in display, which can
     /// strand the physical panel behind a remote session. Every built-in
@@ -5073,7 +4929,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         guard consoleDisplayMonitor == nil else { return }
         let initial = currentBuiltInDisplayState()
         let offConsole = isOffConsole
-#if RMACDP_EXPERIMENTAL
         if hasDualViewer {
             if offConsole {
                 warnDualProtectionUnavailable("RmacDP is not the console session")
@@ -5081,18 +4936,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 warnDualProtectionUnavailable("no built-in display is online")
             }
         }
-#endif
         guard BuiltInDisplayGuard.shouldMonitor(initial: initial, isOffConsole: offConsole) else {
             return
         }
         builtInDisplayGuard = BuiltInDisplayGuard()
         _ = builtInDisplayGuard.observe(initial, isOffConsole: false)
-#if RMACDP_EXPERIMENTAL
         if hasDualViewer {
             handleDualDisplayGuard(dualDisplayFailureGuard.observe(
                 initial, isOffConsole: false, hasDualViewer: true))
         }
-#endif
         // Sample off the main thread: CGGetOnlineDisplayList and
         // CGSessionCopyCurrentDictionary are WindowServer IPC and must not
         // add main-thread jitter to input-tap draining. The guard only needs
@@ -5111,13 +4963,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let action = self.builtInDisplayGuard.observe(state, isOffConsole: offConsole)
-#if RMACDP_EXPERIMENTAL
                 let dualAction = self.dualDisplayFailureGuard.observe(
                     state, isOffConsole: offConsole, hasDualViewer: self.hasDualViewer)
                 let shouldDisconnect = action == .disconnect || dualAction != .none
-#else
-                let shouldDisconnect = action == .disconnect
-#endif
                 guard shouldDisconnect else { return }
                 if action == .disconnect {
                     // A safety disconnect keeps every account signed in.
@@ -5126,9 +4974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                     self.window.makeKeyAndOrderFront(nil)
                     self.status.stringValue = "Disconnected because macOS deactivated your built-in display."
                 }
-#if RMACDP_EXPERIMENTAL
                 self.handleDualDisplayGuard(dualAction)
-#endif
             }
         }
         consoleDisplayMonitor = source
@@ -5184,7 +5030,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return (session["kCGSSessionOnConsoleKey"] as? Bool) ?? false
     }
 
-#if RMACDP_EXPERIMENTAL
     /// Upper bound on diagnostic command output (1 MiB). These are read-only
     /// evidence commands; an unbounded `launchctl print` or `log show` can
     /// otherwise allocate multi-megabyte Swift strings on every poll.
@@ -5381,11 +5226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return message
         }
     }
-#endif
 
     private func openViewer(username: String) {
         guard let port, probe == nil, !openingViewer else { return }
-#if RMACDP_EXPERIMENTAL
         // The Connect button is disabled without the shield, but the tap can
         // stop after that button was last refreshed. Never connect without it:
         // foreign macro input would reach the local desktop.
@@ -5397,7 +5240,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
         status.toolTip = nil
         let timing = SignInTiming()
-#endif
         guard let user = getpwnam(username), user.pointee.pw_uid != getuid() else {
             status.stringValue = "Enter the short name of a different macOS account."
             return
@@ -5408,19 +5250,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             return
         }
         if let viewer = desktopViewers[userID] {
-#if RMACDP_EXPERIMENTAL
             // A different display configuration needs a fresh viewer: never
             // silently hand back one that was started with other settings.
             guard viewerDisplayConfigurations[userID] == experimentalViewerResolutions else {
                 status.stringValue = "A viewer is already open with different display settings. Disconnect it before applying the new settings."
                 return
             }
-#endif
             viewer.activate()
             return
         }
 
-#if RMACDP_EXPERIMENTAL
         guard logoutAttempts[userID] == nil else {
             hiddenSignOut = false
             refreshSignOut()
@@ -5467,9 +5306,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             }
             startProbe()
         }
-#else
-        startProbe()
-#endif
 
         func startProbe() {
             let connection = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
@@ -5510,21 +5346,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         probe = nil
         connection.cancel()
         updateConnectButton()
-#if RMACDP_EXPERIMENTAL
         // Use the configuration that was guarded when the probe started, not
         // whatever the pickers say now.
         let displayConfiguration = pendingDisplayConfiguration
         pendingDisplayConfiguration = []
         preparingViewer?.timing?.mark(.probe)
-#endif
         guard available else {
-#if RMACDP_EXPERIMENTAL
             endConnecting()
-#endif
             status.stringValue = "Screen Sharing did not answer. Check that it’s enabled in System Settings."
             return
         }
-#if RMACDP_EXPERIMENTAL
         // Recheck before releasing the relay. The viewer also checks at page load.
         // The probe can take seconds, so the console owner or the target's login may have
         // changed. A refusal opens nothing and never logs anyone out.
@@ -5542,15 +5373,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             preparingViewer?.timing?.mark(.recheck)
             startViewer()
         }
-#else
-        startViewer()
-#endif
 
         func startViewer() {
             openingViewer = true
             updateConnectButton()
             status.stringValue = "Opening the embedded viewer…"
-#if RMACDP_EXPERIMENTAL
             guard let viewer = preparingViewer else {
                 endConnecting()
                 status.stringValue = "Viewer preparation was interrupted. Try connecting again."
@@ -5567,17 +5394,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             viewer.preferThousands = preferThousandsBox.state == .on
             viewer.autoSyncClipboard = autoSyncClipboardBox.state == .on
             viewer.idleHibernateMinutes = idleHibernateBox.state == .on ? IdleHibernationPolicy.defaultIdleMinutes : 0
-#else
-            let viewer = DesktopViewer(username: username)
-#endif
             viewer.targetAccount = username
-#if RMACDP_EXPERIMENTAL
             viewer.onFocusChanged = { [weak self] focused in
                 self?.inputShield.setFocusedViewerUID(focused ? userID : nil)
             }
-#endif
             desktopViewers[userID] = viewer
-#if RMACDP_EXPERIMENTAL
             viewerDisplayConfigurations[userID] = displayConfiguration
             viewer.experimentalResolutions = displayConfiguration
             viewer.fixedResolutionProblem = { [weak self] in
@@ -5590,16 +5411,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 if let timing { self.status.toolTip = "Milliseconds from Connect\n" + timing.summary }
                 viewer.onFirstPicture = nil
             }
-#endif
             monitorBuiltInDisplay()
-#if RMACDP_EXPERIMENTAL
             // The viewer asks main before it closes; main decides whether to log
             // the account out and stops the viewer when that attempt is over.
             viewer.onRequestClose = { [weak self, weak viewer] in
                 guard let self, let viewer else { return }
                 self.closeViewer(viewer, userID: userID, username: username)
             }
-#endif
             viewer.onClose = { [weak self, weak viewer] in
                 // Cleanup only. A close that should log out went through
                 // onRequestClose first, so this must never send a second request.
@@ -5618,10 +5436,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             do {
                 try viewer.start(relayPort: port.rawValue) { [weak self] result in
                     guard let self else { return }
-#if RMACDP_EXPERIMENTAL
                     guard ticket == self.connectionTicket else { return }
                     self.endConnecting()
-#endif
                     self.openingViewer = false
                     switch result {
                     case .success:
@@ -5641,9 +5457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 }
             } catch {
                 openingViewer = false
-#if RMACDP_EXPERIMENTAL
                 endConnecting()
-#endif
                 stopViewer(for: userID)
                 updateConnectButton()
                 status.stringValue = error.localizedDescription
@@ -5668,15 +5482,11 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     app.setActivationPolicy(.regular)
     let menu = NSMenu()
     let appItem = NSMenuItem()
-#if RMACDP_EXPERIMENTAL
     let appMenu = NSMenu(title: "RmacDP")
     appMenu.addItem(withTitle: "About RmacDP",
                     action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                     keyEquivalent: "")
     appMenu.addItem(.separator())
-#else
-    let appMenu = NSMenu()
-#endif
     let disconnectAll = appMenu.addItem(withTitle: "Disconnect All Viewers",
                                         action: #selector(AppDelegate.disconnectAllViewers),
                                         keyEquivalent: "d")
@@ -5694,7 +5504,6 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
     editItem.submenu = editMenu
     menu.addItem(editItem)
-#if RMACDP_EXPERIMENTAL
     let windowItem = NSMenuItem()
     let windowMenu = NSMenu(title: "Window")
     windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -5709,7 +5518,6 @@ if CommandLine.arguments.dropFirst().first == "--resolution-agent" {
     windowItem.submenu = windowMenu
     menu.addItem(windowItem)
     app.windowsMenu = windowMenu
-#endif
     app.mainMenu = menu
     app.run()
 }

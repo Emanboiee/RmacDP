@@ -15,6 +15,9 @@ ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 
 status=0
+jobs=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/rmacdp-check-offline.XXXXXX")"
+trap 'rm -rf "$tmp_dir"' EXIT
 
 section() { printf '\n== %s ==\n' "$1"; }
 fail() { printf 'FAIL: %s\n' "$1"; status=1; }
@@ -23,32 +26,35 @@ printf 'RmacDP offline verification\n'
 printf 'swiftc: %s\n' "$(/usr/bin/swiftc --version 2>/dev/null | head -1)"
 printf 'node:   %s\n' "$(node --version 2>/dev/null)"
 
-# 1. Swift typecheck (parses and type-checks; does not build or link).
-section 'Swift typecheck'
-if /usr/bin/swiftc -typecheck Sources/DesktopViewer.swift Sources/main.swift; then
-    echo 'OK: Sources/*.swift typecheck'
-else
-    fail 'Swift typecheck'
-fi
+# Run independent pre-flight phases concurrently, then report in deterministic order.
 
-section 'Experimental launcher and independent logout agent'
-/usr/bin/swiftc -typecheck -D RMACDP_EXPERIMENTAL Sources/DesktopViewer.swift Sources/main.swift || fail 'Experimental Swift typecheck'
-/usr/bin/swiftc -typecheck Sources/LogoutAgent/main.swift || fail 'Logout agent Swift typecheck'
-for script in build-app.sh bundle-node.sh build-experimental.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh optimize-second-account.sh Sources/rmacdp-logout; do
-    /bin/bash -n "$script" || fail "$script syntax"
-done
+# 1a. App Swift typecheck
+(
+    if /usr/bin/swiftc -typecheck Sources/DesktopViewer.swift Sources/main.swift; then
+        echo 'OK: Sources/*.swift typecheck'
+    else
+        exit 1
+    fi
+) >"$tmp_dir/swift-app.log" 2>&1 &
+pid_swift_app=$!
 
-# 2. Display-guard state transitions. The script extracts the pure guard core
-#    from Sources/main.swift, compiles it with Tests/display-guard-transitions.swift
-#    and runs the result. No display APIs or app launches are involved.
-section 'Display guard'
-if ! bash Tests/display-guard-tests.sh; then
-    fail 'display-guard-tests.sh'
-fi
+# 1b. LogoutAgent Swift typecheck + shell syntax
+(
+    rc=0
+    /usr/bin/swiftc -typecheck Sources/LogoutAgent/main.swift || rc=1
+    for script in build-app.sh bundle-node.sh build-logout-agent.sh signing-identity.sh install-logout-helper.sh optimize-second-account.sh Sources/rmacdp-logout; do
+        /bin/bash -n "$script" || { printf 'syntax error: %s\n' "$script"; rc=1; }
+    done
+    [ "$rc" -eq 0 ] && echo 'OK: LogoutAgent typecheck and shell script syntax'
+    exit "$rc"
+) >"$tmp_dir/swift-agent.log" 2>&1 &
+pid_swift_agent=$!
 
-# 3. JavaScript syntax. Vendored .js files are ESM because
-#    Vendor/noVNC-ARD/package.json sets "type": "module".
-section 'JavaScript syntax'
+# 2. Display-guard state transitions
+bash Tests/display-guard-tests.sh >"$tmp_dir/display-guard.log" 2>&1 &
+pid_display_guard=$!
+
+# 3. JavaScript syntax (parallel node --check + inline HTML module check)
 js_files=(
     Sources/*.js
     Sources/*.mjs
@@ -56,34 +62,73 @@ js_files=(
     Vendor/noVNC-ARD/noVNC/**/*.js
     Vendor/noVNC-ARD/relay/*.mjs
 )
-js_bad=0
-for file in "${js_files[@]}"; do
-    if ! node --check "$file"; then
-        printf 'syntax error: %s\n' "$file"
-        js_bad=$((js_bad + 1))
+(
+    rc=0
+    if ! printf '%s\0' "${js_files[@]}" \
+        | xargs -0 -P "$jobs" -n 1 node --check; then
+        rc=1
+    else
+        echo "OK: ${#js_files[@]} JavaScript files parse"
     fi
-done
-if [ "$js_bad" -eq 0 ]; then
-    echo "OK: ${#js_files[@]} JavaScript files parse"
-else
-    fail "$js_bad JavaScript file(s) failed syntax check"
-fi
+    if ! node Tests/embedded-syntax.mjs Vendor/noVNC-ARD/ard.html; then
+        echo 'FAIL: inline JavaScript in ard.html'
+        rc=1
+    fi
+    exit "$rc"
+) >"$tmp_dir/js-syntax.log" 2>&1 &
+pid_js_syntax=$!
 
-# ard.html carries its ARD bootstrap as an inline module, which a file-level
-# node --check never sees. embedded-syntax.mjs extracts and parses each block.
-if ! node Tests/embedded-syntax.mjs Vendor/noVNC-ARD/ard.html; then
-    fail 'inline JavaScript in ard.html'
-fi
-
-# 4. Vendored noVNC-ARD tests (version, wire format, decoders, High Performance).
-section 'Vendor tests'
+# 4. Vendored noVNC-ARD tests
 vendor_tests=(Vendor/noVNC-ARD/ard/tests/test.*.js)
-if [ "${#vendor_tests[@]}" -gt 0 ]; then
-    if ! node --test "${vendor_tests[@]}"; then
-        fail 'Vendor tests'
+(
+    if [ "${#vendor_tests[@]}" -gt 0 ]; then
+        node --test "${vendor_tests[@]}"
+    else
+        echo 'no vendor tests found'
+        exit 1
     fi
+) >"$tmp_dir/vendor-tests.log" 2>&1 &
+pid_vendor_tests=$!
+
+# Collect parallel pre-flight results in section order.
+section 'Swift typecheck'
+if ! wait "$pid_swift_app"; then
+    cat "$tmp_dir/swift-app.log"
+    fail 'Swift typecheck'
 else
-    fail 'no vendor tests found'
+    cat "$tmp_dir/swift-app.log"
+fi
+
+section 'Logout agent and shell scripts'
+if ! wait "$pid_swift_agent"; then
+    cat "$tmp_dir/swift-agent.log"
+    fail 'Logout agent / shell syntax'
+else
+    cat "$tmp_dir/swift-agent.log"
+fi
+
+section 'Display guard'
+if ! wait "$pid_display_guard"; then
+    cat "$tmp_dir/display-guard.log"
+    fail 'display-guard-tests.sh'
+else
+    cat "$tmp_dir/display-guard.log"
+fi
+
+section 'JavaScript syntax'
+if ! wait "$pid_js_syntax"; then
+    cat "$tmp_dir/js-syntax.log"
+    fail 'JavaScript syntax'
+else
+    cat "$tmp_dir/js-syntax.log"
+fi
+
+section 'Vendor tests'
+if ! wait "$pid_vendor_tests"; then
+    cat "$tmp_dir/vendor-tests.log"
+    fail 'Vendor tests'
+else
+    cat "$tmp_dir/vendor-tests.log"
 fi
 
 # 5. RmacDP's own tests, when present. Every Tests/*.mjs is a test unless it is

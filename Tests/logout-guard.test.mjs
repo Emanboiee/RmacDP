@@ -298,11 +298,3 @@ test('the native request surfaces Automation denial and uncertainty', () => {
     assert.match(native, /LogoutCoordinator\.nativeMessage/);
     assert.match(native, /process\.terminate\(\)/);
 });
-
-test('the Experimental source still typechecks', () => {
-    const checked = spawnSync('/usr/bin/swiftc', [
-        '-typecheck', '-D', 'RMACDP_EXPERIMENTAL',
-        'Sources/DesktopViewer.swift', 'Sources/main.swift',
-    ], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' });
-    assert.equal(checked.status, 0, checked.stderr);
-});

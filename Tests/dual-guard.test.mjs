@@ -1,7 +1,7 @@
 // Offline transition tests for the experimental dual-display failure guard.
 //
-// The pure guard lives in Sources/main.swift inside #if RMACDP_EXPERIMENTAL,
-// marked with BEGIN/END dual-guard-core. This test extracts that block,
+// The pure guard lives in Sources/main.swift, marked with BEGIN/END
+// dual-guard-core. This test extracts that block,
 // compiles it with a generated Swift harness, and runs the result. No app is
 // launched, no display API is touched, and no system setting is changed.
 
@@ -45,13 +45,10 @@ function stateSource() {
     return markedBlock(STATE_BEGIN, STATE_END);
 }
 
-test('dual guard core is experimental-only', () => {
+test('dual guard core is present', () => {
     const source = mainSource();
     const start = source.indexOf(BEGIN);
     assert.ok(start >= 0, 'missing dual-guard core in Sources/main.swift');
-    assert.ok(source.lastIndexOf('#if RMACDP_EXPERIMENTAL', start)
-        > source.lastIndexOf('#endif', start),
-    'dual guard core must stay inside #if RMACDP_EXPERIMENTAL');
     assert.match(coreSource(), /struct DualDisplayFailureGuard/);
 });
 
