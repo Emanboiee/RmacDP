@@ -234,7 +234,7 @@ test('safety disconnect cancels pending logout attempts whose viewer already clo
               'pending attempts must be cancelled before closing viewers');
 
     const begin = swiftFunction(source, 'private func beginLogout(');
-    const delayedStart = begin.indexOf('DispatchQueue.main.asyncAfter(deadline: .now() + 1.5)');
+    const delayedStart = begin.indexOf('DispatchQueue.main.asyncAfter(deadline: .now() + 4.0)');
     const delayedEnd = begin.indexOf('viewer.requestLogoutShortcut', delayedStart);
     assert.ok(delayedStart !== -1 && delayedEnd > delayedStart, 'missing delayed helper logout');
     const delayed = begin.slice(delayedStart, delayedEnd);

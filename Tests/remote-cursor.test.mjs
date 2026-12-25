@@ -158,14 +158,18 @@ test('createRemoteCursorOverlay tracks position, hover, View Only, pause, and cl
     assert.equal(overlay.element.style.visibility, 'visible');
     assert.match(overlay.element.style.transform, /^translate3d\(/);
 
-    // Local mouse move while controlling hides overlay so no double cursor appears.
-    listeners.get('mousemove')();
+    // Local mouse move while controlling seeds remote position (without showing
+    // a double cursor), so entering View Only immediately reveals the cursor at
+    // the exact spot the user left it even without a server CursorPos echo.
+    listeners.get('mousemove')({ clientX: 580, clientY: 320 });
     assert.equal(overlay.element.style.visibility, 'hidden');
 
-    // Switching to View Only while hovered brings remote cursor back immediately.
+    // Switching to View Only while hovered brings remote cursor back immediately
+    // at the seeded coordinates.
     rfb.viewOnly = true;
     overlay.refresh();
     assert.equal(overlay.element.style.visibility, 'visible');
+    assert.match(overlay.element.style.transform, /^translate3d\(577\.40px, 318\.05px, 0\)$/);
 
     // Pausing video for hibernation hides overlay.
     rfb._ardManualVideoPaused = true;

@@ -3072,12 +3072,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         passwordField.delegate = self
         visiblePasswordField.delegate = self
         let passwordContainer = NSView()
-        passwordContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        passwordContainer.setContentHuggingPriority(.init(1), for: .horizontal)
         passwordField.translatesAutoresizingMaskIntoConstraints = false
         visiblePasswordField.translatesAutoresizingMaskIntoConstraints = false
         passwordContainer.addSubview(passwordField)
         passwordContainer.addSubview(visiblePasswordField)
         NSLayoutConstraint.activate([
+            passwordContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
             passwordField.topAnchor.constraint(equalTo: passwordContainer.topAnchor),
             passwordField.bottomAnchor.constraint(equalTo: passwordContainer.bottomAnchor),
             passwordField.leadingAnchor.constraint(equalTo: passwordContainer.leadingAnchor),
@@ -3586,7 +3587,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let installLogout: Bool
     }
 
-    private func makeQuickSetupAccessory(_ selection: QuickSetupSelection) -> NSView {
+    private func makeQuickSetupAccessory(_ selection: QuickSetupSelection, alert: NSAlert) -> NSView {
+        let targetSummary = NSTextField(labelWithString: selection.target.isEmpty
+            ? "Account: (create a new Standard account below)"
+            : "Target account: \(selection.target)")
+        targetSummary.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        targetSummary.textColor = .secondaryLabelColor
+        targetSummary.isHidden = selection.createUser
+
         let createBox = NSButton(checkboxWithTitle: "Create new Standard account", target: nil, action: nil)
         createBox.state = selection.createUser ? .on : .off
         let shortName = NSTextField()
@@ -3601,6 +3609,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         password.placeholderString = "Account password"
         password.stringValue = selection.password
         password.setAccessibilityLabel("New account password")
+        for field in [shortName, fullName, password] {
+            field.translatesAutoresizingMaskIntoConstraints = false
+            field.widthAnchor.constraint(equalToConstant: 360).isActive = true
+        }
         let accountFields = NSStackView(views: [shortName, fullName, password])
         accountFields.orientation = .vertical
         accountFields.alignment = .leading
@@ -3617,22 +3629,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             checkboxWithTitle: "Install Automatic Logout Helper", target: nil, action: nil)
         logoutBox.state = selection.installLogout ? .on : .off
 
-        let stack = NSStackView(views: [createBox, accountFields, sharingBox, liteBox, logoutBox])
+        let stack = NSStackView(views: [targetSummary, createBox, accountFields, sharingBox, liteBox, logoutBox])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.detachesHiddenViews = true
 
-        // Keep the checkbox states synchronized as the user toggles them,
-        // without needing an outlet to the alert's accessory view.
+        // Keep the checkbox states and compact accessory height synchronized as
+        // the user toggles "Create new Standard account".
         let state = QuickSetupState()
-        state.refresh = { [weak state] in
+        state.refresh = { [weak state, weak alert] in
             guard let state else { return }
-            accountFields.isHidden = createBox.state == .off
+            let creating = createBox.state == .on
+            accountFields.isHidden = !creating
+            targetSummary.isHidden = creating
+            let height: CGFloat = creating ? 204 : 118
+            stack.frame = NSRect(x: 0, y: 0, width: 380, height: height)
+            alert?.layout()
             state.target = shortName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             state.fullName = fullName.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             state.password = password.stringValue
-            state.createUser = createBox.state == .on
+            state.createUser = creating
             state.sharing = sharingBox.state == .on
             state.lite = liteBox.state == .on
             state.logout = logoutBox.state == .on
@@ -3687,8 +3704,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         alert.informativeText = "Create or configure a second macOS account and its permissions with one administrator prompt."
         alert.addButton(withTitle: "Run Quick Setup")
         alert.addButton(withTitle: "Cancel")
-        let accessory = makeQuickSetupAccessory(selection)
-        accessory.frame = NSRect(x: 0, y: 0, width: 380, height: 190)
+        let accessory = makeQuickSetupAccessory(selection, alert: alert)
         alert.accessoryView = accessory
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         guard let state = objc_getAssociatedObject(accessory, Self.quickSetupStateKey) as? QuickSetupState else {
@@ -5111,13 +5127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                 let helperReady = FileManager.default.isExecutableFile(atPath: "/usr/local/libexec/rmacdp-logout")
                     && FileManager.default.fileExists(atPath: "/Library/Application Support/RmacDP/installed-\(userID)")
                 if helperReady {
-                    // Close the viewer first and let screensharingd finish
-                    // tearing down its virtual-display Space before triggering
-                    // session logout, avoiding a macOS SkyLight WindowServer
+                    // Close the viewer first and let screensharingd + SkyLight
+                    // finish tearing down the virtual-display Space before
+                    // triggering session logout, avoiding a macOS WindowServer
                     // use-after-free in connWillDestroySpaceProc.
                     stopViewer(for: userID)
                     let attemptID = pending.id
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
                         guard let self,
                               let attempt = self.logoutAttempts[userID],
                               attempt.id == attemptID, !attempt.nativeStarted else { return }

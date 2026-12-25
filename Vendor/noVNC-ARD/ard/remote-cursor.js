@@ -217,10 +217,25 @@ export function createRemoteCursorOverlay({
         state.localHovering = false;
         refresh();
     };
-    const onMouseMove = () => {
+    const onMouseMove = (event) => {
         state.localHovering = true;
         if (!rfb.viewOnly) {
             state.lastSource = 'local';
+            // Apple Screen Sharing does not echo CursorPos back for pointer
+            // events sent by this same viewer. Seed the remote cursor position
+            // from local moves while controlling so switching to View Only or
+            // moving off the window immediately shows the pointer right where
+            // the user left it.
+            const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
+            if (rect && rect.width > 0 && rect.height > 0 &&
+                rfb._fbWidth > 0 && rfb._fbHeight > 0 &&
+                event && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+                state.fbX = Math.max(0, Math.min(rfb._fbWidth - 1,
+                    ((event.clientX - rect.left) / rect.width) * rfb._fbWidth));
+                state.fbY = Math.max(0, Math.min(rfb._fbHeight - 1,
+                    ((event.clientY - rect.top) / rect.height) * rfb._fbHeight));
+                state.hasPosition = true;
+            }
         }
         refresh();
     };

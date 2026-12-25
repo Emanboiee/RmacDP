@@ -509,6 +509,9 @@ func terminateUserAppsBeforeLogout() {
     while Date() < killDeadline, remaining.contains(where: { !$0.isTerminated }) {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
     }
+    // Give SkyLight a brief settle after SIGKILL so dead CGSConnections detach
+    // before loginwindow starts sessionDeallocateCallback / PKGSpaceDestroy.
+    Thread.sleep(forTimeInterval: 0.35)
 }
 
 // BEGIN lite-desktop-reclaimer

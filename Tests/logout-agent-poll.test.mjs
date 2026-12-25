@@ -315,7 +315,7 @@ IdentityFixture.line = "\\(stubborn.processIdentifier) \\(uid) /System/Applicati
 let started = Date()
 terminateUserAppsBeforeLogout()
 let elapsed = Date().timeIntervalSince(started)
-precondition(elapsed < 3.0, "termination budget exceeded: \\(elapsed)s")
+precondition(elapsed < 3.5, "termination budget exceeded: \\(elapsed)s")
 precondition(reportedBundleIDs == ["com.apple.Terminal", "com.roblox.RobloxMenuBar"],
     "regular apps and third-party /Applications accessory apps must be terminated, never system or RmacDP agents: \\(reportedBundleIDs)")
 // Give the kernel a brief moment to reap the SIGKILLed child before probing.
