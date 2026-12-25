@@ -44,7 +44,7 @@ No paid Apple developer account is required. Builds use ad hoc signing by defaul
 
 RmacDP uses WebKit’s native decompressor for RGB555 (Thousands), 16-gray, halftone and standard zlib rectangles at any resolution. On systems without native deflate support the same formats use the JavaScript decoder.
 
-For **1366×768** or another size, choose **Settings → Prefer 16-bit color at all resolutions** before connecting to request Thousands. This can cause visible banding. The server chooses the actual encoding. Leaving this option off keeps the existing defaults, with Thousands for one fixed 1920×1080 desktop and Adaptive elsewhere. Adaptive MVS frames still use the MVS decoder.
+For **1366×768** or another size, choose **Settings → Prefer 16-bit color at all resolutions** before connecting to request Thousands. The checkbox is locked while a viewer is open because the color mode is negotiated when the viewer loads. This can cause visible banding. The server chooses the actual encoding. Leaving this option off keeps the existing defaults, with Thousands for one fixed 1920×1080 desktop and Adaptive elsewhere. Adaptive MVS frames still use the MVS decoder.
 
 With **Settings → Forward system shortcuts** enabled, click inside the viewer. RmacDP forwards combinations of Command, Option, Control and Shift using the physical keys on a US ANSI keyboard. Plain typing stays with the viewer’s text input. Quit (⌘Q) and Disconnect Viewers (⌘⇧D) stay local.
 

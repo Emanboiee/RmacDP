@@ -2353,10 +2353,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         checkboxWithTitle: "Forward system shortcuts in viewer (F1–F12, ⌘Tab, ⌥Tab, ⌃Tab…)",
         target: self, action: #selector(updateLaunchOptions)
     )
-    private lazy var preferThousandsBox = NSButton(
-        checkboxWithTitle: "Prefer 16-bit color at all resolutions",
-        target: self, action: #selector(updateLaunchOptions)
-    )
     private lazy var autoSyncClipboardBox = NSButton(
         checkboxWithTitle: "Auto-sync Mac clipboard when focusing viewer",
         target: self, action: #selector(updateLaunchOptions)
@@ -2482,6 +2478,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
                                                  target: self, action: #selector(updateLaunchOptions))
     private lazy var logOutOnClose = NSButton(checkboxWithTitle: "Log the account out when the viewer closes",
                                               target: self, action: #selector(updateLaunchOptions))
+    // Declared outside the experimental block so the color-mode lock in
+    // updateConnectButton applies in both builds, even though the Settings tab
+    // that displays it is experimental-only.
+    private lazy var preferThousandsBox = NSButton(
+        checkboxWithTitle: "Prefer 16-bit color at all resolutions",
+        target: self, action: #selector(updateLaunchOptions)
+    )
 #if RMACDP_EXPERIMENTAL
     private let inputShield = ForeignInputShield()
     private var viewerKeyMonitor: Any?
@@ -2897,7 +2900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let sessionHeading = NSTextField(labelWithString: "Session & Power")
         sessionHeading.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
         sessionHeading.textColor = .systemTeal
-        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically and apply immediately.")
+        let sessionHint = NSTextField(wrappingLabelWithString: "Changes save automatically. Keep awake and logout apply immediately; minimize launcher applies to the next viewer.")
         sessionHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         sessionHint.textColor = .secondaryLabelColor
         let sessionCard = makeTintedCard(views: [sessionHeading, keepAwake, minimizeLauncher, logOutOnClose, sessionHint], tint: .systemTeal)
@@ -2908,7 +2911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let memoryCard = makeTintedCard(views: [memoryHeading, liteDesktopBox, liteDesktopHint, idleHibernateBox], tint: .systemGreen)
 
         let colorHint = NSTextField(wrappingLabelWithString:
-            "Requests compressed pixels for native decoding on the next connection. Gradients may show banding.")
+            "Requests compressed pixels for native decoding. Applies on the next connection; disconnect the viewer to change it. Gradients may show banding.")
         colorHint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         colorHint.textColor = .secondaryLabelColor
         let colorCard = makeTintedCard(views: [preferThousandsBox, colorHint], tint: .systemIndigo)
@@ -4078,18 +4081,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let ready = port != nil && probe == nil && !openingViewer
         let name = username
         let differentAccount = !name.isEmpty && name.caseInsensitiveCompare(NSUserName()) != .orderedSame
+        let busy = probe != nil || openingViewer
+        let pickersEnabled = !busy && desktopViewers.isEmpty
         connect.title = differentAccount && name.count <= 18 ? "Connect to \(name)" : "Connect"
 #if RMACDP_EXPERIMENTAL
         let shieldReady = inputShield.isActive
         connect.isEnabled = ready && differentAccount && shieldReady
         reconnect.isEnabled = ready && lastAccount != nil && shieldReady
-        let busy = probe != nil || openingViewer
         if busy {
             busySpinner.startAnimation(nil)
         } else {
             busySpinner.stopAnimation(nil)
         }
-        let pickersEnabled = !busy && desktopViewers.isEmpty
         experimentalCountPicker.isEnabled = pickersEnabled
         experimentalFirstPicker.isEnabled = pickersEnabled
         experimentalSecondPicker.isEnabled = pickersEnabled
@@ -4099,6 +4102,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         connect.isEnabled = ready && differentAccount
         reconnect.isEnabled = ready && lastAccount != nil
 #endif
+        // The color mode is negotiated when a viewer loads, so a live viewer
+        // keeps the mode it was created with. Lock the checkbox while one is
+        // open or connecting so its state always matches what is running.
+        preferThousandsBox.isEnabled = pickersEnabled
+        if pickersEnabled {
+            preferThousandsBox.toolTip = nil
+        } else {
+            preferThousandsBox.toolTip = "Disconnect the viewer before changing the color mode."
+        }
     }
 
     private func startRelay(preferredPort: NWEndpoint.Port) {
@@ -4255,6 +4267,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             consoleDisplayMonitor = nil
             builtInDisplayGuard = BuiltInDisplayGuard()
         }
+        // Closing the last viewer unlocks controls that only apply to a new
+        // connection, such as the color mode checkbox.
+        updateConnectButton()
         updateConnectionStatus()
     }
 
