@@ -19,6 +19,7 @@ function markedBlock(source, name) {
 }
 
 const core = markedBlock(helperSource, 'logout-helper-core');
+const ackReader = markedBlock(helperSource, 'logout-helper-ack-reader');
 const installerCore = markedBlock(installerSource, 'logout-installer-core');
 let temporaryDirectory;
 let drivers;
@@ -38,6 +39,18 @@ before(() => {
         ack: shellDriver('ack', 'rmacdp_logout_read_ack "$@"'),
         message: shellDriver('message', 'rmacdp_logout_ack_message "$@"'),
         presence: shellDriver('presence', 'rmacdp_parse_agent_presence "$@"'),
+        ackFile: shellDriver('ack-file', 'rmacdp_logout_read_ack_file "$@"', ackReader),
+        lock: shellDriver('lock', `request_dir=$1
+request_file="$request_dir/logout-request-$2"
+ack_dir="$request_dir/acks"
+ack_file="$ack_dir/logout-ack-$2"
+target_name=test
+target_uid=$2
+now=$(date +%s)
+nonce="$$-$now"
+${markedBlock(helperSource, 'logout-helper-lock')}
+cleanup
+exit 0`, markedBlock(helperSource, 'logout-helper-lock')),
         budget: shellDriver('budget',
             'printf "%s %s %s\\n" "$rmacdp_logout_ack_wait" "$rmacdp_logout_missing_agent_wait" "$rmacdp_logout_request_lifetime"'),
         installer: shellDriver('installer', `case "$1" in
@@ -255,8 +268,8 @@ test('the helper signals the in-session logout agent instead of tearing the doma
 });
 
 test('the pure decision core runs no commands', () => {
-    assert.doesNotMatch(core, /\$\(/);
-    assert.doesNotMatch(core, /launchctl|osascript|stat |id -u/);
+    assert.doesNotMatch(core.replace(ackReader, ''), /\$\(/);
+    assert.doesNotMatch(core, /launchctl|osascript|stat -f|id -u/);
 });
 
 test('the helper keeps the request fresh and cleans it up on every exit path', () => {
@@ -272,8 +285,10 @@ test('the helper keeps the request fresh and cleans it up on every exit path', (
 });
 
 test('the helper reads acknowledgements defensively and never pre-deletes them', () => {
-    assert.match(helperSource, /head -c 1024 "\$ack_file"/);
-    assert.match(helperSource, /tr -d/);
+    assert.match(helperSource, /rmacdp_logout_read_ack_file "\$ack_file" "\$target_uid"/);
+    assert.match(ackReader, /O_RDONLY \| O_NOFOLLOW \| O_NONBLOCK/);
+    assert.match(ackReader, /sysread\(\$fh, \$buf, 1024\)/);
+    assert.doesNotMatch(helperSource, /head -c 1024 "\$ack_file"/);
     const beforeRequest = helperSource.slice(0, helperSource.indexOf('tmp_req='));
     assert.doesNotMatch(beforeRequest, /rm -f "\$ack_file"/);
 });
@@ -290,8 +305,8 @@ test('the helper stores requests under root-owned Application Support, not Share
 });
 
 test('the helper reads an acknowledgement only when the target account owns it', () => {
-    assert.match(helperSource, /ack_file_owner=\$\(stat -f '%u' "\$ack_file"/);
-    assert.match(helperSource, /\[ "\$ack_file_owner" = "\$target_uid" \]/);
+    assert.match(ackReader, /\$st\[4\] == \$expected_uid/);
+    assert.match(helperSource, /rmacdp_logout_read_ack_file "\$ack_file" "\$target_uid"/);
 });
 
 test('the app and the installer agree on the helper path', () => {
@@ -324,4 +339,88 @@ test('the installer rule names only the helper and has no wildcard', () => {
     assert.equal(
         runShell(drivers.installer, ['rule', 'owner', '/usr/local/libexec/rmacdp-logout']),
         'owner ALL = (root) NOPASSWD: /usr/local/libexec/rmacdp-logout');
+});
+
+// ---------------------------------------------------------------------------
+// Safe acknowledgement reads and per-UID request locking
+
+function runAckFile(arguments_) {
+    const result = spawnSync('/bin/sh', [drivers.ackFile, ...arguments_],
+                             { encoding: 'utf8', timeout: 5000 });
+    assert.ok(result.status !== null && result.status !== 0,
+              `ack reader must fail on ${arguments_[0]}: status=${result.status}`);
+    return result;
+}
+
+test('rmacdp_logout_read_ack_file reads an owner-matched regular file, truncated and sanitized', () => {
+    const uid = String(process.getuid());
+    const file = path.join(temporaryDirectory, 'valid-ack');
+    const payload = `${'123-456:ok '.repeat(120)}\n\x00\x07\x7ftail`;
+    fs.writeFileSync(file, payload);
+    const result = spawnSync('/bin/sh', [drivers.ackFile, file, uid], { encoding: 'utf8' });
+    assert.equal(result.status, 0);
+    assert.equal(result.stdout.length, 1024,
+                 'reads at most 1024 bytes');
+    assert.doesNotMatch(result.stdout, /[\x00-\x1f\x7f]/,
+                        'control characters and newlines are stripped');
+    assert.ok(result.stdout.startsWith('123-456:ok 123-456:ok'));
+    assert.equal(runShell(drivers.ack, ['123-456', result.stdout]), 'ignore',
+                 'truncated text is not mistaken for a complete nonce ack');
+
+    const exact = path.join(temporaryDirectory, 'exact-ack');
+    fs.writeFileSync(exact, '12-34:accepted\n\x00\x07\x7f');
+    assert.equal(runShell(drivers.ackFile, [exact, uid]), '12-34:accepted');
+    assert.equal(runShell(drivers.ack, ['12-34', runShell(drivers.ackFile, [exact, uid])]), 'accepted');
+});
+
+test('rmacdp_logout_read_ack_file rejects symlinks, wrong owners, and directories', () => {
+    const uid = String(process.getuid());
+    const target = path.join(temporaryDirectory, 'ack-target');
+    fs.writeFileSync(target, '12-34:ok\n');
+    const symlink = path.join(temporaryDirectory, 'ack-link');
+    fs.symlinkSync(target, symlink);
+    assert.equal(runAckFile([symlink, uid]).stdout, '');
+    assert.equal(runAckFile([target, String(Number(uid) + 1)]).stdout, '');
+    assert.equal(runAckFile([temporaryDirectory, uid]).stdout, '');
+    assert.equal(runAckFile([path.join(temporaryDirectory, 'missing'), uid]).stdout, '');
+});
+
+test('rmacdp_logout_read_ack_file never blocks on a FIFO', () => {
+    const fifo = path.join(temporaryDirectory, 'ack-fifo');
+    spawnSync('/usr/bin/mkfifo', [fifo]);
+    assert.ok(fs.existsSync(fifo), 'mkfifo must create the FIFO');
+    const started = Date.now();
+    const result = runAckFile([fifo, String(process.getuid())]);
+    const elapsed = Date.now() - started;
+    assert.equal(result.stdout, '');
+    assert.ok(elapsed < 2000, `FIFO read must return immediately, took ${elapsed}ms`);
+});
+
+test('the helper uses a per-UID mkdir lock and guards request cleanup with the nonce', () => {
+    assert.match(helperSource, /rmacdp_logout_lock_dir="\$request_dir\/\.lock-\$target_uid"/);
+    assert.match(helperSource, /mkdir "\$rmacdp_logout_lock_dir"/);
+    assert.match(helperSource, /printf '%s\\n' "\$\$" > "\$rmacdp_logout_lock_dir\/pid"/);
+    assert.match(helperSource, /Another rmacdp-logout request is already active/);
+    assert.match(markedBlock(helperSource, 'logout-helper-lock'), /unavailable "Another rmacdp-logout request is already active/);
+    assert.match(helperSource, /unavailable\(\) \{\n    printf '%s\\n' "\$1" >&2\n    exit 78\n\}/);
+    const cleanupBody = helperSource.slice(helperSource.indexOf('cleanup() {'),
+                                           helperSource.indexOf('trap cleanup EXIT'));
+    assert.match(cleanupBody, /"\$nonce:"\*\) rm -f "\$request_file"/,
+                 'cleanup only removes a request still carrying this nonce');
+    assert.match(cleanupBody, /if \[ "\$rmacdp_logout_lock_acquired" = yes \]/);
+});
+
+test('cleanup leaves another invocation\'s request alone and releases only its own lock', () => {
+    const requestDir = path.join(temporaryDirectory, 'lock-requests');
+    fs.mkdirSync(path.join(requestDir, 'acks'), { recursive: true });
+    const otherRequest = path.join(requestDir, 'logout-request-504');
+    fs.writeFileSync(otherRequest, 'other-nonce:1797102947\n');
+    assert.equal(runShell(drivers.lock, [requestDir, '504']), '');
+    assert.equal(fs.readFileSync(otherRequest, 'utf8'), 'other-nonce:1797102947\n');
+    assert.equal(fs.existsSync(path.join(requestDir, '.lock-504')), false);
+
+    const ownRequest = path.join(requestDir, 'logout-request-505');
+    assert.equal(runShell(drivers.lock, [requestDir, '505']), '');
+    assert.equal(fs.existsSync(ownRequest), false);
+    assert.equal(fs.existsSync(path.join(requestDir, '.lock-505')), false);
 });

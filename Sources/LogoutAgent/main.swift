@@ -4,6 +4,45 @@ import Darwin
 
 // This agent is independent of the viewer: it never opens or launches it.
 
+// BEGIN logout-atomic-writer
+/// Publishes exact bytes to `destination` via an exclusive temp file, fsync,
+/// and rename. O_NOFOLLOW | O_EXCL prevents following a symlink planted in a
+/// sticky directory; the temp file is always unlinked on any error.
+@discardableResult
+func publishAtomicFile(_ bytes: [UInt8], to destination: String,
+                       temporary: String, permissions: mode_t = 0o644) -> Bool {
+    let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
+    guard descriptor >= 0 else {
+        NSLog("RmacDP publish: cannot create %@ (errno %d)", temporary, errno)
+        return false
+    }
+    defer { close(descriptor) }
+    var offset = 0
+    while offset < bytes.count {
+        let written = bytes.withUnsafeBytes { raw in
+            Darwin.write(descriptor, raw.baseAddress!.advanced(by: offset), bytes.count - offset)
+        }
+        guard written > 0 else {
+            unlink(temporary)
+            NSLog("RmacDP publish: short write (errno %d)", errno)
+            return false
+        }
+        offset += written
+    }
+    guard fsync(descriptor) == 0 else {
+        unlink(temporary)
+        NSLog("RmacDP publish: fsync failed (errno %d)", errno)
+        return false
+    }
+    guard rename(temporary, destination) == 0 else {
+        unlink(temporary)
+        NSLog("RmacDP publish: cannot publish %@ (errno %d)", destination, errno)
+        return false
+    }
+    return true
+}
+// END logout-atomic-writer
+
 // MARK: - Automation readiness
 
 /// Whether this agent may control System Events. The raw value is exactly the
@@ -63,28 +102,7 @@ enum ReadinessReporter {
                         for uid: uid_t = getuid()) -> Bool {
         let destination = path(for: uid)
         let temporary = "\(directory)/.readiness-\(uid)-\(getpid())-\(UInt32.random(in: 0...UInt32.max))"
-        let bytes = Array(readiness.rawValue.utf8)
-        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-        guard descriptor >= 0 else {
-            NSLog("RmacDP readiness: cannot create %@ (errno %d)", temporary, errno)
-            return false
-        }
-        defer { close(descriptor) }
-        let written = bytes.withUnsafeBytes {
-            Darwin.write(descriptor, $0.baseAddress, bytes.count)
-        }
-        guard written == bytes.count else {
-            unlink(temporary)
-            NSLog("RmacDP readiness: short write (errno %d)", errno)
-            return false
-        }
-        fsync(descriptor)
-        guard rename(temporary, destination) == 0 else {
-            unlink(temporary)
-            NSLog("RmacDP readiness: cannot publish %@ (errno %d)", destination, errno)
-            return false
-        }
-        return true
+        return publishAtomicFile(Array(readiness.rawValue.utf8), to: destination, temporary: temporary)
     }
 }
 
@@ -283,13 +301,8 @@ final class RemoteLogoutAgent {
 
     @discardableResult
     private func writeAck(_ text: String) -> Bool {
-        do {
-            try (text + "\n").write(toFile: ackPath, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            NSLog("RmacDP logout acknowledgement failed (code %ld)", (error as NSError).code)
-            return false
-        }
+        let temporary = "\(ackPath).\(getpid())-\(UInt32.random(in: 0...UInt32.max)).tmp"
+        return publishAtomicFile(Array((text + "\n").utf8), to: ackPath, temporary: temporary)
     }
 
     func poll() {
@@ -414,9 +427,9 @@ func terminateUserAppsBeforeLogout() {
     guard !targets.isEmpty else { return }
 
     // Step 1: Ask every regular app to quit gracefully (up to 1.5s).
-    // Together with the forced wait and settle below (2.25s total), this
-    // stays inside rmacdp-logout's 28s acknowledgement window with the 25s
-    // AppleScript timeout in makeLogoutScript().
+    // Together with the forced wait and SIGKILL settle below (2.5s total),
+    // this stays inside rmacdp-logout's 28s acknowledgement window with the
+    // 25s AppleScript timeout in makeLogoutScript().
     for app in targets {
         _ = app.terminate()
     }
@@ -427,16 +440,37 @@ func terminateUserAppsBeforeLogout() {
 
     // Step 2: Force-terminate any stubborn app that ignored quit (up to 0.5s).
     let stubborn = targets.filter { !$0.isTerminated }
-    if !stubborn.isEmpty {
-        for app in stubborn {
-            _ = app.forceTerminate()
-        }
-        let forceDeadline = Date().addingTimeInterval(0.5)
-        while Date() < forceDeadline, stubborn.contains(where: { !$0.isTerminated }) {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
-        }
-        // Brief settle so WindowServer cleans up force-closed surfaces before kAEReallyLogOut.
-        Thread.sleep(forTimeInterval: 0.25)
+    guard !stubborn.isEmpty else { return }
+    for app in stubborn {
+        _ = app.forceTerminate()
+    }
+    let forceDeadline = Date().addingTimeInterval(0.5)
+    while Date() < forceDeadline, stubborn.contains(where: { !$0.isTerminated }) {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
+    }
+    // Brief settle so WindowServer cleans up force-closed surfaces before kAEReallyLogOut.
+    Thread.sleep(forTimeInterval: 0.25)
+
+    // Step 3: Apps blocked on a sheet may ignore SIGTERM and forceTerminate.
+    // Batch-verify the surviving PIDs before escalating to SIGKILL so a
+    // recycled PID, a different uid, or a protected executable is never killed.
+    let remaining = stubborn.filter { !$0.isTerminated }
+    guard !remaining.isEmpty else { return }
+    let identities = LiteDesktopReclaimer.processIdentities(pids: remaining.map(\.processIdentifier))
+    for app in remaining {
+        let pid = app.processIdentifier
+        guard pid != myPID,
+              let identity = identities[pid],
+              identity.uid == getuid(),
+              !LiteDesktopReclaimer.isProtectedProcess(path: identity.path,
+                                                       executable: identity.executable),
+              let bundleID = app.bundleIdentifier?.lowercased(),
+              !protectedBundles.contains(bundleID) else { continue }
+        _ = Darwin.kill(pid, SIGKILL)
+    }
+    let killDeadline = Date().addingTimeInterval(0.25)
+    while Date() < killDeadline, remaining.contains(where: { !$0.isTerminated }) {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
     }
 }
 

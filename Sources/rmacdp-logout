@@ -160,6 +160,32 @@ rmacdp_logout_read_ack() {
     esac
 }
 
+# rmacdp_logout_read_ack_file ACK_FILE EXPECTED_UID
+#
+# Reads an acknowledgement from a regular file owned by EXPECTED_UID without
+# TOCTOU: open(O_RDONLY | O_NOFOLLOW | O_NONBLOCK), fstat on the open FD, then
+# sysread at most 1024 bytes. Prints the sanitized single-line content, or
+# nothing with a non-zero status. Never follows symlinks and never blocks on a
+# FIFO, socket, or device.
+# BEGIN logout-helper-ack-reader
+rmacdp_logout_read_ack_file() {
+    /usr/bin/perl -MFcntl=:DEFAULT,:mode -e '
+        my ($path, $expected_uid) = @ARGV;
+        exit 1 unless defined $path && defined $expected_uid && $expected_uid =~ /^[0-9]+$/;
+        sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+        my @st = stat($fh);
+        exit 1 unless @st && ($st[2] & S_IFMT) == S_IFREG && $st[4] == $expected_uid;
+        my $buf = "";
+        my $n = sysread($fh, $buf, 1024);
+        exit 1 unless defined $n;
+        $buf =~ s/\r?\n/ /g;
+        $buf =~ s/[\000-\037\177]//g;
+        $buf =~ s/ +$//;
+        print $buf;
+    ' "$1" "$2"
+}
+# END logout-helper-ack-reader
+
 # rmacdp_logout_ack_message TARGET_NAME MESSAGE
 #
 # Pure. Turns an agent error into one actionable line.
@@ -341,10 +367,59 @@ ack_file="$ack_dir/logout-ack-$target_uid"
 now=$(date +%s)
 nonce="$$-$now"
 
+# BEGIN logout-helper-lock
+# Per-UID exclusion: only one logout helper may drive a target session at a
+# time. mkdir is atomic; a stale lock from a dead helper is reclaimed safely.
+rmacdp_logout_lock_dir="$request_dir/.lock-$target_uid"
+rmacdp_logout_lock_acquired=no
+rmacdp_logout_acquire_lock() {
+    if mkdir "$rmacdp_logout_lock_dir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$rmacdp_logout_lock_dir/pid"
+        rmacdp_logout_lock_acquired=yes
+        return 0
+    fi
+    lock_pid=$(cat "$rmacdp_logout_lock_dir/pid" 2>/dev/null || true)
+    case "$lock_pid" in
+        ''|*[!0-9]*) lock_live=no ;;
+        *)
+            lock_command=$(ps -p "$lock_pid" -o command= 2>/dev/null || true)
+            case "$lock_command" in
+                *'rmacdp-logout'*) lock_live=yes ;;
+                *) lock_live=no ;;
+            esac
+            ;;
+    esac
+    if [ "$lock_live" = yes ]; then
+        unavailable "Another rmacdp-logout request is already active for uid $target_uid (pid $lock_pid)."
+    fi
+    # Stale lock: reclaim only if it still holds the dead helper's pid.
+    stale_pid=$(cat "$rmacdp_logout_lock_dir/pid" 2>/dev/null || true)
+    [ "$stale_pid" = "$lock_pid" ] || unavailable "The logout lock for uid $target_uid is in use."
+    rm -f "$rmacdp_logout_lock_dir/pid"
+    rmdir "$rmacdp_logout_lock_dir" 2>/dev/null || unavailable "Cannot reclaim the active logout lock for uid $target_uid."
+    if mkdir "$rmacdp_logout_lock_dir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$rmacdp_logout_lock_dir/pid"
+        rmacdp_logout_lock_acquired=yes
+        return 0
+    fi
+    unavailable "Another rmacdp-logout request is already active for uid $target_uid."
+}
+rmacdp_logout_acquire_lock
+
 cleanup() {
-    rm -f "$request_file"
+    if [ -f "$request_file" ] && [ ! -L "$request_file" ]; then
+        request_nonce=$(head -c 64 "$request_file" 2>/dev/null || true)
+        case "$request_nonce" in
+            "$nonce:"*) rm -f "$request_file" ;;
+        esac
+    fi
+    if [ "$rmacdp_logout_lock_acquired" = yes ]; then
+        rm -f "$rmacdp_logout_lock_dir/pid"
+        rmdir "$rmacdp_logout_lock_dir" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT
+# END logout-helper-lock
 trap 'exit 78' HUP INT TERM
 
 tmp_req=$(mktemp "$request_dir/.logout-request.XXXXXX")
@@ -372,13 +447,9 @@ while :; do
     fi
 
     ack_result=none
-    if [ -f "$ack_file" ] && [ ! -L "$ack_file" ]; then
-        ack_file_owner=$(stat -f '%u' "$ack_file" 2>/dev/null || true)
-        if [ "$ack_file_owner" = "$target_uid" ]; then
-            raw_ack=$(head -c 1024 "$ack_file" 2>/dev/null || true)
-            safe_ack=$(printf '%s' "$raw_ack" | LC_ALL=C tr -d '\000-\010\011\013\014\016-\037\177' | tr '\n' ' ')
-            ack_result=$(rmacdp_logout_read_ack "$nonce" "$safe_ack")
-        fi
+    raw_ack=$(rmacdp_logout_read_ack_file "$ack_file" "$target_uid") || raw_ack=
+    if [ -n "$raw_ack" ]; then
+        ack_result=$(rmacdp_logout_read_ack "$nonce" "$raw_ack")
     fi
 
     state=$(rmacdp_logout_wait_state "$elapsed" "$agent_visible" "$ack_result")

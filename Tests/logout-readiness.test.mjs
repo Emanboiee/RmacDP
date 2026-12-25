@@ -178,7 +178,10 @@ test('readiness is published atomically with exact contents and user ownership',
     const acks = path.join(directory, 'acks');
     fs.mkdirSync(acks);
     try {
-        const source = readinessReporter()
+        const writer = agentSource.slice(agentSource.indexOf('// BEGIN logout-atomic-writer'),
+                                         agentSource.indexOf('// END logout-atomic-writer'));
+        assert.ok(writer.includes('O_NOFOLLOW'), 'atomic writer must be present');
+        const source = writer + '\n' + readinessReporter()
             .replace('static let directory = "/Library/Application Support/RmacDP/acks"',
                      `static let directory = ${JSON.stringify(acks)}`);
         assert.ok(source.includes(acks), 'directory was not replaced');
