@@ -20,7 +20,18 @@ export default class Display {
         // receive queue cap.
         this._renderQBlitBytes = 0;
         this._maxRenderQBlitBytes = 24 * 1024 * 1024;
+        // Bound queued JPEG/PNG images (base64 data URL bytes) and video
+        // frames while an earlier decode holds the render queue.
+        this._renderQImageBytes = 0;
+        this._maxRenderQImageBytes = 16 * 1024 * 1024;
+        this._renderQFrames = 0;
+        this._maxRenderQFrames = 16;
         this._flushPromise = null;
+        // Optional hook installed by RFB so dropping queued blits can ask
+        // for a non-incremental full framebuffer refresh.
+        this._requestFullRefreshCallback = null;
+        this._fullRefreshPending = false;
+        this._droppedRenderQBlits = 0;
 
         // the full frame buffer (logical canvas) size
         this._fbWidth = 0;
@@ -412,7 +423,8 @@ export default class Display {
         }
 
         const img = new Image();
-        img.src = "data: " + mime + ";base64," + Base64.encode(arr);
+        const src = "data: " + mime + ";base64," + Base64.encode(arr);
+        img.src = src;
 
         this._renderQPush({
             'type': 'img',
@@ -420,7 +432,8 @@ export default class Display {
             'x': x,
             'y': y,
             'width': width,
-            'height': height
+            'height': height,
+            'byteLength': src.length
         });
     }
 
@@ -448,7 +461,6 @@ export default class Display {
                 'width': width,
                 'height': height,
             });
-            this._trimRenderQBlits();
         } else {
             // NB(directxman12): arr must be an Type Array view
             let data = new Uint8ClampedArray(arr.buffer,
@@ -529,7 +541,12 @@ export default class Display {
         this._renderQ.push(action);
         if (action.type === 'blit') {
             this._renderQBlitBytes += action.data.length;
+        } else if (action.type === 'img') {
+            this._renderQImageBytes += action.byteLength || 0;
+        } else if (action.type === 'frame') {
+            this._renderQFrames++;
         }
+        this._trimRenderQ();
         if (this._renderQ.length === 1) {
             // If this can be rendered immediately it will be, otherwise
             // the scanner will wait for the relevant event
@@ -539,12 +556,65 @@ export default class Display {
 
     /// Drop the oldest queued blits when an image/video decode stalls the
     /// queue, so stale rectangles cannot accumulate unbounded RGBA buffers.
+    /// Count and report drops so frame loss is diagnosable, and ask the server
+    /// for a full refresh after trimming blits (partial updates cannot repair
+    /// a canvas that missed a blit).
     _trimRenderQBlits() {
+        let dropped = 0;
         while (this._renderQBlitBytes > this._maxRenderQBlitBytes) {
             const index = this._renderQ.findIndex(a => a.type === 'blit');
             if (index < 0) break;
             const [removed] = this._renderQ.splice(index, 1);
             this._renderQBlitBytes -= removed.data.length;
+            dropped++;
+        }
+        if (dropped > 0) {
+            this._droppedRenderQBlits = (this._droppedRenderQBlits || 0) + dropped;
+            if (typeof Log !== 'undefined' && Log.Warn) {
+                Log.Warn(`Display: dropped ${dropped} queued blit(s) under memory pressure (total ${this._droppedRenderQBlits})`);
+            }
+            this._requestFullRefresh();
+        }
+    }
+
+    _requestFullRefresh() {
+        if (this._fullRefreshPending || !this._requestFullRefreshCallback) return;
+        this._fullRefreshPending = true;
+        try {
+            this._requestFullRefreshCallback();
+        } catch (e) {
+            this._fullRefreshPending = false;
+        }
+    }
+
+    /// Keep a stalled image/video decode from piling up encoded image data
+    /// URLs or VideoFrames behind the head of the queue.
+    _trimRenderQ() {
+        this._trimRenderQBlits();
+        while (this._renderQImageBytes > this._maxRenderQImageBytes) {
+            const index = this._renderQ.findIndex((a, i) => a.type === 'img' && i > 0);
+            if (index < 0) break;
+            const [removed] = this._renderQ.splice(index, 1);
+            this._renderQImageBytes = Math.max(0, this._renderQImageBytes - (removed.byteLength || 0));
+            if (removed.img) removed.img.src = "";
+        }
+        while (this._renderQFrames > this._maxRenderQFrames) {
+            const index = this._renderQ.findIndex((a, i) => a.type === 'frame' && i > 0);
+            if (index < 0) break;
+            const [removed] = this._renderQ.splice(index, 1);
+            this._renderQFrames = Math.max(0, this._renderQFrames - 1);
+            this._closeQueuedFrame(removed);
+        }
+    }
+
+    _closeQueuedFrame(action) {
+        const frame = action && action.frame && (action.frame.frame || action.frame);
+        if (frame && typeof frame.close === 'function') {
+            try {
+                frame.close();
+            } catch (e) {
+                // Already closed by the decoder.
+            }
         }
     }
 
@@ -556,6 +626,7 @@ export default class Display {
     }
 
     _scanRenderQ() {
+        this._fullRefreshPending = false;
         let ready = true;
         while (ready && this._renderQ.length > 0) {
             const a = this._renderQ[0];
@@ -578,7 +649,8 @@ export default class Display {
                             Log.Error("Decoded image has incorrect dimensions. Got " +
                                       a.img.width + "x" + a.img.height + ". Expected " +
                                       a.width + "x" + a.height + ".");
-                            return;
+                            a.img.src = "";
+                            break;
                         }
                         this.drawImage(a.img, a.x, a.y);
                         // This helps the browser free the memory right
@@ -627,6 +699,10 @@ export default class Display {
                 const done = this._renderQ.shift();
                 if (done.type === 'blit') {
                     this._renderQBlitBytes -= done.data.length;
+                } else if (done.type === 'img') {
+                    this._renderQImageBytes = Math.max(0, this._renderQImageBytes - (done.byteLength || 0));
+                } else if (done.type === 'frame') {
+                    this._renderQFrames = Math.max(0, this._renderQFrames - 1);
                 }
             }
         }

@@ -17,6 +17,9 @@ import * as Log from './util/logging.js';
 // this has performance issues in some versions Chromium, and
 // doesn't gain a tremendous amount of performance increase in Firefox
 // at the moment.  It may be valuable to turn it on in the future.
+// The initial receive queue buffer size; growth above this is released once
+// the queue drains so a single burst does not keep the larger buffer forever.
+const INITIAL_RQ_SIZE = 1024 * 1024 * 2;  // 2 MiB
 const MAX_RQ_GROW_SIZE = 6 * 1024 * 1024;  // 6 MiB
 
 // The receive queue is full and cannot grow any further. The message that
@@ -64,7 +67,7 @@ export default class Websock {
 
         this._rQi = 0;           // Receive queue index
         this._rQlen = 0;         // Next write position in the receive queue
-        this._rQbufferSize = 1024 * 1024 * 2; // Receive queue buffer size (2 MiB)
+        this._rQbufferSize = INITIAL_RQ_SIZE; // Receive queue buffer size (2 MiB)
         // called in init: this._rQ = new Uint8Array(this._rQbufferSize);
         this._rQ = null; // Receive queue
 
@@ -363,6 +366,12 @@ export default class Websock {
             // can reset the receive queue.
             this._rQlen = 0;
             this._rQi = 0;
+            // Release any growth above the initial size once fully drained.
+            // A fresh array keeps outstanding subarray views valid.
+            if (this._rQbufferSize > INITIAL_RQ_SIZE) {
+                this._rQbufferSize = INITIAL_RQ_SIZE;
+                this._rQ = new Uint8Array(this._rQbufferSize);
+            }
         }
         const u8 = new Uint8Array(e.data);
         if (u8.length > this._rQbufferSize - this._rQlen) {

@@ -279,6 +279,15 @@ export default class RFB extends EventTargetMixin {
         // before this point, since this can throw an exception
         try {
             this._display = new Display(this._canvas);
+            // When memory pressure forces the display to drop queued blits,
+            // ask the server for a non-incremental full framebuffer refresh so
+            // stale canvas regions heal instead of staying wrong.
+            this._display._requestFullRefreshCallback = () => {
+                if (this._rfbConnectionState === 'connected') {
+                    RFB.messages.fbUpdateRequest(this._sock, false, 0, 0,
+                                                 this._fbWidth, this._fbHeight);
+                }
+            };
         } catch (exc) {
             Log.Error("Display exception: " + exc);
             throw exc;
@@ -2379,9 +2388,13 @@ export default class RFB extends EventTargetMixin {
 
         RFB.messages.pixelFormat(this._sock, this._fbDepth, true);
         this._sendEncodings();
-        RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
-
+        // Ask for a non-incremental full framebuffer update after connection
+        // state is connected, and log any memory-pressure blit drops.
         this._updateConnectionState('connected');
+        RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
+        if (this._display && this._display._droppedRenderQBlits > 0) {
+            Log.Warn(`RFB: dropped ${this._display._droppedRenderQBlits} queued blit(s) under memory pressure`);
+        }
         return true;
     }
 

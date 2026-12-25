@@ -10,6 +10,8 @@
 
 import { DEFAULT_CODEC, codecFromAnnexB } from './hevc.js';
 
+const MAX_PENDING_STRIPES = 512;    // bound stripe metadata if decoder frames go missing
+
 function decoderConfig(codec) {
     return {
         codec,
@@ -198,6 +200,9 @@ export class VideoSink {
                     return;
                 }
                 this._configure(codecFromAnnexB(picture.data) || DEFAULT_CODEC);
+            }
+            while (this._stripeOf.size >= MAX_PENDING_STRIPES) {
+                this._stripeOf.delete(this._stripeOf.keys().next().value);
             }
             this._stripeOf.set(picture.don, picture.stripe);
             this._decoder.decode(new EncodedVideoChunk({

@@ -43,6 +43,12 @@ const OVERLOAD_PICTURES = 120;
 const OVERLOAD_PACKETS = 2000;
 const OVERLOAD_MS = 2000;
 
+// Bound packets buffered while keys are derived and SRTP calls in flight,
+// so a burst cannot pin unbounded memory before the overload watchdog fires.
+const EARLY_MAX_PACKETS = 4096;
+const EARLY_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_DECRYPTING = OVERLOAD_PACKETS * 2;
+
 // The server sends sound a hundred times a second whether or not there is
 // any, so a few seconds without a single packet means it has stopped
 // sending, which a server may do without a word on the RFB connection. The
@@ -152,6 +158,7 @@ export class HpSession {
         this._lastMediaAt = null;                // last packet of either stream that verified
         this._lastSenderReport = [null, null];   // per channel: { middle, at }
         this._decrypting = 0;                    // packets handed to SRTP and not back yet
+        this._earlyBytes = 0;                    // bytes held in _early while keys derive
         this._overloadedSince = null;
     }
 
@@ -562,6 +569,7 @@ export class HpSession {
         // Datagrams that arrived while the keys were being derived.
         const early = this._early || [];
         this._early = null;
+        this._earlyBytes = 0;
         for (const data of early) this._onMedia(data);
 
         this._timeout(FIRST_FRAME_MS, () => {
@@ -578,8 +586,13 @@ export class HpSession {
         if (!this._ctx) {
             // The server may start before our keys are ready.
             if (this.state === 'offering') {
-                (this._early = this._early || []).push(data);
-                if (this._early.length > 4096) this._early.shift();
+                const early = (this._early = this._early || []);
+                early.push(data);
+                this._earlyBytes += data.byteLength || 0;
+                while (early.length > EARLY_MAX_PACKETS || this._earlyBytes > EARLY_MAX_BYTES) {
+                    const dropped = early.shift();
+                    this._earlyBytes = Math.max(0, this._earlyBytes - (dropped.byteLength || 0));
+                }
             }
             return;
         }
@@ -604,6 +617,7 @@ export class HpSession {
             return;
         }
 
+        if (this._decrypting >= MAX_DECRYPTING) return;
         this._decrypting++;
         ctx.unprotectRtp(packet).then((rtp) => {
             this._decrypting--;
