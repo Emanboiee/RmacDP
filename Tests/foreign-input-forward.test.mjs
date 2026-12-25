@@ -647,13 +647,3 @@ test('source wiring connects ForeignInputShield -> DesktopViewer -> ard.html -> 
     assert.match(mainSource, /inputShield\.resetAll\(\)/);
     assert.match(mainSource, /inputShield\.reset\(uid: userID\)/);
 });
-
-test('stable Swift build (without -D RMACDP_EXPERIMENTAL) typechecks cleanly', () => {
-    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-    const res = spawnSync('/usr/bin/swiftc', [
-        '-typecheck',
-        'Sources/DesktopViewer.swift',
-        'Sources/main.swift',
-    ], { cwd: repoRoot, encoding: 'utf8' });
-    assert.equal(res.status, 0, `stable swiftc -typecheck failed:\n${res.stderr}`);
-});

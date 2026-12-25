@@ -281,17 +281,13 @@ test('the slider, the menu and the quality list still offer the presets', () => 
 // ---------------------------------------------------------------------------
 // Wiring in the real viewer
 
-test('the override is experimental-only and the stable base stays adaptive', () => {
+test('the quality override runs after the adaptive base query', () => {
     const show = functionSlice(viewerSource, 'private func show(port: UInt16) async -> Bool');
     const adaptive = show.indexOf('URLQueryItem(name: "ardQuality", value: "adaptive")');
     assert.notEqual(adaptive, -1, 'the adaptive base query is missing');
-    const gate = show.indexOf('#if RMACDP_EXPERIMENTAL');
-    const gateEnd = show.indexOf('#endif', gate);
-    assert.ok(gate !== -1 && gateEnd !== -1, 'the experimental gate is missing');
     const override = show.indexOf('LaunchQualityDefault.queryItems');
-    assert.ok(override > gate && override < gateEnd,
-              'the quality override must stay inside the experimental gate');
-    assert.ok(adaptive < gate, 'the adaptive base must stay outside the gate');
+    assert.notEqual(override, -1, 'the quality override is missing');
+    assert.ok(adaptive < override, 'the adaptive base must precede the quality override');
 });
 
 test('the fixed-resolution recheck still runs after the query and before load', () => {

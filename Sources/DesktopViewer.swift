@@ -3,7 +3,6 @@ import Security
 import WebKit
 import OSLog
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN experimental-display-request
 /// Pure validation and launch-query construction for the experimental virtual
 /// displays. It depends on Foundation only, so the offline Swift test can
@@ -72,9 +71,7 @@ enum ExperimentalDisplayRequest {
     }
 }
 // END experimental-display-request
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN launch-quality-default
 /// Launch quality for the experimental viewer. A Standard (ordinary virtual
 /// login) session with one fixed 1920x1080@1 display starts at "thousands"
@@ -109,9 +106,7 @@ enum LaunchQualityDefault {
     }
 }
 // END launch-quality-default
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN fixed-resolution-lock
 /// For a fixed-size request the username field is pinned to the target
 /// account. Typing the console account there (or anything else) is undone:
@@ -159,9 +154,7 @@ enum FixedResolutionLock {
     }
 }
 // END fixed-resolution-lock
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN viewer-titlebar-layout
 /// Geometry for the viewer's titlebar accessory buttons (Paste, Disconnect).
 ///
@@ -195,9 +188,7 @@ enum ViewerTitlebarLayout {
     }
 }
 // END viewer-titlebar-layout
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN webkit-suspension-policy
 /// How the experimental viewer keeps WebKit from suspending the remote desktop
 /// page while its window is hidden or minimized.
@@ -268,9 +259,7 @@ enum WebKitSuspensionMitigation {
     }
 }
 // END webkit-suspension-policy
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // BEGIN idle-hibernation-policy
 /// Pure decisions for automatic low-RAM hibernation and the adaptive
 /// power-assertion budget.
@@ -327,9 +316,7 @@ enum IdleHibernationPolicy {
     }
 }
 // END idle-hibernation-policy
-#endif
 
-#if RMACDP_EXPERIMENTAL
 /// Routes the fixed-resolution observer's messages back to its viewer.
 /// Kept as a separate handler so the existing framebuffer/dual message path
 /// (and its offline deadline tests) is untouched.
@@ -346,9 +333,7 @@ private final class FixedResolutionReporter: NSObject, WKScriptMessageHandler {
         owner?.handleFixedResolutionReport(message.body)
     }
 }
-#endif
 
-#if RMACDP_EXPERIMENTAL
 // MARK: - Session progress
 final class SessionProgressView: NSView {
     private let heading = NSTextField(labelWithString: "")
@@ -431,7 +416,6 @@ final class SessionProgressView: NSView {
         action = nil
     }
 }
-#endif
 
 /// One monotonic timestamp per milestone. No polling, user data or frame history.
 final class SignInTiming {
@@ -474,7 +458,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
     }
 
-#if RMACDP_EXPERIMENTAL
     /// A fixed-resolution launch refused at the last moment. Carries the
     /// user-facing reason so it can be shown instead of a generic failure.
     struct FixedResolutionError: LocalizedError {
@@ -482,20 +465,17 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
         var errorDescription: String? { message }
     }
-#endif
 
     private static let messageName = "framebuffer"
     /// Longest wait for the relay to publish its port.
     private static let startupTimeout: TimeInterval = 5
+    /// Overridable per-instance relay handshake timeout (defaults to 5s).
+    var relayStartupTimeout: TimeInterval = DesktopViewer.startupTimeout
     private static let startupCheckTimeout: TimeInterval = 45
     /// Longest wait for the first frame after noVNC reports a live session.
     /// It starts only when the remote desktop connects, so time spent signing
     /// in or at the credentials prompt is never counted against the viewer.
-#if RMACDP_EXPERIMENTAL
     private static let firstFrameTimeout: TimeInterval = 45
-#else
-    private static let firstFrameTimeout: TimeInterval = 20
-#endif
     /// Extra time after the first-frame deadline before failing. A frame
     /// message posted just before the deadline can still be queued on the
     /// main queue behind its timer.
@@ -509,7 +489,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private static let logoutForwardTimeout: TimeInterval = 2
     private static let maxResponseBytes = 32
     private static let maxDiagnostics = 8
-#if RMACDP_EXPERIMENTAL
     private static let dualMessageName = "dualDisplays"
     /// Longest wait, after the remote desktop connects, for both a real first
     /// frame and the second display. It is independent of the first-frame
@@ -519,7 +498,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// Longest wait for a fresh frame at the requested single fixed size.
     /// Exceeding it is an explicit failure, never a silent fallback.
     private static let fixedResolutionTimeout: TimeInterval = 45
-#endif
 
     /// The same pipes and child serve both preparation and the session.
     @MainActor final class Relay {
@@ -593,7 +571,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         didSet { refreshSessionProgress() }
     }
     private func refreshSessionProgress() {
-#if RMACDP_EXPERIMENTAL
         guard !stopped, let parent = window.contentView else { return }
         if waitingForUser || connectionPhase == .disconnected || connectionPhase == .disconnecting ||
             (connectionPhase == .connected && frameSeen) {
@@ -605,11 +582,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         sessionProgress.show(in: parent, title: "\(title) · \(targetAccount)",
             message: connectionPhase == .connected ? "Connected. Waiting for the first picture…" :
                 "Starting the Screen Sharing session…")
-#endif
     }
-#if RMACDP_EXPERIMENTAL
     private let sessionProgress = SessionProgressView()
-#endif
     /// Bumped whenever the phase or a waiting dialog changes. Deadlines capture
     /// it, so one armed for an earlier connection can never fire against a
     /// later one.
@@ -620,19 +594,16 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             // A dropped connection can never deliver the logout chord: settle
             // any pending request now instead of waiting for its deadline.
             if !connectionUp { finishLogout(false) }
-#if RMACDP_EXPERIMENTAL
             // A dropped (or re-established) connection invalidates any pending
             // hibernation request and refreshes titlebar availability.
             if !connectionUp { resetIdleHibernationAttempt() } else {
                 applyViewOnlyLock()
                 updateTitlebarButtons()
             }
-#endif
         }
     }
     private var frameSeen = false {
         didSet {
-#if RMACDP_EXPERIMENTAL
             if frameSeen != oldValue {
                 refreshSessionProgress()
                 if frameSeen {
@@ -644,14 +615,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                     onFirstPicture?()
                 }
             }
-#endif
         }
     }
     private var failureReported = false
     private var closeReported = false
     private var stderrBytes = 0
     private var diagnostics: [String] = []
-#if RMACDP_EXPERIMENTAL
     private var dualMode = false
     private var dualHandlerInstalled = false
     private var dualVerified = false
@@ -674,7 +643,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     var fixedResolutionProblem: (() async -> String?)?
     var onFirstPicture: (() -> Void)?
     private var startupFailure: Error?
-#endif
     var onClose: (() -> Void)?
     /// Main's close policy. When set, `windowShouldClose` hands the decision to
     /// it and returns false; main requests any logout and then stops the
@@ -691,7 +659,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// timeout, and teardown all take it and call it exactly once.
     private var logoutCompletion: ((Bool) -> Void)?
     private var logoutDeadline: DispatchWorkItem?
-#if RMACDP_EXPERIMENTAL
     /// Experimental display requests, set by main before `start`. Empty keeps
     /// automatic sizing; one entry asks for that display; two entries ask for
     /// a second display. Each entry must be one of the supported sizes.
@@ -748,17 +715,14 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// asynchronous page or relay answer only applies when it belongs to the
     /// newest request.
     private var hibernationGeneration = 0
-#endif
 
     init(username: String, password: String? = nil, relay: Relay? = nil) {
         self.relay = relay ?? Relay()
-#if RMACDP_EXPERIMENTAL
         self.initialUsername = username
-#endif
         let configuration = WKWebViewConfiguration()
         // Persist viewer-side settings (noVNC's panel, Natural scrolling, the
-        // local-cursor and session choices) across viewer windows and the
-        // Pause Video WebKit recreation. The viewer stores them in
+        // local-cursor and session choices) across viewer windows and
+        // auto-hibernation WebKit recreation. The viewer stores them in
         // localStorage, which a non-persistent store would discard.
         configuration.websiteDataStore = .default()
         if let json = try? JSONEncoder().encode(username),
@@ -772,7 +736,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 forMainFrameOnly: true
             ))
         }
-#if RMACDP_EXPERIMENTAL
         // Keep WebContent unthrottled while the viewer window is occluded so
         // forwarded RFB macro input stays low-latency even in the background.
         Self.disableBackgroundThrottling(on: configuration.preferences)
@@ -783,15 +746,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
-#endif
-#if !RMACDP_EXPERIMENTAL
-        configuration.userContentController.addUserScript(WKUserScript(
-            source: "if (window.location.protocol === 'http:') void import(new URL('/remote-clicker.js', window.location.href).href);",
-            injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
-        ))
-#endif
-#if RMACDP_EXPERIMENTAL
         // Hide the legacy noVNC sidebar tab so it never blocks the remote screen,
         // and automatically switch from Observe to Control mode once connected
         // (preserving ardEmbeddedMode URL flags).
@@ -831,41 +785,27 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
-#endif
         webView = WKWebView(frame: .zero, configuration: configuration)
-#if RMACDP_EXPERIMENTAL
         Self.disableWindowOcclusionDetection(on: webView)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1152, height: 648),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.minSize = NSSize(width: 640, height: 360)
         window.contentAspectRatio = NSSize(width: 16, height: 9)
-#else
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                          backing: .buffered, defer: false)
-#endif
         super.init()
-#if RMACDP_EXPERIMENTAL
         installCredentials(username: username, password: password)
         lastHumanActivity = Date()
         syncLatencyActivity()
         installLocalActivityMonitor()
         scheduleIdleHibernationCheck()
-#endif
         window.title = "RmacDP — \(username)"
         window.isReleasedWhenClosed = false
-#if RMACDP_EXPERIMENTAL
         let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
         webView.frame = container.bounds
         webView.autoresizingMask = [.width, .height]
         container.addSubview(webView)
         window.contentView = container
-#else
-        window.contentView = webView
-#endif
         window.delegate = self
-#if RMACDP_EXPERIMENTAL
         if !window.setFrameUsingName("RmacDPExperimentalViewer") {
             window.center()
         }
@@ -879,7 +819,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             window.setFrame(frame, display: false)
         }
         installTitlebarAccessories()
-#endif
         webView.navigationDelegate = self
         // WKWebView takes its own configuration at init, so everything added
         // after the web view exists must go through webView.configuration.
@@ -1036,7 +975,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     var timing: SignInTiming?
 
-#if RMACDP_EXPERIMENTAL
     func installCredentials(username: String, password: String?) {
         savedPassword = password
         // Auto-submit credentials once when a password was entered in the launcher.
@@ -1086,12 +1024,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
         return viewer
     }
-#endif
 
     func start(relayPort: UInt16,
                completion: @escaping (Result<Void, Error>) -> Void) throws {
         guard !stopped else { throw StartupError.failed }
-#if RMACDP_EXPERIMENTAL
         // A nonempty request that cannot be applied is a startup error, never
         // a silent fallback to automatic sizing: that would ignore what the
         // user picked. stop() releases every hook before the error surfaces.
@@ -1101,7 +1037,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             stop()
             throw error
         }
-#endif
         startupCompletion = completion
         if relay.preparedPort == nil {
             do { try relay.configure(port: relayPort, gated: false) }
@@ -1166,7 +1101,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             self.abort("startup-timeout", message: StartupError.failed.localizedDescription)
         }
         startupDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startupTimeout, execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + relayStartupTimeout, execute: deadline)
         do {
             if relay.preparedPort != nil {
                 let writer = input.fileHandleForWriting
@@ -1217,7 +1152,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         // blacked out, came back at a non-integer scale (blurry), and nothing
         // restored the previous mode afterwards. The viewer scales whatever the
         // host is already running instead of resizing it.
-#if RMACDP_EXPERIMENTAL
         relayHTTPPort = port
         queryItems = ExperimentalDisplayRequest.queryItems(base: queryItems,
                                                            request: experimentalRequest)
@@ -1229,10 +1163,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                                                      preferThousands: preferThousands)
         // Start locked instead of leaving a gap before the first page call.
         if viewOnlyLocked { queryItems.append(URLQueryItem(name: "inputLocked", value: "true")) }
-#endif
         address.queryItems = queryItems
         guard let url = address.url else { return false }
-#if RMACDP_EXPERIMENTAL
         configureDualMode(ExperimentalDisplayRequest.isDual(experimentalRequest))
         configureFixedMode(ExperimentalDisplayRequest.singleFixedSize(experimentalRequest))
         // Last-moment recheck, immediately before the page loads. The probe
@@ -1258,7 +1190,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             sessionProgress.show(in: parent, title: "Connecting · \(targetAccount)",
                                  message: "Starting Screen Sharing…")
         }
-#endif
         expectedURL = url
         window.center()
         timing?.mark(.pageLoad)
@@ -1292,13 +1223,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             case "relay-handshake", "relay-bad-port": reason = .invalidPort
             default: reason = .failed
             }
-#if RMACDP_EXPERIMENTAL
             let failure = startupFailure ?? reason
             startupFailure = nil
             finishStartup(.failure(failure))
-#else
-            finishStartup(.failure(reason))
-#endif
             stop()
             return
         }
@@ -1366,14 +1293,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         connectionPhase = phase
         waitingForUser = dialog
         connectionEpoch += 1
-#if RMACDP_EXPERIMENTAL
         // Only a live connection can verify a second display. Leaving the
         // connected phase clears earlier evidence so a stale report cannot
         // verify the next session.
         if phase != .connected {
             resetDualVerification()
         }
-#endif
         if phase == .connecting && !dialog {
             armConnectingDeadline()
         } else {
@@ -1399,7 +1324,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         connectingDeadline = nil
     }
 
-#if RMACDP_EXPERIMENTAL
     /// Installs the dual-display report handler. The page posts
     /// `{valid, count}` from the main frame; the handler is removed at stop.
     private func configureDualMode(_ enabled: Bool) {
@@ -1603,16 +1527,13 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
         return "The remote desktop did not provide a fresh \(wanted) picture. Disconnect and reconnect, or choose Automatic."
     }
-#endif
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, !stopped else { return }
-#if RMACDP_EXPERIMENTAL
         if message.name == Self.dualMessageName {
             handleDualDisplays(message.body)
             return
         }
-#endif
         guard message.name == Self.messageName,
               let body = message.body as? [String: Any] else { return }
         let connected = (body["connected"] as? NSNumber)?.boolValue
@@ -1630,9 +1551,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             connectionUp = false
             frameSeen = false
             cancelFirstFrameDeadline()
-#if RMACDP_EXPERIMENTAL
             resetDualVerification()
-#endif
             return
         }
         // A zero dimension is a layout placeholder, so it can never prove
@@ -1647,26 +1566,16 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             } else {
                 armFirstFrameDeadline()
             }
-#if RMACDP_EXPERIMENTAL
             dualCheckpoint()
-#endif
         } else if drewFrame && !frameSeen {
             frameSeen = true
             cancelFirstFrameDeadline()
-#if RMACDP_EXPERIMENTAL
             dualCheckpoint()
-#endif
         }
         guard hasSize else { return }
-#if RMACDP_EXPERIMENTAL
         remotePixelSize = (width, height)
-#endif
         let title = "\(width) × \(height)"
-#if RMACDP_EXPERIMENTAL
         window.subtitle = dualSubtitle(for: title)
-#else
-        window.subtitle = "Remote display \(title)"
-#endif
         logger.notice("Remote framebuffer \(title, privacy: .public)")
     }
 
@@ -1676,7 +1585,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         NSApp.activate(ignoringOtherApps: true)
     }
 
-#if RMACDP_EXPERIMENTAL
     private func installTitlebarAccessories() {
         let pasteBtn = NSButton(title: "Paste", target: self, action: #selector(pasteClipboardToRemote))
         pasteBtn.bezelStyle = .texturedRounded
@@ -1782,7 +1690,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-#if RMACDP_EXPERIMENTAL
         noteHumanActivity()
         if IdleHibernationPolicy.shouldWakeOnWindowFocus(
             webViewHibernated: webViewHibernated,
@@ -1790,7 +1697,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             autoHibernated = false
             wakeFromHibernation()
         }
-#endif
         if autoSyncClipboard {
             syncLocalClipboardToRemote()
         }
@@ -1798,13 +1704,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     func windowDidResignKey(_ notification: Notification) {
-#if RMACDP_EXPERIMENTAL
         syncLatencyActivity()
-#endif
         onFocusChanged?(false)
     }
 
-#if RMACDP_EXPERIMENTAL
     func windowDidMiniaturize(_ notification: Notification) {
         miniaturizedSince = Date()
         syncLatencyActivity()
@@ -1895,7 +1798,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             beginIdleHibernation()
         }
     }
-#endif
 
     private func syncLocalClipboardToRemote(force: Bool = false, completion: (() -> Void)? = nil) {
         guard !stopped, connectionUp, !webViewHibernated, let webView else {
@@ -2256,7 +2158,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
         let configuration = WKWebViewConfiguration()
         // Same persistent store as the initial viewer so settings chosen in
-        // the noVNC panel survive Pause Video / Resume.
+        // the noVNC panel survive hibernation / resume.
         configuration.websiteDataStore = .default()
         if let json = try? JSONEncoder().encode(initialUsername),
            let literal = String(data: json, encoding: .utf8) {
@@ -2363,7 +2265,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }.resume()
     }
 
-#endif
 
     /// Sends a two-stage RFB logout sequence: first it proves the remote
     /// session belongs to `targetAccount`, then it forwards one
@@ -2384,14 +2285,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             completion(false)
             return
         }
-#if RMACDP_EXPERIMENTAL
         // A hibernated viewer has no WebKit page to forward the chord. Report
         // it as undelivered so main's native logout fallback can handle it.
         guard !webViewHibernated else {
             completion(false)
             return
         }
-#endif
         guard let webView else {
             completion(false)
             return
@@ -2500,10 +2399,8 @@ enum LogoutDelivery {
     func stop() {
         guard !stopped else { return }
         stopped = true
-#if RMACDP_EXPERIMENTAL
         sessionProgress.hide()
         onFirstPicture = nil
-#endif
         // The close policy and any pending logout cannot outlive the page:
         // release the handler and settle the request once, as a failure,
         // before the web view is torn down.
@@ -2514,7 +2411,6 @@ enum LogoutDelivery {
         startupCompletion = nil
         cancelFirstFrameDeadline()
         cancelConnectingDeadline()
-#if RMACDP_EXPERIMENTAL
         idleHibernateTimer?.invalidate()
         idleHibernateTimer = nil
         if let localActivityMonitor {
@@ -2543,7 +2439,6 @@ enum LogoutDelivery {
         // Titlebar buttons must go inert and any pending hibernation claim is
         // dropped with the session; late answers are invalidated by the bump.
         resetIdleHibernationAttempt()
-#endif
         output.fileHandleForReading.readabilityHandler = nil
         errorOutput.fileHandleForReading.readabilityHandler = nil
         process.terminationHandler = nil
@@ -2584,9 +2479,7 @@ enum LogoutDelivery {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         if expectedURL != nil { timing?.mark(.pageReady) }
-#if RMACDP_EXPERIMENTAL
         applyViewOnlyLock()
-#endif
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

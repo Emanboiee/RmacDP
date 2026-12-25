@@ -61,7 +61,7 @@ function resetLogs() {
 }
 
 function run(script, arguments_ = [], extraEnvironment = {}) {
-    if (script === 'build-experimental.sh') arguments_ = ['--system-node', ...arguments_];
+    if (script === 'build-app.sh') arguments_ = ['--system-node', ...arguments_];
     const environment = {
         ...process.env,
         HOME: home,
@@ -96,7 +96,7 @@ before(() => {
     for (const ent of ['RmacDP.entitlements.plist', 'LogoutAgent.entitlements.plist', 'Node.entitlements.plist']) {
         fs.copyFileSync(path.join(repository, 'Sources', ent), path.join(copy, 'Sources', ent));
     }
-    for (const file of ['build-app.sh', 'build-experimental.sh', 'build-logout-agent.sh', 'signing-identity.sh']) {
+    for (const file of ['build-app.sh', 'build-logout-agent.sh', 'signing-identity.sh']) {
         fs.copyFileSync(path.join(repository, file), path.join(copy, file));
         fs.chmodSync(path.join(copy, file), 0o755);
     }
@@ -116,7 +116,12 @@ before(() => {
                     '#!/bin/sh\n# bundled lite desktop marker\nexit 0\n');
     writeExecutable(path.join(copy, 'Sources', 'rmacdp-logout'),
                     '#!/bin/sh\n# bundled helper marker\nexit 0\n');
-    fs.mkdirSync(path.join(copy, 'Vendor', 'noVNC-ARD'), { recursive: true });
+    fs.mkdirSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'ard', 'hp', 'vendor', 'libav', 'sources'), { recursive: true });
+    fs.writeFileSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'ard', 'hp', 'vendor', 'libav', 'sources', 'ffmpeg-9.0.tar.xz'), 'tarball\n');
+    fs.mkdirSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'ard', 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'ard', 'tests', 'test.dummy.js'), '// vendor test\n');
+    fs.mkdirSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'noVNC', 'app', 'locale'), { recursive: true });
+    fs.writeFileSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'noVNC', 'app', 'locale', 'de.json'), '{}\n');
     fs.writeFileSync(path.join(copy, 'Vendor', 'noVNC-ARD', 'README.md'), 'scratch vendor\n');
 
     createAgent();
@@ -168,10 +173,18 @@ test('the viewer bundles the logout setup and leaves the independent agent alone
     const originalHash = sha256(agentExecutable());
     const originalMtime = fs.statSync(agentExecutable()).mtimeMs;
 
-    const result = run('build-experimental.sh');
+    const result = run('build-app.sh');
     assert.equal(result.status, 0, result.stderr);
 
     const built = path.join(copy, 'dist', 'RmacDP.app');
+    const bundledVendor = path.join(built, 'Contents', 'Resources', 'noVNC-ARD');
+    assert.ok(fs.existsSync(path.join(bundledVendor, 'README.md')), 'runtime vendor files must remain bundled');
+    assert.ok(!fs.existsSync(path.join(bundledVendor, 'ard', 'hp', 'vendor', 'libav', 'sources')),
+              'LGPL source tarballs must be excluded from the app bundle');
+    assert.ok(!fs.existsSync(path.join(bundledVendor, 'ard', 'tests')),
+              'vendor unit tests must be excluded from the app bundle');
+    assert.ok(!fs.existsSync(path.join(bundledVendor, 'noVNC', 'app', 'locale')),
+              'unused noVNC locale files must be excluded from the app bundle');
     for (const icon of ['RmacDPDark.icns', 'RmacDPLight.icns']) {
         assert.equal(sha256(path.join(built, 'Contents', 'Resources', icon)),
                      sha256(path.join(repository, 'Sources', 'Icons', icon)));
@@ -231,7 +244,7 @@ test('a missing agent is built once and bundled', () => {
     resetLogs();
     fs.rmSync(path.join(copy, 'RmacDP Logout Agent.app'), { recursive: true, force: true });
 
-    const result = run('build-experimental.sh');
+    const result = run('build-app.sh');
     assert.equal(result.status, 0, result.stderr);
     assert.match(readLog(swiftcLog), /LogoutAgent\/main\.swift/);
     assert.ok(fs.existsSync(agentExecutable()));
@@ -247,7 +260,7 @@ test('a stale agent stops the viewer build instead of being rebuilt', () => {
     try {
         const future = new Date(Date.now() + 60_000);
         fs.utimesSync(source, future, future);
-        const result = run('build-experimental.sh');
+        const result = run('build-app.sh');
         assert.notEqual(result.status, 0);
         assert.match(result.stderr, /build-logout-agent\.sh/);
         assert.equal(sha256(agentExecutable()), hash);
@@ -260,7 +273,7 @@ test('a stale agent stops the viewer build instead of being rebuilt', () => {
 test('an explicit identity reaches the viewer and the agent', () => {
     resetLogs();
     createAgent();
-    const viewer = run('build-experimental.sh', [], { RMACDP_SIGN_IDENTITY: identities[0] });
+    const viewer = run('build-app.sh', [], { RMACDP_SIGN_IDENTITY: identities[0] });
     assert.equal(viewer.status, 0, viewer.stderr);
     const agent = run('build-logout-agent.sh', [], { RMACDP_SIGN_IDENTITY: identities[0] });
     assert.equal(agent.status, 0, agent.stderr);
@@ -279,7 +292,7 @@ test('a saved identity is used when the environment is silent', () => {
                       { RMACDP_SIGNING_CONFIG: config });
     assert.equal(saved.status, 0, saved.stderr);
 
-    const viewer = run('build-experimental.sh', [], { RMACDP_SIGNING_CONFIG: config });
+    const viewer = run('build-app.sh', [], { RMACDP_SIGNING_CONFIG: config });
     assert.equal(viewer.status, 0, viewer.stderr);
     assert.match(readLog(codesignLog), /--sign Apple Development: Other Person \(TEAM2\)/);
 });
@@ -291,7 +304,7 @@ test('an invalid identity stops the build before the app is replaced', () => {
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     fs.writeFileSync(marker, 'previous build\n');
 
-    const result = run('build-experimental.sh', [], { RMACDP_SIGN_IDENTITY: 'No Such Identity' });
+    const result = run('build-app.sh', [], { RMACDP_SIGN_IDENTITY: 'No Such Identity' });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /not a valid code-signing identity/);
     assert.equal(fs.readFileSync(marker, 'utf8'), 'previous build\n');

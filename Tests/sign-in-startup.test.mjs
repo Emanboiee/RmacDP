@@ -79,7 +79,8 @@ while Date() < limit && (result.isEmpty || (result == "ok" && !timing.summary.co
 viewer.stop()
 print(result, timing.summary)
 `);
-    execFileSync('swiftc',['-O','-D','RMACDP_EXPERIMENTAL','DesktopViewer.swift','main.swift','-o','check'],{cwd:dir});
+    const swiftFlags = process.env.RMACDP_BENCH_STARTUP === '1' ? ['-O'] : [];
+    execFileSync('swiftc',[...swiftFlags,'DesktopViewer.swift','main.swift','-o','check'],{cwd:dir});
     if (process.env.RMACDP_BENCH_STARTUP === '1') {
         for (let i = 0; i < 5; ++i) {
             for (const mode of i % 2 ? ['prepare','serial'] : ['serial','prepare']) {

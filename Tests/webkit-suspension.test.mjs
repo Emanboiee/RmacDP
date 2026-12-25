@@ -203,21 +203,10 @@ const occlusion = between(viewerSource, 'private static func disableWindowOcclus
 const throttling = between(viewerSource, 'private static func disableBackgroundThrottling',
                            '/// Forwards a synthetic input event');
 
-test('the mitigation is experimental-only', () => {
-    const start = viewerSource.indexOf('// BEGIN webkit-suspension-policy');
-    assert.notEqual(start, -1);
-    const gate = viewerSource.lastIndexOf('#if RMACDP_EXPERIMENTAL', start);
-    assert.notEqual(gate, -1);
-    assert.ok(!viewerSource.slice(gate, start).includes('#endif'),
-              'the policy block must be inside the experimental gate');
-
-    const call = viewerSource.indexOf(
-        'Self.disableBackgroundThrottling(on: configuration.preferences)');
-    assert.notEqual(call, -1);
-    const callGate = viewerSource.lastIndexOf('#if RMACDP_EXPERIMENTAL', call);
-    const callEnd = viewerSource.indexOf('#endif', callGate);
-    assert.ok(call > callGate && call < callEnd,
-              'the mitigation call must stay inside the experimental gate');
+test('the suspension mitigation policy and call are wired in DesktopViewer', () => {
+    assert.notEqual(viewerSource.indexOf('// BEGIN webkit-suspension-policy'), -1);
+    assert.notEqual(viewerSource.indexOf(
+        'Self.disableBackgroundThrottling(on: configuration.preferences)'), -1);
 });
 
 test('the public policy is only set behind the macOS 14 availability guard', () => {
