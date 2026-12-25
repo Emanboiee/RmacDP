@@ -1819,6 +1819,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             autoHibernated = false
             wakeFromHibernation()
         }
+        // A viewer can become ready while it is already focused (initial
+        // connect, or waking from hibernation). Sync now so Auto-sync does
+        // not wait for another focus change that may never come.
+        if autoSyncClipboard {
+            syncLocalClipboardToRemote()
+        }
     }
 
     private func installLocalActivityMonitor() {
@@ -2331,7 +2337,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             URLQueryItem(name: "showArdScreenLock", value: "false"),
         ]
         queryItems = LaunchQualityDefault.queryItems(base: queryItems,
-                                                     request: nil,
+                                                     request: experimentalRequest,
                                                      preferThousands: preferThousands)
         // Re-apply View Only after the WebView is recreated on wake.
         if viewOnlyLocked { queryItems.append(URLQueryItem(name: "inputLocked", value: "true")) }
