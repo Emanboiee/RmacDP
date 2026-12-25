@@ -1,22 +1,21 @@
-// Offline tests for the Pause Video titlebar accessory.
+// Offline wiring tests for the viewer's titlebar accessories and automatic
+// low-RAM hibernation.
 //
-// The geometry/state block marked `pause-video-titlebar` in
-// Sources/DesktopViewer.swift is extracted and compiled with AppKit. The
-// harness measures the real NSButton for both titles, lays it out with the
-// real container constraints, and drives the confirmation reducer through
-// connect, reconnect, refusal, and stop cases. No window is created or shown,
-// no app is built or launched, and no remote session is involved.
+// The manual "Pause Video" titlebar button and its Pause/Resume UI were
+// removed: WebKit hibernation now runs automatically from the idle/minimize
+// policy, and the placeholder's Resume button wakes it manually. These tests
+// are pure JavaScript source checks so they run offline on any platform.
 
-import test, { before, after } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const viewerSource = fs.readFileSync(path.join(root, 'Sources/DesktopViewer.swift'), 'utf8');
+const ardHtmlSource = fs.readFileSync(path.join(root, 'Vendor/noVNC-ARD/ard.html'), 'utf8');
+const ardPatchSource = fs.readFileSync(path.join(root, 'Vendor/noVNC-ARD/ard/ard-patch.js'), 'utf8');
 
 function markedBlock(source, name) {
     const match = source.match(
@@ -25,300 +24,165 @@ function markedBlock(source, name) {
     return match[1];
 }
 
-const titlebarBlock = markedBlock(viewerSource, 'pause-video-titlebar');
-
-// ---------------------------------------------------------------------------
-// Swift harness
-
-const harnessSource = `
-import AppKit
-
-${titlebarBlock}
-
-func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data(("FAIL: " + message + "\\n").utf8))
-    exit(1)
-}
-
-func makeButton() -> NSButton {
-    let button = NSButton(title: PauseVideoTitlebar.pauseTitle, target: nil, action: nil)
-    button.bezelStyle = .texturedRounded
-    button.controlSize = .small
-    button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-    button.imagePosition = .imageLeading
-    return button
-}
-
-func apply(_ button: NSButton, paused: Bool) {
-    let title = paused ? PauseVideoTitlebar.resumeTitle : PauseVideoTitlebar.pauseTitle
-    button.title = title
-    button.image = NSImage(systemSymbolName: paused ? "play.fill" : "pause.fill",
-                           accessibilityDescription: title)
-}
-
-let arguments = Array(CommandLine.arguments.dropFirst())
-guard let mode = arguments.first else { fail("missing mode") }
-
-switch mode {
-case "measure":
-    let button = makeButton()
-    var widths: [CGFloat] = []
-    for paused in [false, true] {
-        apply(button, paused: paused)
-        let size = button.intrinsicContentSize
-        guard size.width > 0, size.height > 0 else { fail("empty intrinsic size") }
-        widths.append(size.width)
-        print((paused ? "resume" : "pause") + "=" + String(Double(size.width))
-              + "x" + String(Double(size.height)))
-    }
-    print("container=" + String(Int(PauseVideoTitlebar.containerWidth(buttonWidths: widths)))
-          + "x" + String(Int(PauseVideoTitlebar.height)))
-case "layout":
-    let button = makeButton()
-    let widths = [false, true].map { paused -> CGFloat in
-        apply(button, paused: paused)
-        return button.intrinsicContentSize.width
-    }
-    let container = NSView(frame: NSRect(
-        x: 0, y: 0,
-        width: PauseVideoTitlebar.containerWidth(buttonWidths: widths),
-        height: PauseVideoTitlebar.height))
-    PauseVideoTitlebar.install(button: button, in: container)
-    for paused in [false, true] {
-        apply(button, paused: paused)
-        container.layoutSubtreeIfNeeded()
-        let frame = button.frame
-        let bounds = container.bounds
-        let alignment = button.alignmentRectInsets
-        guard frame.minX >= PauseVideoTitlebar.leadingInset - alignment.left - 0.5 else {
-            fail("leading edge clipped: " + String(describing: frame))
-        }
-        guard frame.maxX <= bounds.maxX - PauseVideoTitlebar.trailingInset
-                + alignment.right + 0.5 else {
-            fail("trailing edge clipped: " + String(describing: frame))
-        }
-        guard frame.minX >= 0, frame.maxX <= bounds.maxX,
-              frame.minY >= 0, frame.maxY <= bounds.maxY else {
-            fail("button leaves the container: " + String(describing: frame))
-        }
-        guard frame.width >= button.intrinsicContentSize.width - 0.5 else {
-            fail("button narrower than its content: " + String(describing: frame))
-        }
-        print((paused ? "resume" : "pause") + "=ok")
-    }
-case "accessory":
-    let container = NSView(frame: NSRect(x: 0, y: 0,
-                                        width: PauseVideoTitlebar.minimumWidth,
-                                        height: PauseVideoTitlebar.height))
-    let accessory = NSTitlebarAccessoryViewController()
-    accessory.view = container
-    accessory.layoutAttribute = .trailing
-    guard accessory.layoutAttribute == .trailing else { fail("accessory is not trailing") }
-    guard accessory.view === container else { fail("accessory lost its container") }
-    print("accessory=trailing")
-case "confirm":
-    guard arguments.count == 5 else { fail("confirm needs 4 flags") }
-    let requested = arguments[1] == "true"
-    let page = arguments[2] == "true"
-    let up = arguments[3] == "true"
-    let stopped = arguments[4] == "true"
-    switch PauseVideoTitlebar.confirmation(requested: requested, pageConfirmed: page,
-                                          connectionUp: up, stopped: stopped) {
-    case .paused: print("paused")
-    case .resumed: print("resumed")
-    case .rejected: print("rejected")
-    }
-case "proofs":
-    guard arguments.count == 6 else { fail("proofs needs 5 flags") }
-    let complete = PauseVideoTitlebar.proofsComplete(
-        frameSeen: arguments[1] == "true",
-        dualMode: arguments[2] == "true",
-        dualVerified: arguments[3] == "true",
-        fixedMode: arguments[4] == "true",
-        fixedVerified: arguments[5] == "true")
-    print(complete ? "complete" : "incomplete")
-case "enabled":
-    guard arguments.count == 9 else { fail("enabled needs 8 flags") }
-    let enabled = PauseVideoTitlebar.buttonEnabled(
-        stopped: arguments[1] == "true",
-        connectionUp: arguments[2] == "true",
-        paused: arguments[3] == "true",
-        frameSeen: arguments[4] == "true",
-        dualMode: arguments[5] == "true",
-        dualVerified: arguments[6] == "true",
-        fixedMode: arguments[7] == "true",
-        fixedVerified: arguments[8] == "true")
-    print(enabled ? "enabled" : "disabled")
-case "width":
-    let widths = arguments.dropFirst().map { CGFloat(Double($0) ?? 0) }
-    print(String(Int(PauseVideoTitlebar.containerWidth(buttonWidths: Array(widths)))))
-default:
-    fail("unknown mode: " + mode)
-}
-`;
-
-let temporaryDirectory;
-let harness;
-
-before(() => {
-    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'rmacdp-pause-titlebar-'));
-    const sourcePath = path.join(temporaryDirectory, 'PauseTitlebarHarness.swift');
-    harness = path.join(temporaryDirectory, 'pause-titlebar-harness');
-    fs.writeFileSync(sourcePath, harnessSource);
-    const compiled = spawnSync('/usr/bin/swiftc', [sourcePath, '-o', harness],
-                               { encoding: 'utf8' });
-    assert.equal(compiled.status, 0, `swiftc failed:\n${compiled.stderr}`);
-});
-
-after(() => {
-    if (temporaryDirectory) {
-        fs.rmSync(temporaryDirectory, { recursive: true, force: true });
-    }
-});
-
-function run(...arguments_) {
-    const result = spawnSync(harness, arguments_, { encoding: 'utf8' });
-    assert.equal(result.status, 0,
-                 `harness ${arguments_.join(' ')} failed:\n${result.stderr}`);
-    return result.stdout.trim() === '' ? [] : result.stdout.trim().split('\n');
+function between(source, startMarker, endMarker) {
+    const start = source.indexOf(startMarker);
+    assert.notEqual(start, -1, `missing ${startMarker}`);
+    const end = source.indexOf(endMarker, start);
+    assert.notEqual(end, -1, `missing ${endMarker} after ${startMarker}`);
+    return source.slice(start, end);
 }
 
 // ---------------------------------------------------------------------------
-// Container width
+// Manual Pause Video UI is gone
 
-test('container width never falls below the stable minimum', () => {
-    assert.equal(run('width')[0], '128');
-    assert.equal(run('width', '10', '20')[0], '128');
-});
-
-test('container width grows past the minimum for a wide state', () => {
-    // 200 + leading 4 + trailing 8, rounded up.
-    assert.equal(run('width', '200')[0], '212');
-    assert.equal(run('width', '199.5')[0], '212');
-});
-
-// ---------------------------------------------------------------------------
-// Real AppKit sizing and layout (views only, no window, nothing shown)
-
-test('real NSButton intrinsics fit the measured container', () => {
-    const lines = run('measure');
-    const values = Object.fromEntries(lines.map((line) => {
-        const [name, size] = line.split('=');
-        const [width, height] = size.split('x').map(Number);
-        return [name, { width, height }];
-    }));
-    assert.ok(values.pause.width > 0 && values.resume.width > 0);
-    assert.ok(values.container.width >= values.pause.width + 4 + 8);
-    assert.ok(values.container.width >= values.resume.width + 4 + 8);
-    assert.ok(values.container.height >= Math.max(values.pause.height, values.resume.height));
-});
-
-test('both titles lay out inside the container without clipping', () => {
-    assert.deepEqual(run('layout'), ['pause=ok', 'resume=ok']);
-});
-
-test('the accessory keeps its container and stays trailing', () => {
-    assert.deepEqual(run('accessory'), ['accessory=trailing']);
+test('manual Pause Video titlebar button and state are removed', () => {
+    for (const token of [
+        'PauseVideoTitlebar', 'pauseVideoButton', 'toggleManualVideoPause',
+        'resetManualVideoPause', 'setVideoPaused(', 'manualVideoPaused',
+        'applyPauseVideoButtonContent', 'updatePauseVideoButton',
+        'installPauseVideoAccessory', 'rmacdp.pauseVideo',
+    ]) {
+        assert.ok(!viewerSource.includes(token),
+                  `DesktopViewer.swift must not contain ${token}`);
+    }
+    assert.doesNotMatch(viewerSource, /NSButton\(title:\s*"Pause Video"/);
+    assert.doesNotMatch(viewerSource, /NSButton\(title:\s*"Resume Video"[^)]*toggleManualVideoPause/);
 });
 
 // ---------------------------------------------------------------------------
-// Confirmation reducer: connect, reconnect, refusal, stop
+// Remaining titlebar accessories (Paste, Disconnect)
 
-test('a confirmed page answer is the only source of a pause state', () => {
-    assert.equal(run('confirm', 'true', 'true', 'true', 'false')[0], 'paused');
-    assert.equal(run('confirm', 'false', 'true', 'true', 'false')[0], 'resumed');
+test('Paste and Disconnect titlebar accessories use the measured layout helper', () => {
+    const layout = markedBlock(viewerSource, 'viewer-titlebar-layout');
+    assert.match(layout, /static func containerWidth\(buttonWidths: \[CGFloat\]\) -> CGFloat/);
+    assert.match(layout, /static func install\(button: NSButton, in container: NSView\)/);
+    assert.match(layout, /button\.translatesAutoresizingMaskIntoConstraints = false/);
+
+    const install = between(viewerSource, 'private func installTitlebarAccessories() {',
+                            '@objc private func disconnectFromTitlebar()');
+    assert.match(install, /#selector\(pasteClipboardToRemote\)/);
+    assert.match(install, /#selector\(disconnectFromTitlebar\)/);
+    assert.match(install, /setAccessibilityIdentifier\("rmacdp\.pasteClipboard"\)/);
+    assert.match(install, /setAccessibilityIdentifier\("rmacdp\.disconnectViewer"\)/);
+    assert.match(install, /ViewerTitlebarLayout\.containerWidth\(buttonWidths:/);
+    assert.match(install, /ViewerTitlebarLayout\.install\(button: pasteBtn, in: pasteContainer\)/);
+    assert.match(install, /ViewerTitlebarLayout\.install\(button: disconnectBtn, in: disconnectContainer\)/);
+    assert.match(install, /pasteAccessory\.layoutAttribute = \.trailing/);
+    assert.match(install, /disconnectAccessory\.layoutAttribute = \.trailing/);
+    assert.match(viewerSource, /installTitlebarAccessories\(\)/);
+    assert.doesNotMatch(install, /NSButton\(title:\s*"Pause Video"/);
 });
 
-test('a dropped connection or stopped viewer rejects the answer', () => {
-    assert.equal(run('confirm', 'true', 'true', 'false', 'false')[0], 'rejected');
-    assert.equal(run('confirm', 'true', 'true', 'true', 'true')[0], 'rejected');
+test('Paste stays enabled while connected and not hibernated', () => {
+    const update = between(viewerSource, 'private func updateTitlebarButtons() {',
+                           'private func resetIdleHibernationAttempt');
+    assert.match(update, /pasteClipboardButton\?\.isEnabled = !stopped && connectionUp && !webViewHibernated/);
+    assert.match(update, /disconnectTitlebarButton\?\.isEnabled = !stopped/);
+
+    const paste = between(viewerSource, '@objc func pasteClipboardToRemote() {',
+                          '/// Invokes a private single-BOOL WebKit setter');
+    assert.match(paste, /guard !stopped, connectionUp, !webViewHibernated else \{ return \}/);
 });
 
-test('a page that refuses the call rejects the answer', () => {
-    assert.equal(run('confirm', 'true', 'false', 'true', 'false')[0], 'rejected');
-    assert.equal(run('confirm', 'false', 'false', 'true', 'false')[0], 'rejected');
-});
-
-// ---------------------------------------------------------------------------
-// Source wiring
-
-test('the accessory installs the measured frame instead of a magic size', () => {
+test('viewer shortcuts stay enabled unless hibernated', () => {
     assert.match(viewerSource,
-                 /width: PauseVideoTitlebar\.containerWidth\(buttonWidths: widths\)/);
-    assert.match(viewerSource, /height: PauseVideoTitlebar\.height/);
-    assert.match(viewerSource, /PauseVideoTitlebar\.install\(button: button, in: container\)/);
-    assert.match(viewerSource, /accessory\.layoutAttribute = \.trailing/);
-    assert.match(viewerSource, /window\.addTitlebarAccessoryViewController\(accessory\)/);
-    assert.doesNotMatch(viewerSource,
-                        /container\.translatesAutoresizingMaskIntoConstraints\s*=\s*false/);
+                 /NSApp\.isActive && window\.isKeyWindow && connectionUp && !webViewHibernated && !stopped/);
 });
 
-test('the button is labelled, hinted, and identified for assistive tech', () => {
-    assert.match(viewerSource, /setAccessibilityIdentifier\("rmacdp\.pauseVideo"\)/);
-    assert.match(viewerSource, /setAccessibilityHelp\(/);
-    assert.match(viewerSource, /setAccessibilityLabel\(title\)/);
-    assert.match(viewerSource, /button\.toolTip =/);
-    assert.match(viewerSource, /accessibilityDescription: title/);
+// ---------------------------------------------------------------------------
+// Automatic low-RAM hibernation wiring
+
+test('idle hibernation policy drives beginIdleHibernation', () => {
+    const policy = markedBlock(viewerSource, 'idle-hibernation-policy');
+    assert.match(policy, /shouldHibernateIdle/);
+    assert.match(policy, /shouldWakeOnWindowFocus/);
+    assert.match(policy, /shouldHoldLatencyActivity/);
+    assert.doesNotMatch(policy, /manualVideoPaused/);
+    assert.doesNotMatch(policy, /PauseVideoTitlebar/);
+
+    const tick = between(viewerSource, '@objc private func idleHibernationTick() {',
+                         'private func syncLocalClipboardToRemote');
+    assert.match(tick, /IdleHibernationPolicy\.shouldHibernateIdle\(/);
+    assert.match(tick, /beginIdleHibernation\(\)/);
+    assert.doesNotMatch(tick, /setVideoPaused|manualVideoPaused/);
 });
 
-test('a stale page answer can never relabel a reconnect', () => {
-    assert.match(viewerSource, /pauseToggleGeneration \+= 1/);
-    assert.match(viewerSource, /self\.pauseToggleGeneration == generation/);
-    assert.match(viewerSource, /if !connectionUp \{ resetManualVideoPause\(\) \}/);
-    assert.match(viewerSource, /PauseVideoTitlebar\.confirmation\(/);
-    assert.match(viewerSource, /case \.rejected:/);
-    assert.match(viewerSource, /resetManualVideoPause\(\)/);
+test('beginIdleHibernation pauses page video before exporting hibernate state', () => {
+    const begin = between(viewerSource, 'private func beginIdleHibernation() {',
+                          'private func hibernateWebViewIfPossible');
+    assert.match(begin, /IdleHibernationPolicy\.shouldHibernateIdle\(/);
+    assert.match(begin, /idleHibernationInFlight = true/);
+    assert.match(begin, /autoHibernated = true/);
+    assert.match(begin, /hibernationGeneration \+= 1/);
+    assert.match(begin, /__rmacdpSetVideoPaused && window\.__rmacdpSetVideoPaused\(true\)/);
+    assert.match(begin, /__rmacdpSetLocalViewOnly && window\.__rmacdpSetLocalViewOnly\(true\)/);
+    assert.match(begin, /hibernateWebViewIfPossible\(generation: generation\)/);
+    assert.match(begin, /resetIdleHibernationAttempt\(resumePageVideo: true\)/);
 });
 
-test('pause needs a first frame before it can suspend anything', () => {
-    assert.equal(run('proofs', 'false', 'false', 'false', 'false', 'false')[0], 'incomplete');
-    assert.equal(run('proofs', 'true', 'false', 'false', 'false', 'false')[0], 'complete');
+test('hibernate export posts relay state and wakes through the wake endpoint', () => {
+    const hibernate = between(viewerSource, 'private func hibernateWebViewIfPossible(generation: Int) {',
+                              'private func enterWebViewHibernation()');
+    assert.match(hibernate, /__rmacdpExportHibernateState && window\.__rmacdpExportHibernateState\(\)/);
+    assert.match(hibernate, /path: "\/__rmacdp\/hibernate"/);
+    assert.match(hibernate, /self\.hibernationGeneration == generation/);
+    assert.match(hibernate, /self\.enterWebViewHibernation\(\)/);
+    assert.match(hibernate, /resetIdleHibernationAttempt\(resumePageVideo: true\)/);
+
+    const wake = between(viewerSource, 'private func wakeFromHibernation() {',
+                         'private func recreateWebViewAndReconnect');
+    assert.match(wake, /path: "\/__rmacdp\/wake"/);
+    assert.match(wake, /hibernationGeneration \+= 1/);
+    assert.match(wake, /self\.hibernationGeneration == generation/);
+    assert.match(wake, /recreateWebViewAndReconnect\(port: port, token: token\)/);
 });
 
-test('pause waits for the second display in dual mode', () => {
-    assert.equal(run('proofs', 'true', 'true', 'false', 'false', 'false')[0], 'incomplete');
-    assert.equal(run('proofs', 'true', 'true', 'true', 'false', 'false')[0], 'complete');
+test('hibernate placeholder explains auto-pause and its Resume button wakes manually', () => {
+    const placeholder = between(viewerSource, 'private func showHibernatePlaceholder() {',
+                                '@objc private func wakeFromOverlay()');
+    assert.match(placeholder, /Video is auto-paused to save memory while macro input keeps running\./);
+    assert.match(placeholder, /NSButton\(title: "Resume Video",\s*target: self, action: #selector\(wakeFromOverlay\)\)/);
+    assert.doesNotMatch(placeholder, /toggleManualVideoPause/);
+
+    const overlay = between(viewerSource, '@objc private func wakeFromOverlay() {',
+                            'private func wakeFromHibernation()');
+    assert.match(overlay, /autoHibernated = false/);
+    assert.match(overlay, /wakeFromHibernation\(\)/);
 });
 
-test('pause waits for the fixed size in fixed mode', () => {
-    assert.equal(run('proofs', 'true', 'false', 'false', 'true', 'false')[0], 'incomplete');
-    assert.equal(run('proofs', 'true', 'false', 'false', 'true', 'true')[0], 'complete');
+test('focus and un-minimize wake an auto-hibernated viewer', () => {
+    const becomeKey = between(viewerSource, 'func windowDidBecomeKey(_ notification: Notification) {',
+                              'func windowDidResignKey');
+    assert.match(becomeKey, /IdleHibernationPolicy\.shouldWakeOnWindowFocus\(/);
+    assert.match(becomeKey, /autoHibernated = false\s*wakeFromHibernation\(\)/);
+
+    const deminiaturize = between(viewerSource, 'func windowDidDeminiaturize(_ notification: Notification) {',
+                                  'private func installLocalActivityMonitor');
+    assert.match(deminiaturize, /IdleHibernationPolicy\.shouldWakeOnWindowFocus\(/);
+    assert.match(deminiaturize, /autoHibernated = false\s*wakeFromHibernation\(\)/);
 });
 
-test('the pause button only enables once pausing cannot hide a pending proof', () => {
-    // Connected and unpaused without proofs: disabled.
-    assert.equal(run('enabled', 'false', 'true', 'false',
-                     'false', 'false', 'false', 'false', 'false')[0], 'disabled');
-    // First frame in: enabled for a stable session.
-    assert.equal(run('enabled', 'false', 'true', 'false',
-                     'true', 'false', 'false', 'false', 'false')[0], 'enabled');
-    // Paused: Resume stays available even after a proof is lost.
-    assert.equal(run('enabled', 'false', 'true', 'true',
-                     'true', 'true', 'false', 'false', 'false')[0], 'enabled');
-    // Disconnected or stopped: disabled even while paused.
-    assert.equal(run('enabled', 'false', 'false', 'true',
-                     'true', 'false', 'false', 'false', 'false')[0], 'disabled');
-    assert.equal(run('enabled', 'true', 'true', 'true',
-                     'true', 'false', 'false', 'false', 'false')[0], 'disabled');
+test('hibernated viewer settles logout immediately for native fallback', () => {
+    const logout = between(viewerSource, 'func requestLogoutShortcut(completion: @escaping (Bool) -> Void) {',
+                           'private func forwardLogoutShortcut()');
+    assert.match(logout, /guard !webViewHibernated else \{\s*completion\(false\)\s*return\s*\}/);
 });
 
-test('pause never cancels a loss deadline and resume re-arms what is unverified', () => {
-    const start = viewerSource.indexOf('func toggleManualVideoPause');
-    const toggle = viewerSource.slice(start,
-                                      viewerSource.indexOf('private static func invokeBoolSetter'));
-    assert.match(toggle, /PauseVideoTitlebar\.proofsComplete\(/);
-    assert.doesNotMatch(toggle, /cancelFirstFrameDeadline\(\)/);
-    assert.doesNotMatch(toggle, /cancelDualDeadline\(\)/);
-    assert.doesNotMatch(toggle, /cancelFixedDeadline\(\)/);
-    assert.match(toggle, /armFirstFrameDeadline\(\)/);
-    assert.match(toggle, /dualCheckpoint\(\)/);
-    assert.match(toggle, /armFixedDeadline\(\)/);
+test('hibernation page hooks and input forwarding stay wired', () => {
+    assert.match(ardHtmlSource, /window\.__rmacdpExportHibernateState\s*=/);
+    assert.match(ardHtmlSource, /window\.__rmacdpForwardForeignInput\s*=/);
+    assert.match(ardHtmlSource, /window\.__rmacdpForwardForeignInputBatch\s*=/);
+    assert.match(ardPatchSource, /RFB\.prototype\.ardExportHibernateState = function/);
+    assert.match(ardPatchSource, /RFB\.prototype\.ardForwardForeignInput = function/);
+
+    const post = between(viewerSource, 'private func postHibernatedForeignInputBatch(',
+                         'func requestLogoutShortcut(');
+    assert.match(post, /path: "\/__rmacdp\/foreign-input"/);
+    assert.match(post, /self\.webViewHibernated/);
 });
 
-test('the button state is derived from the proof gate, not raw connectivity', () => {
-    assert.match(viewerSource, /PauseVideoTitlebar\.buttonEnabled\(/);
-    assert.doesNotMatch(viewerSource, /button\.isEnabled = !stopped && connectionUp/);
-});
+// ---------------------------------------------------------------------------
+// Existing safeguards remain
 
 test('stable, input, login, and foreground safeguards are preserved', () => {
     assert.match(viewerSource, /latencyCritical/);
@@ -329,4 +193,13 @@ test('stable, input, login, and foreground safeguards are preserved', () => {
     assert.match(viewerSource, /func requestLogoutShortcut/);
     assert.match(viewerSource, /func windowShouldClose\(_ sender: NSWindow\) -> Bool/);
     assert.match(viewerSource, /guard !stopped, connectionUp else \{ return \}/);
+});
+
+test('idle hibernation completion resets the idle clock without cancelling in-flight hibernation', () => {
+    const desktop = fs.readFileSync(path.join(root, 'Sources/DesktopViewer.swift'), 'utf8');
+    const start = desktop.indexOf('private func hibernateWebViewIfPossible');
+    const end = desktop.indexOf('private func enterWebViewHibernation', start);
+    const block = desktop.slice(start, end);
+    assert.match(block, /self\.lastHumanActivity = Date\(\)\s*\n\s*self\.enterWebViewHibernation\(\)/);
+    assert.doesNotMatch(block, /self\.noteHumanActivity\(\)/, 'noteHumanActivity cancels in-flight hibernation and clears autoHibernated');
 });

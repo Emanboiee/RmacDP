@@ -1054,7 +1054,7 @@
             document.getElementById('noVNC_setting_exclusive_control').checked = (mode === 2);
             if (apply && UI.rfb && UI.rfb._rfbAppleARD) {
                 UI.rfb.ardControlMode = mode;
-                // Pause Video owns the local viewOnly gate while locked.
+                // Low-RAM hibernation owns the local viewOnly gate while locked.
                 if (!UI.rfb._ardPauseViewOnly) {
                     UI.rfb.viewOnly = (mode === 0);
                 }
@@ -2086,11 +2086,11 @@
             return UI.rfb.ardSetManualVideoPaused(!!paused);
         };
 
-        // Local-only viewOnly toggle for Pause/Resume Video: blocks local
-        // viewer clicks/keys without sending ardSetMode to screensharingd,
+        // Local-only viewOnly toggle used during low-RAM hibernation: blocks
+        // local viewer clicks/keys without sending ardSetMode to screensharingd,
         // which would otherwise reset remote HID state and interrupt macros.
-        // _ardPauseViewOnly marks pause as the owner of the gate: while set,
-        // mode changes keep input blocked; on resume, a display switch or
+        // _ardPauseViewOnly marks hibernation as the owner of the gate: while
+        // set, mode changes keep input blocked; on wake, a display switch or
         // Observe mode keeps its own lock instead of being clobbered.
         window.__rmacdpSetLocalViewOnly = (viewOnly) => {
             if (!UI.rfb) return false;

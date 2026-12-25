@@ -162,28 +162,22 @@ enum FixedResolutionLock {
 #endif
 
 #if RMACDP_EXPERIMENTAL
-// BEGIN pause-video-titlebar
-/// Geometry and state rules for the Pause Video titlebar accessory.
+// BEGIN viewer-titlebar-layout
+/// Geometry for the viewer's titlebar accessory buttons (Paste, Disconnect).
 ///
 /// `NSTitlebarAccessoryViewController` lays its view out from the root view's
-/// frame, so the container must be wide enough for the widest button state
-/// before the accessory is installed. "Resume Video" is wider than
-/// "Pause Video"; measuring both keeps the toggle from being clipped.
-enum PauseVideoTitlebar {
-    static let pauseTitle = "Pause Video"
-    static let resumeTitle = "Resume Video"
+/// frame, so each container is sized from the button's intrinsic width before
+/// the accessory is installed.
+enum ViewerTitlebarLayout {
     static let leadingInset: CGFloat = 4
     static let trailingInset: CGFloat = 8
     static let height: CGFloat = 24
-    /// Keeps the accessory from collapsing on an empty titlebar and gives the
-    /// button a stable hit target across states.
-    static let minimumWidth: CGFloat = 128
 
     /// The narrowest container that shows every measured button state with
     /// both insets intact.
     static func containerWidth(buttonWidths: [CGFloat]) -> CGFloat {
         let widest = buttonWidths.max() ?? 0
-        return max(minimumWidth, ceil(widest + leadingInset + trailingInset))
+        return ceil(widest + leadingInset + trailingInset)
     }
 
     /// Applies the shared button geometry to its container. The button keeps
@@ -199,49 +193,8 @@ enum PauseVideoTitlebar {
             button.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
     }
-
-    /// What one asynchronous page answer means for the button.
-    enum Confirmation {
-        case paused, resumed, rejected
-    }
-
-    /// Folds a page answer into a button state. A stopped viewer, a dropped
-    /// connection, or a refused page call always wins over a stale "paused":
-    /// the button may never claim a state the page does not have, and a
-    /// reconnect starts from the page's fresh unpaused state.
-    static func confirmation(requested: Bool, pageConfirmed: Bool,
-                             connectionUp: Bool, stopped: Bool) -> Confirmation {
-        guard !stopped, connectionUp, pageConfirmed else { return .rejected }
-        return requested ? .paused : .resumed
-    }
-
-    /// Whether every proof this session needs is in: a first frame, the
-    /// second display in dual mode, and the requested size in fixed mode.
-    /// Pause stays unavailable until then, so it can never suspend a
-    /// verification deadline indefinitely.
-    static func proofsComplete(frameSeen: Bool, dualMode: Bool, dualVerified: Bool,
-                               fixedMode: Bool, fixedVerified: Bool) -> Bool {
-        guard frameSeen else { return false }
-        if dualMode && !dualVerified { return false }
-        if fixedMode && !fixedVerified { return false }
-        return true
-    }
-
-    /// Button availability. Resume is always offered while connected and
-    /// paused; Pause waits for every required proof. A paused viewer whose
-    /// connection dropped is reset before this runs, so it never offers a
-    /// resume into nothing.
-    static func buttonEnabled(stopped: Bool, connectionUp: Bool, paused: Bool,
-                              frameSeen: Bool, dualMode: Bool, dualVerified: Bool,
-                              fixedMode: Bool, fixedVerified: Bool) -> Bool {
-        guard !stopped, connectionUp else { return false }
-        if paused { return true }
-        return proofsComplete(frameSeen: frameSeen, dualMode: dualMode,
-                              dualVerified: dualVerified, fixedMode: fixedMode,
-                              fixedVerified: fixedVerified)
-    }
 }
-// END pause-video-titlebar
+// END viewer-titlebar-layout
 #endif
 
 #if RMACDP_EXPERIMENTAL
@@ -254,7 +207,7 @@ enum PauseVideoTitlebar {
 /// when inactive" without touching page visibility. Older systems can only be
 /// served by private WKPreferences setters, and each one is applied only after
 /// its real Objective-C encoding proves a single BOOL argument. Nothing here
-/// changes input, Pause Video, or document visibility.
+/// changes input, hibernation, or document visibility.
 enum WebKitSuspensionMitigation {
     enum Strategy: Equatable {
         /// Public WKPreferences.inactiveSchedulingPolicy = .none.
@@ -319,12 +272,13 @@ enum WebKitSuspensionMitigation {
 
 #if RMACDP_EXPERIMENTAL
 // BEGIN idle-hibernation-policy
-/// Pure decisions for idle hibernation and the adaptive power-assertion budget.
+/// Pure decisions for automatic low-RAM hibernation and the adaptive
+/// power-assertion budget.
 ///
-/// Idle hibernation reuses Pause Video's low-RAM path: WebKit is torn down and
-/// the local relay keeps forwarding macro input. Manual Pause Video is never
-/// touched by the idle timer, and background macro input never resets the
-/// human-idle clock or wakes WebKit (it already runs through the relay).
+/// The viewer hibernates WebKit automatically when its window is idle or
+/// minimized, freeing memory while the local relay keeps forwarding macro
+/// input. Background macro input never resets the human-idle clock or wakes
+/// WebKit (it already runs through the relay).
 enum IdleHibernationPolicy {
     static let defaultIdleMinutes = 15
     static let allowedIdleMinutes = [0, 5, 10, 15, 30, 60]
@@ -338,37 +292,36 @@ enum IdleHibernationPolicy {
     }
 
     /// Whether the viewer should enter idle hibernation right now.
-    /// Only fires after all display proofs are in, never while manually paused
-    /// or already hibernated, and never when `idleMinutes` is 0 (off).
+    /// Only fires after the first frame is in, never while already hibernated,
+    /// and never when `idleMinutes` is 0 (off).
     static func shouldHibernateIdle(idleMinutes: Int, now: Date, lastHumanActivity: Date,
                                     miniaturizedSince: Date?,
                                     stopped: Bool, connectionUp: Bool, frameSeen: Bool,
-                                    manualVideoPaused: Bool, webViewHibernated: Bool,
+                                    webViewHibernated: Bool,
                                     windowIsKey: Bool) -> Bool {
         let limit = idleInterval(minutes: idleMinutes)
         guard limit > 0, !stopped, connectionUp, frameSeen,
-              !manualVideoPaused, !webViewHibernated else { return false }
+              !webViewHibernated else { return false }
         if let miniaturizedSince, now.timeIntervalSince(miniaturizedSince) >= min(limit, 60) {
             return true
         }
         return !windowIsKey && now.timeIntervalSince(lastHumanActivity) >= limit
     }
 
-    /// True when the user clicked back into or un-minimized an idle-hibernated
-    /// window. Auto-hibernation sets `autoHibernated` as soon as it enters;
-    /// resume on focus depends on that flag, not on the page-pause flag.
+    /// True when the user clicked back into or un-minimized an auto-hibernated
+    /// window. The placeholder's Resume button can also wake manually.
     static func shouldWakeOnWindowFocus(webViewHibernated: Bool,
                                         autoHibernated: Bool, stopped: Bool) -> Bool {
         webViewHibernated && autoHibernated && !stopped
     }
 
     /// Whether to hold `.latencyCritical` power/CPU priority. Dropped while
-    /// WebKit is hibernated, manually paused, or idle with the window unfocused.
+    /// WebKit is hibernated or idle with the window unfocused.
     static func shouldHoldLatencyActivity(stopped: Bool, webViewHibernated: Bool,
-                                          manualVideoPaused: Bool, windowIsKey: Bool,
+                                          windowIsKey: Bool,
                                           now: Date, lastHumanActivity: Date,
                                           activeWindowSeconds: TimeInterval = 120) -> Bool {
-        guard !stopped, !webViewHibernated, !manualVideoPaused else { return false }
+        guard !stopped, !webViewHibernated else { return false }
         if windowIsKey { return true }
         return now.timeIntervalSince(lastHumanActivity) < activeWindowSeconds
     }
@@ -668,18 +621,16 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             // any pending request now instead of waiting for its deadline.
             if !connectionUp { finishLogout(false) }
 #if RMACDP_EXPERIMENTAL
-            // A dropped (or re-established) connection invalidates any pause
-            // claim: the page starts each connection unpaused.
-            if !connectionUp { resetManualVideoPause() } else { updatePauseVideoButton() }
+            // A dropped (or re-established) connection invalidates any pending
+            // hibernation request and refreshes titlebar availability.
+            if !connectionUp { resetIdleHibernationAttempt() } else { updateTitlebarButtons() }
 #endif
         }
     }
     private var frameSeen = false {
         didSet {
 #if RMACDP_EXPERIMENTAL
-            // The first frame is one of the proofs Pause waits for.
             if frameSeen != oldValue {
-                updatePauseVideoButton()
                 refreshSessionProgress()
                 if frameSeen {
                     if let timing {
@@ -700,9 +651,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 #if RMACDP_EXPERIMENTAL
     private var dualMode = false
     private var dualHandlerInstalled = false
-    private var dualVerified = false {
-        didSet { if dualVerified != oldValue { updatePauseVideoButton() } }
-    }
+    private var dualVerified = false
     private var dualDeadline: DispatchWorkItem?
     private var dualRecheck: DispatchWorkItem?
     /// Bumped on every arm/cancel so a timer that already fired can never
@@ -711,9 +660,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var remotePixelSize: (width: Int, height: Int)?
     private var fixedMode = false
     private var fixedExpectedSize: (width: Int, height: Int)?
-    private var fixedVerified = false {
-        didSet { if fixedVerified != oldValue { updatePauseVideoButton() } }
-    }
+    private var fixedVerified = false
     private var fixedDeadline: DispatchWorkItem?
     private var fixedRecheck: DispatchWorkItem?
     private var fixedDeadlineGeneration = 0
@@ -751,7 +698,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// Prevents App Nap / timer coalescing from delaying forwarded macro input
     /// while the viewer window is occluded or unfocused.
     private var latencyActivity: NSObjectProtocol?
-    private var manualVideoPaused = false
     private var webViewHibernated = false
     private var hibernateOverlay: NSView?
     private let initialUsername: String
@@ -762,7 +708,6 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         cfg.timeoutIntervalForRequest = 4
         return URLSession(configuration: cfg)
     }()
-    private var pauseVideoButton: NSButton?
     private var pasteClipboardButton: NSButton?
     /// Minutes of human inactivity (with the viewer unfocused, or minimized for
     /// at least 1 minute) after which WebKit auto-hibernates. 0 disables it.
@@ -777,9 +722,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     private var idleHibernateTimer: Timer?
     private var lastHumanActivity = Date()
     private var miniaturizedSince: Date?
-    /// True only when the current hibernation was started by the idle timer,
-    /// so returning focus wakes it while a manual Pause stays paused.
+    /// True while WebKit is hibernated by the automatic idle/minimize path,
+    /// so returning focus or un-minimizing the window wakes it again.
     private var autoHibernated = false
+    /// True while an automatic hibernation request is pausing page video and
+    /// exporting relay state, before WebKit is torn down.
+    private var idleHibernationInFlight = false
     private var localActivityMonitor: Any?
 
     private var disconnectTitlebarButton: NSButton?
@@ -787,9 +735,10 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     var preferThousands = false
     var autoSyncClipboard = false
     var onFocusChanged: ((Bool) -> Void)?
-    /// Bumped by every pause request, reset, and disconnect. An asynchronous
-    /// page answer only applies when it belongs to the newest request.
-    private var pauseToggleGeneration = 0
+    /// Bumped by every hibernation request, wake, reset, and disconnect. An
+    /// asynchronous page or relay answer only applies when it belongs to the
+    /// newest request.
+    private var hibernationGeneration = 0
 #endif
 
     init(username: String, password: String? = nil, relay: Relay? = nil) {
@@ -916,7 +865,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - frame.size.height))
             window.setFrame(frame, display: false)
         }
-        installPauseVideoAccessory()
+        installTitlebarAccessories()
 #endif
         webView.navigationDelegate = self
         // WKWebView takes its own configuration at init, so everything added
@@ -1713,39 +1662,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
 #if RMACDP_EXPERIMENTAL
-    private func installPauseVideoAccessory() {
-        let button = NSButton(title: PauseVideoTitlebar.pauseTitle,
-                              target: self,
-                              action: #selector(toggleManualVideoPause))
-        button.bezelStyle = .texturedRounded
-        button.controlSize = .small
-        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        button.imagePosition = .imageLeading
-        button.isEnabled = false
-        button.toolTip = "Pause or resume the remote picture. Background macro input stays active."
-        button.setAccessibilityIdentifier("rmacdp.pauseVideo")
-        button.setAccessibilityHelp("Pauses or resumes server video updates without disconnecting. Available while connected.")
-        // Measure both titles with their symbols before fixing the container
-        // size: NSTitlebarAccessoryViewController uses the root view's frame,
-        // and "Resume Video" is wider than "Pause Video".
-        let widths = [false, true].map { paused -> CGFloat in
-            applyPauseVideoButtonContent(button, paused: paused)
-            return button.intrinsicContentSize.width
-        }
-        let container = NSView(frame: NSRect(
-            x: 0, y: 0,
-            width: PauseVideoTitlebar.containerWidth(buttonWidths: widths),
-            height: PauseVideoTitlebar.height))
-        PauseVideoTitlebar.install(button: button, in: container)
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.view = container
-        accessory.layoutAttribute = .trailing
-        window.addTitlebarAccessoryViewController(accessory)
-        pauseVideoButton = button
-        updatePauseVideoButton()
-
-
-
+    private func installTitlebarAccessories() {
         let pasteBtn = NSButton(title: "Paste", target: self, action: #selector(pasteClipboardToRemote))
         pasteBtn.bezelStyle = .texturedRounded
         pasteBtn.controlSize = .small
@@ -1757,9 +1674,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         pasteBtn.setAccessibilityIdentifier("rmacdp.pasteClipboard")
         let pasteContainer = NSView(frame: NSRect(
             x: 0, y: 0,
-            width: PauseVideoTitlebar.containerWidth(buttonWidths: [pasteBtn.intrinsicContentSize.width]),
-            height: PauseVideoTitlebar.height))
-        PauseVideoTitlebar.install(button: pasteBtn, in: pasteContainer)
+            width: ViewerTitlebarLayout.containerWidth(buttonWidths: [pasteBtn.intrinsicContentSize.width]),
+            height: ViewerTitlebarLayout.height))
+        ViewerTitlebarLayout.install(button: pasteBtn, in: pasteContainer)
         let pasteAccessory = NSTitlebarAccessoryViewController()
         pasteAccessory.view = pasteContainer
         pasteAccessory.layoutAttribute = .trailing
@@ -1777,24 +1694,23 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         disconnectBtn.setAccessibilityIdentifier("rmacdp.disconnectViewer")
         let disconnectContainer = NSView(frame: NSRect(
             x: 0, y: 0,
-            width: PauseVideoTitlebar.containerWidth(buttonWidths: [disconnectBtn.intrinsicContentSize.width]),
-            height: PauseVideoTitlebar.height))
-        PauseVideoTitlebar.install(button: disconnectBtn, in: disconnectContainer)
+            width: ViewerTitlebarLayout.containerWidth(buttonWidths: [disconnectBtn.intrinsicContentSize.width]),
+            height: ViewerTitlebarLayout.height))
+        ViewerTitlebarLayout.install(button: disconnectBtn, in: disconnectContainer)
         let disconnectAccessory = NSTitlebarAccessoryViewController()
         disconnectAccessory.view = disconnectContainer
         disconnectAccessory.layoutAttribute = .trailing
         window.addTitlebarAccessoryViewController(disconnectAccessory)
         disconnectTitlebarButton = disconnectBtn
+        updateTitlebarButtons()
     }
-
-
 
     @objc private func disconnectFromTitlebar() {
         window.performClose(nil)
     }
 
     var acceptsViewerShortcuts: Bool {
-        NSApp.isActive && window.isKeyWindow && connectionUp && !manualVideoPaused && !stopped
+        NSApp.isActive && window.isKeyWindow && connectionUp && !webViewHibernated && !stopped
             && frameSeen && !waitingForUser
     }
 
@@ -1855,13 +1771,18 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// call this, so idle hibernation is not starved by a running macro.
     private func noteHumanActivity() {
         lastHumanActivity = Date()
+        if idleHibernationInFlight && !webViewHibernated {
+            // The user came back while an automatic hibernation request was
+            // still pausing page video: cancel it and resume the picture.
+            resetIdleHibernationAttempt(resumePageVideo: true)
+        }
         syncLatencyActivity()
     }
 
     private func syncLatencyActivity() {
         let shouldHold = IdleHibernationPolicy.shouldHoldLatencyActivity(
             stopped: stopped, webViewHibernated: webViewHibernated,
-            manualVideoPaused: manualVideoPaused, windowIsKey: window.isKeyWindow,
+            windowIsKey: window.isKeyWindow,
             now: Date(), lastHumanActivity: lastHumanActivity)
         if shouldHold && latencyActivity == nil {
             latencyActivity = ProcessInfo.processInfo.beginActivity(
@@ -1896,9 +1817,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             idleMinutes: idleHibernateMinutes, now: Date(),
             lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
             stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
-            manualVideoPaused: manualVideoPaused, webViewHibernated: webViewHibernated,
+            webViewHibernated: webViewHibernated,
             windowIsKey: window.isKeyWindow) {
-            setVideoPaused(true, autoHibernate: true)
+            beginIdleHibernation()
         }
     }
 #endif
@@ -1936,7 +1857,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     }
 
     @objc func pasteClipboardToRemote() {
-        guard !stopped, connectionUp, !manualVideoPaused else { return }
+        guard !stopped, connectionUp, !webViewHibernated else { return }
         syncLocalClipboardToRemote(force: true) { [weak self] in
             guard let self, !self.stopped, self.connectionUp else { return }
             // Brief delay so ARD delivers the clipboard packet before Cmd+V.
@@ -1948,115 +1869,69 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
     }
 
-    /// Sets the title, symbol, and accessibility label that belong to one pause
-    /// state. Shared with the sizing measurement so the measured titles are the
-    /// ones the button will actually show.
-    private func applyPauseVideoButtonContent(_ button: NSButton, paused: Bool) {
-        let title = paused ? PauseVideoTitlebar.resumeTitle : PauseVideoTitlebar.pauseTitle
-        button.title = title
-        button.image = NSImage(systemSymbolName: paused ? "play.fill" : "pause.fill",
-                               accessibilityDescription: title)
-        button.contentTintColor = paused ? .systemOrange : nil
-        button.setAccessibilityLabel(title)
-    }
-
-    private func updatePauseVideoButton() {
-        guard let button = pauseVideoButton else { return }
-        button.isEnabled = PauseVideoTitlebar.buttonEnabled(
-            stopped: stopped, connectionUp: connectionUp, paused: manualVideoPaused,
-            frameSeen: frameSeen, dualMode: dualMode, dualVerified: dualVerified,
-            fixedMode: fixedMode, fixedVerified: fixedVerified)
-        applyPauseVideoButtonContent(button, paused: manualVideoPaused)
-
-        pasteClipboardButton?.isEnabled = !stopped && connectionUp && !manualVideoPaused
+    private func updateTitlebarButtons() {
+        pasteClipboardButton?.isEnabled = !stopped && connectionUp && !webViewHibernated
         disconnectTitlebarButton?.isEnabled = !stopped
         if window.isKeyWindow {
             onFocusChanged?(acceptsViewerShortcuts)
         }
     }
 
-    /// Clears the local pause claim and invalidates any in-flight page answer.
-    /// Called on disconnect, stop, and a refused page call so a reconnect
-    /// always starts from the page's fresh unpaused state.
-    private func resetManualVideoPause() {
-        manualVideoPaused = false
+    /// Clears any in-flight automatic hibernation claim and invalidates an
+    /// asynchronous page or relay answer from an older request. When
+    /// `resumePageVideo` is set and the page already paused its updates before
+    /// hibernation failed, resume them so the picture never stays frozen.
+    private func resetIdleHibernationAttempt(resumePageVideo: Bool = false) {
+        let wasInFlight = idleHibernationInFlight
+        idleHibernationInFlight = false
         autoHibernated = false
-        pauseToggleGeneration += 1
-        updatePauseVideoButton()
-#if RMACDP_EXPERIMENTAL
+        hibernationGeneration += 1
+        if resumePageVideo, wasInFlight, !webViewHibernated, connectionUp, !stopped,
+           let webView {
+            webView.evaluateJavaScript(
+                "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(false);",
+                completionHandler: nil
+            )
+            webView.evaluateJavaScript(
+                "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(false);",
+                completionHandler: nil
+            )
+        }
+        updateTitlebarButtons()
         syncLatencyActivity()
-#endif
     }
 
-    @objc private func toggleManualVideoPause() {
-        guard !stopped, connectionUp else { return }
-        if webViewHibernated {
-            autoHibernated = false
-            wakeFromHibernation()
-            return
-        }
-        // The button is disabled until every proof is in, but the action can
-        // still be invoked directly; Pause must never suspend verification.
-        if !manualVideoPaused {
-            guard PauseVideoTitlebar.proofsComplete(
-                frameSeen: frameSeen, dualMode: dualMode, dualVerified: dualVerified,
-                fixedMode: fixedMode, fixedVerified: fixedVerified) else { return }
-        }
-        setVideoPaused(!manualVideoPaused, autoHibernate: false)
-    }
-
-    private func setVideoPaused(_ wantPaused: Bool, autoHibernate: Bool) {
-        guard !stopped, connectionUp, let webView else { return }
-        if wantPaused, autoHibernate {
-            guard IdleHibernationPolicy.shouldHibernateIdle(
-                idleMinutes: idleHibernateMinutes, now: Date(),
-                lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
-                stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
-                manualVideoPaused: manualVideoPaused, webViewHibernated: webViewHibernated,
-                windowIsKey: window.isKeyWindow) else { return }
-        }
-        autoHibernated = false
-        let flag = wantPaused ? "true" : "false"
-        pauseToggleGeneration += 1
-        let generation = pauseToggleGeneration
+    /// Automatic low-RAM hibernation request. The idle timer (including the
+    /// minimized path) is the only caller. Page video updates are paused just
+    /// before exporting relay state so the hibernated session is quiescent;
+    /// the relay then keeps forwarding background macro input.
+    private func beginIdleHibernation() {
+        guard !stopped, connectionUp, !webViewHibernated, !idleHibernationInFlight,
+              let webView else { return }
+        guard IdleHibernationPolicy.shouldHibernateIdle(
+            idleMinutes: idleHibernateMinutes, now: Date(),
+            lastHumanActivity: lastHumanActivity, miniaturizedSince: miniaturizedSince,
+            stopped: stopped, connectionUp: connectionUp, frameSeen: frameSeen,
+            webViewHibernated: webViewHibernated,
+            windowIsKey: window.isKeyWindow) else { return }
+        idleHibernationInFlight = true
+        autoHibernated = true
+        hibernationGeneration += 1
+        let generation = hibernationGeneration
         webView.evaluateJavaScript(
-            "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(\(flag));"
+            "window.__rmacdpSetVideoPaused && window.__rmacdpSetVideoPaused(true);"
         ) { [weak self] result, _ in
-            guard let self, self.pauseToggleGeneration == generation else { return }
-            switch PauseVideoTitlebar.confirmation(
-                requested: wantPaused, pageConfirmed: (result as? Bool) == true,
-                connectionUp: self.connectionUp, stopped: self.stopped) {
-            case .rejected:
-                // Disconnected, stopped, or the page refused: never show
-                // Resume for a pause that is not in effect.
-                self.autoHibernated = false
-                self.resetManualVideoPause()
-            case .paused, .resumed:
-                self.manualVideoPaused = wantPaused
-                self.autoHibernated = wantPaused && autoHibernate
-                if self.autoHibernated {
-                    self.noteHumanActivity()
-                }
-                self.webView?.evaluateJavaScript(
-                    "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(\(flag));",
-                    completionHandler: nil
-                )
-                if wantPaused {
-                    self.hibernateWebViewIfPossible(generation: generation,
-                                                     autoHibernate: autoHibernate)
-                } else {
-                    if self.connectionUp && !self.frameSeen { self.armFirstFrameDeadline() }
-                    self.dualCheckpoint()
-                    if self.fixedMode && self.connectionUp && !self.fixedVerified {
-                        self.armFixedDeadline()
-                    }
-                }
-                // Pausing deliberately leaves any armed deadline alone: Pause
-                // is only granted after every proof, so one still armed here
-                // belongs to a display loss reported in the meantime.
-                self.updatePauseVideoButton()
-                self.syncLatencyActivity()
+            guard let self, self.hibernationGeneration == generation else { return }
+            guard !self.stopped, self.connectionUp, !self.webViewHibernated,
+                  (result as? Bool) == true else {
+                self.resetIdleHibernationAttempt(resumePageVideo: true)
+                return
             }
+            self.webView?.evaluateJavaScript(
+                "window.__rmacdpSetLocalViewOnly && window.__rmacdpSetLocalViewOnly(true);",
+                completionHandler: nil
+            )
+            self.hibernateWebViewIfPossible(generation: generation)
         }
     }
 
@@ -2094,7 +1969,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
     /// normally when inactive", so no private selector is needed. Older systems
     /// fall back to the private setters, each applied only after its real
     /// encoding validates. No timer, activity, or visibility override is
-    /// involved, so Pause Video and input forwarding keep their behavior.
+    /// involved, so hibernation and input forwarding keep their behavior.
     private static func disableBackgroundThrottling(on preferences: WKPreferences) {
         let privateAvailable = WebKitSuspensionMitigation.privateSelectors.contains {
             class_getInstanceMethod(WKPreferences.self, Selector($0)) != nil
@@ -2158,45 +2033,44 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         return req
     }
 
-    private func hibernateWebViewIfPossible(generation: Int, autoHibernate: Bool = false) {
-        guard !stopped, connectionUp, manualVideoPaused, !webViewHibernated,
+    private func hibernateWebViewIfPossible(generation: Int) {
+        guard !stopped, connectionUp, idleHibernationInFlight, !webViewHibernated,
               let webView, relayHTTPPort != nil, relay.token != nil else {
-            if autoHibernate {
-                autoHibernated = false
-                setVideoPaused(false, autoHibernate: false)
+            if idleHibernationInFlight && !webViewHibernated {
+                resetIdleHibernationAttempt(resumePageVideo: true)
             }
             return
         }
         webView.evaluateJavaScript(
             "window.__rmacdpExportHibernateState && window.__rmacdpExportHibernateState();"
         ) { [weak self] result, _ in
-            guard let self, self.pauseToggleGeneration == generation,
-                  !self.stopped, self.connectionUp, self.manualVideoPaused, !self.webViewHibernated,
+            guard let self, self.hibernationGeneration == generation else { return }
+            guard !self.stopped, self.connectionUp, self.idleHibernationInFlight,
+                  !self.webViewHibernated,
                   let json = result as? String, !json.isEmpty,
                   let body = json.data(using: .utf8),
                   let req = self.relayControlRequest(path: "/__rmacdp/hibernate", body: body) else {
-                if autoHibernate {
-                    self?.autoHibernated = false
-                    self?.setVideoPaused(false, autoHibernate: false)
+                if self.idleHibernationInFlight && !self.webViewHibernated {
+                    self.resetIdleHibernationAttempt(resumePageVideo: true)
                 }
                 return
             }
             self.relaySession.dataTask(with: req) { [weak self] _, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async {
-                    guard let self, error == nil, status == 200,
-                          self.pauseToggleGeneration == generation,
-                          !self.stopped, self.connectionUp, self.manualVideoPaused,
+                    guard let self, self.hibernationGeneration == generation else { return }
+                    guard error == nil, status == 200,
+                          !self.stopped, self.connectionUp, self.idleHibernationInFlight,
                           !self.webViewHibernated else {
-                        if autoHibernate, let self {
-                            self.autoHibernated = false
-                            self.setVideoPaused(false, autoHibernate: false)
+                        if self.idleHibernationInFlight && !self.webViewHibernated {
+                            self.resetIdleHibernationAttempt(resumePageVideo: true)
                         }
                         return
                     }
-                    // Reset the human-idle clock before hibernating so focus
-                    // does not immediately count as idle again on wake.
-                    self.noteHumanActivity()
+                    // Reset the human-idle clock directly: noteHumanActivity()
+                    // would cancel an in-flight idle hibernation and clear
+                    // `autoHibernated` before `enterWebViewHibernation()`.
+                    self.lastHumanActivity = Date()
                     self.enterWebViewHibernation()
                 }
             }.resume()
@@ -2205,6 +2079,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     private func enterWebViewHibernation() {
         webViewHibernated = true
+        idleHibernationInFlight = false
         if let old = webView {
             if dualHandlerInstalled {
                 old.configuration.userContentController.removeScriptMessageHandler(forName: Self.dualMessageName)
@@ -2222,9 +2097,9 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             webView = nil
         }
         showHibernatePlaceholder()
-        updatePauseVideoButton()
+        updateTitlebarButtons()
         syncLatencyActivity()
-        logger.notice("WebKit hibernated during Pause Video (low-RAM mode active)")
+        logger.notice("WebKit auto-hibernated to save memory (low-RAM mode active)")
     }
 
     private func showHibernatePlaceholder() {
@@ -2235,21 +2110,22 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         overlay.wantsLayer = true
         overlay.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1).cgColor
 
-        let title = NSTextField(labelWithString: "Video Paused · Low-RAM Mode")
+        let title = NSTextField(labelWithString: "Video Auto-Paused · Low-RAM Mode")
         title.font = .systemFont(ofSize: 17, weight: .semibold)
         title.textColor = .labelColor
         title.alignment = .center
 
-        let subtitle = NSTextField(wrappingLabelWithString: "WebKit is hibernated to free memory. Background macro input forwarding remains active.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Video is auto-paused to save memory while macro input keeps running.")
         subtitle.font = .systemFont(ofSize: 13)
         subtitle.textColor = .secondaryLabelColor
         subtitle.alignment = .center
         subtitle.maximumNumberOfLines = 2
 
-        let resume = NSButton(title: PauseVideoTitlebar.resumeTitle,
-                              target: self, action: #selector(toggleManualVideoPause))
+        let resume = NSButton(title: "Resume Video",
+                              target: self, action: #selector(wakeFromOverlay))
         resume.bezelStyle = .rounded
         resume.controlSize = .large
+        resume.setAccessibilityLabel("Resume Video")
 
         let stack = NSStackView(views: [title, subtitle, resume])
         stack.orientation = .vertical
@@ -2266,13 +2142,20 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         hibernateOverlay = overlay
     }
 
+    @objc private func wakeFromOverlay() {
+        autoHibernated = false
+        wakeFromHibernation()
+    }
+
     private func wakeFromHibernation() {
         guard !stopped, webViewHibernated,
               let port = relayHTTPPort, let token = relay.token,
               let wakeReq = relayControlRequest(path: "/__rmacdp/wake", body: Data("{}".utf8)) else { return }
-        pauseToggleGeneration += 1
-        let generation = pauseToggleGeneration
-        pauseVideoButton?.isEnabled = false
+        hibernationGeneration += 1
+        let generation = hibernationGeneration
+        autoHibernated = false
+        idleHibernationInFlight = false
+        pasteClipboardButton?.isEnabled = false
         hibernateOverlay?.removeFromSuperview()
         hibernateOverlay = nil
         if let parent = window.contentView {
@@ -2281,7 +2164,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
         }
         relaySession.dataTask(with: wakeReq) { [weak self] _, _, _ in
             DispatchQueue.main.async {
-                guard let self, !self.stopped, self.pauseToggleGeneration == generation else { return }
+                guard let self, !self.stopped, self.hibernationGeneration == generation else { return }
                 self.recreateWebViewAndReconnect(port: port, token: token)
             }
         }.resume()
@@ -2289,7 +2172,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
 
     private func recreateWebViewAndReconnect(port: UInt16, token: String) {
         webViewHibernated = false
-        manualVideoPaused = false
+        idleHibernationInFlight = false
         autoHibernated = false
         lastHumanActivity = Date()
         frameSeen = false
@@ -2383,7 +2266,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             expectedURL = url
             fresh.load(URLRequest(url: url))
         }
-        updatePauseVideoButton()
+        updateTitlebarButtons()
         syncLatencyActivity()
         logger.notice("WebKit recreated to resume video")
     }
@@ -2395,7 +2278,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             guard let status = (response as? HTTPURLResponse)?.statusCode, status == 410 else { return }
             DispatchQueue.main.async {
                 guard let self, !self.stopped, self.webViewHibernated else { return }
-                self.abort("hibernated-disconnect", message: "The remote desktop disconnected while paused.")
+                self.abort("hibernated-disconnect", message: "The remote desktop disconnected while auto-paused.")
             }
         }.resume()
     }
@@ -2421,6 +2304,14 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             completion(false)
             return
         }
+#if RMACDP_EXPERIMENTAL
+        // A hibernated viewer has no WebKit page to forward the chord. Report
+        // it as undelivered so main's native logout fallback can handle it.
+        guard !webViewHibernated else {
+            completion(false)
+            return
+        }
+#endif
         guard let webView else {
             completion(false)
             return
@@ -2569,9 +2460,9 @@ enum LogoutDelivery {
         hibernateOverlay?.removeFromSuperview()
         hibernateOverlay = nil
         relaySession.invalidateAndCancel()
-        // The titlebar button must go inert and drop any pause claim with the
-        // session; a late page answer is invalidated by the generation bump.
-        resetManualVideoPause()
+        // Titlebar buttons must go inert and any pending hibernation claim is
+        // dropped with the session; late answers are invalidated by the bump.
+        resetIdleHibernationAttempt()
 #endif
         output.fileHandleForReading.readabilityHandler = nil
         errorOutput.fileHandleForReading.readabilityHandler = nil

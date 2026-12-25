@@ -75,8 +75,11 @@ test('R3: idle hibernation policy and viewer wiring', () => {
     assert.match(viewer, /var idleHibernateMinutes: Int \{[\s\S]*?IdleHibernationPolicy\.normalizedIdleMinutes\(newValue\)/);
     assert.match(viewer, /func windowDidMiniaturize\(/);
     assert.match(viewer, /func windowDidDeminiaturize\(/);
-    assert.match(viewer, /self\.autoHibernated = wantPaused && autoHibernate/);
+    assert.match(viewer, /autoHibernated = true\s*hibernationGeneration \+= 1/);
     assert.match(viewer, /autoHibernated = false\s*wakeFromHibernation\(\)/);
+    assert.match(viewer, /private func beginIdleHibernation\(\)/);
+    assert.match(viewer, /beginIdleHibernation\(\)/);
+    assert.doesNotMatch(viewer, /manualVideoPaused|toggleManualVideoPause|PauseVideoTitlebar/);
 
     // Macro forwarding never counts as human activity, so it never blocks or
     // defeats idle hibernation.
@@ -202,40 +205,44 @@ let later = { (sec: TimeInterval) in base.addingTimeInterval(sec) }
 // Freshly active and focused: never hibernate.
 assert(!IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 15, now: later(10), lastHumanActivity: base, miniaturizedSince: nil,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: false,
+    stopped: false, connectionUp: true, frameSeen: true,
     webViewHibernated: false, windowIsKey: true))
 
 // Unfocused 16 minutes: hibernate. Focused 16 minutes: do not.
 assert(IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 15, now: later(16 * 60), lastHumanActivity: base, miniaturizedSince: nil,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: false,
+    stopped: false, connectionUp: true, frameSeen: true,
     webViewHibernated: false, windowIsKey: false))
 assert(!IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 15, now: later(16 * 60), lastHumanActivity: base, miniaturizedSince: nil,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: false,
+    stopped: false, connectionUp: true, frameSeen: true,
     webViewHibernated: false, windowIsKey: true))
 
 // Minimized for over a minute: hibernate even if key state is transiently true.
 assert(IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 15, now: later(75), lastHumanActivity: later(70), miniaturizedSince: base,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: false,
+    stopped: false, connectionUp: true, frameSeen: true,
     webViewHibernated: false, windowIsKey: false))
 
-// 0 (off), manual pause, already hibernated, or missing proofs never trigger.
+// 0 (off), missing first frame, already hibernated, or stopped never trigger.
 assert(!IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 0, now: later(3600), lastHumanActivity: base, miniaturizedSince: base,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: false,
+    stopped: false, connectionUp: true, frameSeen: true,
     webViewHibernated: false, windowIsKey: false))
 assert(!IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 15, now: later(3600), lastHumanActivity: base, miniaturizedSince: base,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: true,
+    stopped: false, connectionUp: true, frameSeen: false,
     webViewHibernated: false, windowIsKey: false))
 assert(!IdleHibernationPolicy.shouldHibernateIdle(
     idleMinutes: 15, now: later(3600), lastHumanActivity: base, miniaturizedSince: base,
-    stopped: false, connectionUp: true, frameSeen: true, manualVideoPaused: false,
+    stopped: false, connectionUp: true, frameSeen: true,
     webViewHibernated: true, windowIsKey: false))
+assert(!IdleHibernationPolicy.shouldHibernateIdle(
+    idleMinutes: 15, now: later(3600), lastHumanActivity: base, miniaturizedSince: base,
+    stopped: true, connectionUp: true, frameSeen: true,
+    webViewHibernated: false, windowIsKey: false))
 
-// Auto-hibernation wakes on focus; manual Pause never wakes on focus alone.
+// Auto-hibernation wakes on focus; an already cleared claim never wakes.
 assert(IdleHibernationPolicy.shouldWakeOnWindowFocus(
     webViewHibernated: true, autoHibernated: true, stopped: false))
 assert(!IdleHibernationPolicy.shouldWakeOnWindowFocus(
@@ -245,13 +252,13 @@ assert(!IdleHibernationPolicy.shouldWakeOnWindowFocus(
 
 // Latency priority: active/recent stays on, idle unfocused drops it.
 assert(IdleHibernationPolicy.shouldHoldLatencyActivity(
-    stopped: false, webViewHibernated: false, manualVideoPaused: false, windowIsKey: false,
+    stopped: false, webViewHibernated: false, windowIsKey: false,
     now: later(30), lastHumanActivity: base))
 assert(!IdleHibernationPolicy.shouldHoldLatencyActivity(
-    stopped: false, webViewHibernated: false, manualVideoPaused: false, windowIsKey: false,
+    stopped: false, webViewHibernated: false, windowIsKey: false,
     now: later(300), lastHumanActivity: base))
 assert(!IdleHibernationPolicy.shouldHoldLatencyActivity(
-    stopped: false, webViewHibernated: true, manualVideoPaused: false, windowIsKey: true,
+    stopped: false, webViewHibernated: true, windowIsKey: true,
     now: later(10), lastHumanActivity: base))
 
 assert(IdleHibernationPolicy.normalizedIdleMinutes(999) == 15)
