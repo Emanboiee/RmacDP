@@ -1041,6 +1041,11 @@
         let ardLastNonExclusiveMode =
             ardInitialControlMode === 2 ? 1 : ardInitialControlMode;
 
+        // View Only from the titlebar. Kept here as well as on UI.rfb so a
+        // fresh page or reconnect starts locked before the first Swift call.
+        let ardInputLocked = urlParams.get('inputLocked') === 'true';
+        document.documentElement.classList.toggle('rmacdp_input_locked', ardInputLocked);
+
         function ardNormalizeControlMode(mode) {
             return mode === 0 ? 0 : mode === 2 ? 2 : 1;
         }
@@ -1053,10 +1058,12 @@
             document.getElementById('noVNC_setting_view_only').checked = (mode === 0);
             document.getElementById('noVNC_setting_exclusive_control').checked = (mode === 2);
             if (apply && UI.rfb && UI.rfb._rfbAppleARD) {
+                UI.rfb._ardInputLocked = ardInputLocked;
                 UI.rfb.ardControlMode = mode;
                 // Low-RAM hibernation owns the local viewOnly gate while locked.
+                // View Only keeps the local gate closed the same way.
                 if (!UI.rfb._ardPauseViewOnly) {
-                    UI.rfb.viewOnly = (mode === 0);
+                    UI.rfb.viewOnly = (mode === 0) || ardInputLocked;
                 }
             }
             // Hide keyboard + extra keys buttons in Observe mode
@@ -1910,6 +1917,7 @@
                 UI.rfb._ardEmbeddedViewer = ardEmbeddedMode;
                 // Apply the session choice, initial quality and control mode
                 UI.rfb._ardControlMode = ardInitialControlMode;
+                UI.rfb._ardInputLocked = ardInputLocked;
                 UI.rfb.suppressPointerHover = _ardToggle('ardSuppressPointerHover', false);
                 // What is already known (a reconnect, or the URL) is in
                 // place from the start; the question after sign-in can
@@ -2103,8 +2111,31 @@
             if (UI.rfb._ardDisplaySwitch || UI.rfb.ardControlMode === 0) {
                 return true;
             }
-            UI.rfb.viewOnly = false;
+            UI.rfb.viewOnly = !!UI.rfb._ardInputLocked;
             return true;
+        };
+
+        // View Only: blocks this viewer's mouse, scrolling and keyboard. Local
+        // only, like the hibernation pause lock, so a running macro isn't
+        // interrupted, and it survives control-mode and display changes.
+        window.__rmacdpSetInputLocked = (locked) => {
+            ardInputLocked = !!locked;
+            document.documentElement.classList.toggle('rmacdp_input_locked', ardInputLocked);
+            const rfb = UI.rfb;
+            if (!rfb) return true;
+            // Let go of anything held here before the gate closes.
+            if (ardInputLocked && !rfb.viewOnly && rfb._ardReleaseHeldInput) {
+                rfb._ardReleaseHeldInput();
+            }
+            rfb._ardInputLocked = ardInputLocked;
+            rfb.viewOnly = ardInputLocked || !!rfb._ardPauseViewOnly ||
+                !!rfb._ardDisplaySwitch || rfb.ardControlMode === 0;
+            return true;
+        };
+
+        window.__rmacdpIsInputLocked = () => {
+            const rfb = UI.rfb;
+            return rfb ? !!rfb._ardInputLocked : ardInputLocked;
         };
 
         window.__rmacdpExportHibernateState = () => {
