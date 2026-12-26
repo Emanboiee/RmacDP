@@ -1150,8 +1150,13 @@ RFB.prototype._ardHandleUserInfo = function () {
 
         if (!pngBytes) {
             Log.Warn("ARD: UserInfo avatar decompression failed");
+            this._ardUserAvatarPng = null;
+        } else {
+            // Copy out of Inflator's 100 KiB retained buffer so the avatar
+            // does not pin the full backing ArrayBuffer for the session.
+            this._ardUserAvatarPng = new Uint8Array(pngBytes);
         }
-        this._ardUserAvatarPng = pngBytes || null;
+        inflator.dispose();
     } else {
         this._ardUserAvatarPng = null;
     }
@@ -2535,6 +2540,18 @@ RFB.prototype._updateConnectionState = function (state) {
             this._ardHp = null;
             session.close();
         }
+        if (this._ardCursorCache) {
+            this._ardCursorCache.clear();
+            this._ardCursorCacheBytes = 0;
+        }
+        this._ardUserAvatarPng = null;
+        this._ardClipboardOutgoing = null;
+        if (state === 'disconnected' && this._sock) {
+            this._sock._encRecvBuf = null;
+            this._sock._encPlainBuf = null;
+            this._sock._encHashBuf = null;
+            this._sock._encRecvUsed = 0;
+        }
     }
     return _origUpdateConnectionState.call(this, state);
 };
@@ -3095,6 +3112,9 @@ Websock.prototype.enableEncryption = function (cbcCipher, sha1Fn, iv) {
     this._encRecvSeq = 0;
     this._encRecvBuf = new Uint8Array(2); // Scratch for one split record
     this._encRecvUsed = 0;
+    this._encPlainBuf = null;             // Reusable decrypt scratch (<= 64 KiB)
+    this._encHashBuf = null;              // Reusable SHA-1 input scratch (<= 64 KiB)
+    this._encInitialRQSize = this._rQbufferSize || (2 * 1024 * 1024);
     Log.Info("ARD: Websock encryption initialized");
 };
 
@@ -3170,6 +3190,7 @@ Websock.prototype._encryptedRecv = function (incoming) {
         }
         let used = this._encRecvUsed;
         if (used === 0 && incoming.length - pos === 1) {
+            if (!this._encRecvBuf) this._encRecvBuf = new Uint8Array(2);
             this._encRecvBuf[0] = incoming[pos];
             this._encRecvUsed = 1;
             break;
@@ -3191,9 +3212,11 @@ Websock.prototype._encryptedRecv = function (incoming) {
             ct = incoming.subarray(pos + 2, pos + end);
             pos += end;
         } else {
-            if (this._encRecvBuf.length < end) {
+            if (!this._encRecvBuf || this._encRecvBuf.length < end) {
                 const next = new Uint8Array(end);
-                next.set(this._encRecvBuf.subarray(0, used));
+                if (this._encRecvBuf && used > 0) {
+                    next.set(this._encRecvBuf.subarray(0, used));
+                }
                 this._encRecvBuf = next;
             }
             const take = Math.min(end - used, incoming.length - pos);
@@ -3205,7 +3228,11 @@ Websock.prototype._encryptedRecv = function (incoming) {
             this._encRecvUsed = 0;
         }
 
-        const result = this._encCipher.decrypt(ct, this._encRecvIV);
+        if (!this._encPlainBuf || this._encPlainBuf.length < ct.length) {
+            this._encPlainBuf = new Uint8Array(ct.length);
+        }
+        const result = this._encCipher.decrypt(ct, this._encRecvIV,
+                                               this._encPlainBuf, this._encRecvIV);
         this._encRecvIV = result.iv;
         const plaintext = result.data;
 
@@ -3213,10 +3240,13 @@ Websock.prototype._encryptedRecv = function (incoming) {
         const pldv = new DataView(plaintext.buffer, plaintext.byteOffset, plaintext.byteLength);
         const payloadLen = pldv.getUint16(0, false);
 
-        // Verify SHA-1
+        // Verify SHA-1 using reusable bounded scratch (<= 64 KiB)
         const hashLen = 4 + plaintext.length - 20;
-        const hashInput = new Uint8Array(hashLen);
-        const hidv = new DataView(hashInput.buffer);
+        if (!this._encHashBuf || this._encHashBuf.length < hashLen) {
+            this._encHashBuf = new Uint8Array(hashLen);
+        }
+        const hashInput = this._encHashBuf.subarray(0, hashLen);
+        const hidv = new DataView(hashInput.buffer, hashInput.byteOffset, hashLen);
         hidv.setUint32(0, this._encRecvSeq, false);
         hashInput.set(plaintext.subarray(0, plaintext.length - 20), 4);
         const expected = this._encSHA1(hashInput);
@@ -3242,8 +3272,17 @@ Websock.prototype._encryptedRecv = function (incoming) {
                 Log.Debug("ARD enc-recv: seq=" + (this._encRecvSeq - 1) + " len=" + vncData.length);
             }
             if (this._rQlen === this._rQi) {
-                this._rQlen = 0;
-                this._rQi = 0;
+                if (typeof this._resetDrainedRQ === 'function') {
+                    this._resetDrainedRQ();
+                } else {
+                    this._rQlen = 0;
+                    this._rQi = 0;
+                    const initialSize = this._encInitialRQSize || (2 * 1024 * 1024);
+                    if (this._rQbufferSize > initialSize) {
+                        this._rQbufferSize = initialSize;
+                        this._rQ = new Uint8Array(this._rQbufferSize);
+                    }
+                }
             }
             if (vncData.length > this._rQbufferSize - this._rQlen) {
                 this._expandCompactRQ(vncData.length);
@@ -3256,6 +3295,17 @@ Websock.prototype._encryptedRecv = function (incoming) {
 
     if (processed && this._rQlen - this._rQi > 0) {
         this._eventHandlers.message();
+        if (this._rQlen === this._rQi) {
+            const initialSize = this._encInitialRQSize || (2 * 1024 * 1024);
+            if (typeof this._resetDrainedRQ === 'function') {
+                this._resetDrainedRQ();
+            } else if (this._rQbufferSize > initialSize) {
+                this._rQlen = 0;
+                this._rQi = 0;
+                this._rQbufferSize = initialSize;
+                this._rQ = new Uint8Array(this._rQbufferSize);
+            }
+        }
     }
 };
 

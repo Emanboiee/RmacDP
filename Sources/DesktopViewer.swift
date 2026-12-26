@@ -645,7 +645,7 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
             process.executableURL = URL(fileURLWithPath: node)
             process.arguments = [
                 "--max-old-space-size=48",
-                "--max-semi-space-size=2",
+                "--max-semi-space-size=1",
                 script.path,
                 String(port),
             ] + (gated ? ["--prepare"] : [])
@@ -903,9 +903,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                     }
                   };
                   const obs = new MutationObserver(() => {
+                    if (enabledForConnection && document.documentElement.classList.contains('noVNC_connected')) return;
                     enableControl();
-                    setTimeout(enableControl, 150);
-                    setTimeout(enableControl, 500);
+                    if (!enabledForConnection) {
+                      setTimeout(enableControl, 150);
+                      setTimeout(enableControl, 500);
+                    }
                   });
                   obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class', 'disabled'] });
                   enableControl();
@@ -1117,6 +1120,8 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                 source: """
                     (() => {
                       let submitted = false;
+                      let pass = \(passLit);
+                      let obs = null;
                       const trySubmit = () => {
                         if (submitted) return;
                         const dlg = document.getElementById('noVNC_credentials_dlg');
@@ -1125,11 +1130,13 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                         const btn = document.getElementById('noVNC_credentials_button');
                         if (!dlg || !p || !btn || !dlg.classList.contains('noVNC_open')) return;
                         submitted = true;
+                        if (obs) { obs.disconnect(); obs = null; }
                         if (u) u.value = \(userLit);
-                        p.value = \(passLit);
+                        p.value = pass;
+                        pass = null;
                         setTimeout(() => btn.click(), 50);
                       };
-                      const obs = new MutationObserver(trySubmit);
+                      obs = new MutationObserver(trySubmit);
                       obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class'] });
                       trySubmit();
                     })();
@@ -2457,9 +2464,12 @@ final class DesktopViewer: NSObject, NSWindowDelegate, WKNavigationDelegate, WKS
                     }
                   };
                   const obs = new MutationObserver(() => {
+                    if (enabledForConnection && document.documentElement.classList.contains('noVNC_connected')) return;
                     enableControl();
-                    setTimeout(enableControl, 150);
-                    setTimeout(enableControl, 500);
+                    if (!enabledForConnection) {
+                      setTimeout(enableControl, 150);
+                      setTimeout(enableControl, 500);
+                    }
                   });
                   obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class', 'disabled'] });
                   enableControl();
@@ -2712,8 +2722,10 @@ enum LogoutDelivery {
         try? errorOutput.fileHandleForWriting.close()
         if let webView {
             webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageName)
+            webView.configuration.userContentController.removeAllUserScripts()
             webView.navigationDelegate = nil
             webView.stopLoading()
+            webView.removeFromSuperview()
             self.webView = nil
         }
         window.delegate = nil

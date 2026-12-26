@@ -27,6 +27,10 @@ function thousandsLut() {
     return lut;
 }
 
+// RGBA scratch kept between rects. A full-screen frame is 4–16+ MiB; keeping
+// it for the session pins that memory forever, so larger rects use a temporary.
+const PIXELS_RETAIN_MAX = 1024 * 1024;
+
 export default class ArdThousandsDecoder {
     constructor() {
         this._zlib = new Inflator();
@@ -35,14 +39,18 @@ export default class ArdThousandsDecoder {
         this._pixels32 = new Uint32Array(0);
     }
 
-    // Reuse one RGBA buffer across rects. blitImage consumes it
+    // Reuse one bounded RGBA buffer across small rects. blitImage consumes it
     // synchronously or copies it into the render queue.
     _ensurePixels(length) {
+        if (length > PIXELS_RETAIN_MAX) {
+            const pixels = new Uint8Array(length);
+            return { pixels, pixels32: new Uint32Array(pixels.buffer) };
+        }
         if (this._pixels.length < length) {
             this._pixels = new Uint8Array(length);
             this._pixels32 = new Uint32Array(this._pixels.buffer);
         }
-        return this._pixels;
+        return { pixels: this._pixels, pixels32: this._pixels32 };
     }
 
     decodeRect(x, y, width, height, sock, display, depth, native = false) {
@@ -71,6 +79,8 @@ export default class ArdThousandsDecoder {
 
     dispose() {
         this._zlib.dispose();
+        this._pixels = new Uint8Array(0);
+        this._pixels32 = new Uint32Array(0);
     }
 
     _paint(x, y, width, height, display, rgb555) {
@@ -79,8 +89,7 @@ export default class ArdThousandsDecoder {
         // pixel. Bit 15 is not part of any 5-bit field, so it is masked off
         // exactly as the field extraction did.
         const lut = thousandsLut();
-        const pixels = this._ensurePixels(width * height * 4);
-        const pixels32 = this._pixels32;
+        const { pixels, pixels32 } = this._ensurePixels(width * height * 4);
         for (let i = 0; i < width * height; i++) {
             pixels32[i] = lut[((rgb555[i * 2] << 8) | rgb555[i * 2 + 1]) & 0x7fff];
         }

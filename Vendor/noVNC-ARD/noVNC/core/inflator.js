@@ -18,22 +18,31 @@ const RETAINED_CHUNK_MAX = 1024 * 1024;
 
 export default class Inflate {
     constructor() {
-        this.strm = new ZStream();
+        // Defer pako ZStream + 100 KiB buffer allocation until fallback inflate
+        // is actually needed. Unused decoders and NativeInflate streams pay 0 B.
+        this.strm = null;
         this.chunkSize = INITIAL_CHUNK_SIZE;
+        this._retained = null;
+    }
+
+    _ensurePako() {
+        if (this.strm !== null) return;
+        this.strm = new ZStream();
         this._retained = new Uint8Array(this.chunkSize);
         this.strm.output = this._retained;
-
         inflateInit(this.strm);
     }
 
     setInput(data) {
         if (!data) {
+            if (this.strm === null) return;
             //FIXME: flush remaining data.
             /* eslint-disable camelcase */
             this.strm.input = null;
             this.strm.avail_in = 0;
             this.strm.next_in = 0;
         } else {
+            this._ensurePako();
             this.strm.input = data;
             this.strm.avail_in = this.strm.input.length;
             this.strm.next_in = 0;
@@ -42,6 +51,7 @@ export default class Inflate {
     }
 
     inflate(expected) {
+        this._ensurePako();
         // A rectangle larger than the retained cap gets a temporary output
         // buffer for this call only; smaller ones grow the retained buffer.
         let temporary = false;
@@ -106,10 +116,16 @@ export default class Inflate {
     dispose() {
         this._native?.dispose();
         this._native = undefined;
+        this._retained = null;
+        this.strm = null;
+        this.chunkSize = INITIAL_CHUNK_SIZE;
     }
 
     reset() {
-        this.dispose();
-        inflateReset(this.strm);
+        this._native?.dispose();
+        this._native = undefined;
+        if (this.strm !== null) {
+            inflateReset(this.strm);
+        }
     }
 }

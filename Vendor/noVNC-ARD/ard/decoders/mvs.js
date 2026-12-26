@@ -29,6 +29,16 @@ const CACHE_ENTRY_CR = 15;
 const CACHE_ENTRY_CB = 20;
 const CACHE_ENTRY_SIZE = CACHE_ENTRY_Y + CACHE_ENTRY_CR + CACHE_ENTRY_CB; // 99
 
+// Bounded direct-mapped cache of rendered RGBA tiles (2048 × 256 B = 512 KiB
+// vs 16.9 MiB for a flat 65001-slot table). Cache misses fall back to
+// re-rendering the 8×8 tile from `_cache`.
+const RENDER_CACHE_SIZE = 2048;
+const RENDER_CACHE_MASK = RENDER_CACHE_SIZE - 1;
+
+// Partial-width blit scratch kept between updates. Larger partial rects use a
+// temporary buffer so a single large update does not pin multi-MiB forever.
+const REGION_RETAIN_MAX = 1024 * 1024;
+
 // Coefficient buffer layout: Y[0..63], Cb[64..127], Cr[128..191], zigzag order
 const CB = 64;
 const CR = 128;
@@ -67,17 +77,19 @@ export default class ArdMVSDecoder {
         this._twoColorA = new Uint8Array(3);
         this._twoColorB = new Uint8Array(3);
 
-        this._cache = new Int8Array(CACHE_SIZE * CACHE_ENTRY_SIZE);
+        // Allocated lazily on first partial DCT tile so sessions using other
+        // encodings (e.g. Thousands) never pin 6.4 MiB for an unused ring.
+        this._cache = null;
         this._cacheWriteIdx = 0; // most recently written slot (0 = none yet)
         this._cacheLastIdx = 0;  // most recently loaded slot
         this._cacheCount = 0;    // total number of inserts
 
-        // Rendered pixels of cache slots that have been loaded, so that
-        // loading a slot again does not transform it again. A slot's pixels
-        // are current while its generation equals the quantization tables'.
-        // Allocated on first use.
-        this._cachePixels = null;    // Uint32Array (64 per slot)
-        this._cachePixelGen = null;  // Uint32Array (0 = not rendered)
+        // Bounded direct-mapped rendered pixel cache (512 KiB + 16 KiB tags).
+        // A slot's pixels are current while its tag matches `idx` and its
+        // generation equals the quantization tables'. Allocated on first use.
+        this._cachePixels = null;    // Uint32Array (RENDER_CACHE_SIZE * 64)
+        this._cachePixelSlot = null; // Uint32Array (RENDER_CACHE_SIZE)
+        this._cachePixelGen = null;  // Uint32Array (RENDER_CACHE_SIZE)
         this._quantGen = 1;
 
         // Decoded framebuffer (RGBA). Match tiles copy from it, so it has
@@ -528,9 +540,15 @@ export default class ArdMVSDecoder {
             this._cacheWriteIdx = 1;
         }
         this._cacheCount++;
+        if (this._cache === null) {
+            this._cache = new Int8Array(CACHE_SIZE * CACHE_ENTRY_SIZE);
+        }
         this._cache.set(entry, this._cacheWriteIdx * CACHE_ENTRY_SIZE);
-        if (this._cachePixelGen !== null) {
-            this._cachePixelGen[this._cacheWriteIdx] = 0;
+        if (this._cachePixelSlot !== null) {
+            const rSlot = this._cacheWriteIdx & RENDER_CACHE_MASK;
+            if (this._cachePixelSlot[rSlot] === this._cacheWriteIdx) {
+                this._cachePixelGen[rSlot] = 0;
+            }
         }
     }
 
@@ -719,21 +737,24 @@ export default class ArdMVSDecoder {
     // Renders a cached tile to _tileBuf. Returns false, leaving the tile
     // alone, if the slot has never been written.
     _loadCacheAndRender(idx) {
-        if (idx === 0 || idx > CACHE_SIZE || idx > this._cacheCount) {
+        if (idx === 0 || idx >= CACHE_SIZE || idx > this._cacheCount || this._cache === null) {
             Log.Warn("MVS: cache index " + idx + " out of range (" +
                      this._cacheCount + " cached)");
             return false;
         }
 
         if (this._cachePixels === null) {
-            this._cachePixels = new Uint32Array((CACHE_SIZE + 1) * 64);
-            this._cachePixelGen = new Uint32Array(CACHE_SIZE + 1);
+            this._cachePixels = new Uint32Array(RENDER_CACHE_SIZE * 64);
+            this._cachePixelSlot = new Uint32Array(RENDER_CACHE_SIZE);
+            this._cachePixelGen = new Uint32Array(RENDER_CACHE_SIZE);
         }
         const tile = this._tileBuf32;
         const pixels = this._cachePixels;
-        const pixelBase = idx * 64;
+        const rSlot = idx & RENDER_CACHE_MASK;
+        const pixelBase = rSlot * 64;
 
-        if (this._cachePixelGen[idx] === this._quantGen) {
+        if (this._cachePixelSlot[rSlot] === idx &&
+            this._cachePixelGen[rSlot] === this._quantGen) {
             for (let i = 0; i < 64; i++) {
                 tile[i] = pixels[pixelBase + i];
             }
@@ -758,7 +779,8 @@ export default class ArdMVSDecoder {
             for (let i = 0; i < 64; i++) {
                 pixels[pixelBase + i] = tile[i];
             }
-            this._cachePixelGen[idx] = this._quantGen;
+            this._cachePixelSlot[rSlot] = idx;
+            this._cachePixelGen[rSlot] = this._quantGen;
         }
 
         this._cacheLastIdx = idx;
@@ -894,17 +916,22 @@ export default class ArdMVSDecoder {
 
     // Send a region of the framebuffer to the display
     _blitRegion(display, x, y, width, height) {
-        if (x === 0 && y === 0 && width === this._fbWidth) {
-            display.blitImage(0, 0, width, height, this._fb, 0);
+        if (x === 0 && width === this._fbWidth) {
+            display.blitImage(0, y, width, height, this._fb, y * this._fbWidth * 4);
             return;
         }
-        // Reuse one region buffer across updates. blitImage either consumes
-        // it synchronously or copies it into the render queue, so the next
-        // update may overwrite it.
+        // Reuse one bounded region buffer across small partial updates.
+        // blitImage either consumes it synchronously or copies it into the
+        // render queue, so a large partial update gets a temporary buffer.
         const need = width * height * 4;
-        let region = this._region;
-        if (region === null || region.length < need) {
-            region = this._region = new Uint8Array(need);
+        let region;
+        if (need > REGION_RETAIN_MAX) {
+            region = new Uint8Array(need);
+        } else {
+            region = this._region;
+            if (region === null || region.length < need) {
+                region = this._region = new Uint8Array(need);
+            }
         }
         const stride = this._fbWidth * 4;
         const rowBytes = width * 4;
@@ -914,5 +941,32 @@ export default class ArdMVSDecoder {
             src += stride;
         }
         display.blitImage(x, y, width, height, region, 0);
+    }
+
+    dispose() {
+        this._cache = null;
+        this._cachePixels = null;
+        this._cachePixelSlot = null;
+        this._cachePixelGen = null;
+        this._cacheWriteIdx = 0;
+        this._cacheLastIdx = 0;
+        this._cacheCount = 0;
+        this._fb = null;
+        this._fb32 = null;
+        this._region = null;
+        this._fbWidth = 0;
+        this._fbHeight = 0;
+        this._screenTilesX = 0;
+        this._screenTilesTotal = 0;
+        this._tileDescThreshold = null;
+        this._tileDescYCoeffs = null;
+        this._tileDescCbValid = null;
+        this._tileDescCbDC = null;
+        this._tileDescCrValid = null;
+        this._tileDescCrDC = null;
+        this._tileDescFrameSeq = null;
+        this._tileDescRefIndex = null;
+        this._tileDescMatchX = null;
+        this._tileDescMatchY = null;
     }
 }

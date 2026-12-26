@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const fileUrl = (p) => 'file://' + join(root, p).replace(/\\/g, '/');
@@ -357,4 +358,228 @@ test('ARD ServerClipboard refuses a server-declared size above the cap', () => {
     assert.match(ard, /const ARD_CLIPBOARD_MAX_BYTES = 8 \* 1024 \* 1024;/);
     assert.match(ard, /if \(uncompSize > ARD_CLIPBOARD_MAX_BYTES\) \{/);
     assert.match(ard, /const compData = this\._sock\.rQshiftBytes\(compressedSize\);\s*\n\s*if \(uncompSize > ARD_CLIPBOARD_MAX_BYTES\)/);
+});
+
+// ---- MVS, ARD zlib decoders, lazy Inflator, encrypted rQ & Display ------
+
+test('ArdMVSDecoder defers cache allocation, bounds rendered cache & region, and releases on dispose', async () => {
+    const { default: ArdMVSDecoder } = await import(fileUrl('Vendor/noVNC-ARD/ard/decoders/mvs.js'));
+    const decoder = new ArdMVSDecoder();
+    assert.equal(decoder._cache, null, '6.4 MiB ring buffer must not allocate before first partial DCT');
+    assert.equal(decoder._cachePixels, null);
+    assert.equal(decoder._region, null);
+
+    // Ensure screen state at 1920x1080 and exercise full-width y > 0 zero-copy blit.
+    const blits = [];
+    const display = {
+        width: 1920,
+        height: 1080,
+        blitImage(x, y, w, h, arr, offset) {
+            blits.push({ x, y, w, h, arr, offset });
+        },
+    };
+    decoder._ensureScreenState(display);
+    decoder._blitRegion(display, 0, 100, 1920, 200);
+    assert.equal(decoder._region, null, 'full-width y > 0 band must blit directly from _fb without allocating _region');
+    assert.equal(blits[0].arr, decoder._fb);
+    assert.equal(blits[0].offset, 100 * 1920 * 4);
+
+    // Partial-width rect > 1 MiB uses a temporary buffer instead of pinning _region.
+    decoder._blitRegion(display, 8, 0, 1000, 500); // 2,000,000 bytes > 1 MiB
+    assert.equal(decoder._region, null, 'oversized partial blit must not be retained in _region');
+
+    // Small partial-width rect reuses _region.
+    decoder._blitRegion(display, 8, 0, 64, 64);
+    assert.ok(decoder._region instanceof Uint8Array);
+    assert.equal(decoder._region.byteLength, 64 * 64 * 4);
+
+    // Rendered tile cache is bounded to 2048 slots (512 KiB) and handles collisions cleanly.
+    decoder._cache = new Int8Array(65000 * 99);
+    decoder._cacheCount = 3000;
+    decoder._cache[1 * 99] = 10;     // slot 1 -> rSlot 1
+    decoder._cache[2049 * 99] = -20; // slot 2049 -> collides with rSlot 1
+    assert.equal(decoder._loadCacheAndRender(1), true);
+    assert.equal(decoder._cachePixels.byteLength, 2048 * 64 * 4);
+    const tile1 = decoder._tileBuf[0];
+    assert.equal(decoder._loadCacheAndRender(2049), true);
+    const tile2049 = decoder._tileBuf[0];
+    assert.notEqual(tile1, tile2049, 'colliding direct-mapped cache slot must re-render from _cache');
+    assert.equal(decoder._loadCacheAndRender(1), true);
+    assert.equal(decoder._tileBuf[0], tile1, 're-loading evicted slot restores exact pixels');
+
+    decoder.dispose();
+    assert.equal(decoder._cache, null);
+    assert.equal(decoder._cachePixels, null);
+    assert.equal(decoder._cachePixelSlot, null);
+    assert.equal(decoder._cachePixelGen, null);
+    assert.equal(decoder._fb, null);
+    assert.equal(decoder._region, null);
+    assert.equal(decoder._tileDescYCoeffs, null);
+});
+
+test('ARD zlib decoders cap retained _pixels at 1 MiB and release on dispose', async () => {
+    const { default: ArdThousandsDecoder } = await import(fileUrl('Vendor/noVNC-ARD/ard/decoders/zlib-thousands.js'));
+    const { default: ArdGray16Decoder } = await import(fileUrl('Vendor/noVNC-ARD/ard/decoders/zlib-16gray.js'));
+    const { default: ArdHalftoneDecoder } = await import(fileUrl('Vendor/noVNC-ARD/ard/decoders/zlib-halftone.js'));
+    const CAP = 1024 * 1024;
+    for (const Decoder of [ArdThousandsDecoder, ArdGray16Decoder, ArdHalftoneDecoder]) {
+        const d = new Decoder();
+        const small = d._ensurePixels(32 * 32 * 4);
+        assert.equal(small.pixels, d._pixels);
+        const big = d._ensurePixels(1920 * 1080 * 4);
+        assert.equal(big.pixels.byteLength, 1920 * 1080 * 4);
+        assert.notEqual(big.pixels, d._pixels, `${Decoder.name} must not retain >1 MiB _pixels`);
+        assert.ok(d._pixels.byteLength <= CAP);
+        d.dispose();
+        assert.equal(d._pixels.byteLength, 0);
+        assert.equal(d._pixels32.byteLength, 0);
+    }
+});
+
+test('Inflator defers pako ZStream/buffer allocation until fallback inflate and frees on dispose', async () => {
+    const { default: Inflate } = await import(fileUrl('Vendor/noVNC-ARD/noVNC/core/inflator.js'));
+    const inf = new Inflate();
+    assert.equal(inf.strm, null, 'unused Inflator must not allocate ZStream eagerly');
+    assert.equal(inf._retained, null, 'unused Inflator must not allocate 100 KiB buffer eagerly');
+    inf.reset();
+    assert.equal(inf.strm, null, 'reset on unused Inflator must not force pako init');
+
+    const payload = Buffer.alloc(64, 0x33);
+    inf.setInput(new Uint8Array(zlib.deflateSync(payload)));
+    const out = inf.inflate(64);
+    assert.equal(out[0], 0x33);
+    assert.ok(inf.strm !== null && inf._retained !== null);
+
+    inf.dispose();
+    assert.equal(inf.strm, null);
+    assert.equal(inf._retained, null);
+});
+
+test('Streaming SHA1 matches Node crypto across block boundaries and non-zero subarray offsets', async () => {
+    const { SHA1 } = await import(fileUrl('Vendor/noVNC-ARD/ard/crypto/sha1.js'));
+    for (const len of [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 65500]) {
+        const padded = Buffer.alloc(len + 13);
+        for (let i = 0; i < padded.length; i++) padded[i] = (i * 31 + 7) & 0xff;
+        const view = new Uint8Array(padded.buffer, padded.byteOffset + 7, len);
+        const actual = Buffer.from(SHA1(view));
+        const expected = crypto.createHash('sha1').update(view).digest();
+        assert.deepEqual(actual, expected, `SHA1 mismatch for len=${len}`);
+    }
+});
+
+test('Encrypted _encryptedRecv shrinks a grown 6 MiB receive queue and reuses scratch buffers', async () => {
+    const { default: Websock } = await import(fileUrl('Vendor/noVNC-ARD/noVNC/core/websock.js'));
+    const { AES128CBC } = await import(fileUrl('Vendor/noVNC-ARD/ard/crypto/aes128.js'));
+    const { SHA1 } = await import(fileUrl('Vendor/noVNC-ARD/ard/crypto/sha1.js'));
+    const ard = readFileSync(join(root, 'Vendor/noVNC-ARD/ard/ard-patch.js'), 'utf8');
+    const Log = { Info() {}, Debug() {}, Warn() {}, Error(m) { throw new Error(m); }, getLogging: () => 'warn' };
+    class TestSock extends Websock {}
+    for (const name of ['enableEncryption', '_encryptedRecv']) {
+        const start = ard.indexOf('Websock.prototype.' + name + ' = function');
+        assert.ok(start >= 0);
+        Function('Websock', 'Log', ard.slice(start, ard.indexOf('\n};', start) + 3))(TestSock, Log);
+    }
+    const key = Buffer.alloc(16, 5);
+    const iv = Buffer.alloc(16, 11);
+    const cipher = crypto.createCipheriv('aes-128-cbc', key, iv).setAutoPadding(false);
+    const makeRecord = (seq, payload) => {
+        const plain = Buffer.alloc(Math.ceil((payload.length + 22) / 16) * 16);
+        plain.writeUInt16BE(payload.length, 0);
+        payload.copy(plain, 2);
+        const seqBuf = Buffer.alloc(4);
+        seqBuf.writeUInt32BE(seq, 0);
+        crypto.createHash('sha1').update(seqBuf).update(plain.subarray(0, -20)).digest()
+            .copy(plain, plain.length - 20);
+        const len = Buffer.alloc(2);
+        len.writeUInt16BE(plain.length, 0);
+        return Buffer.concat([len, cipher.update(plain)]);
+    };
+
+    const sock = new TestSock();
+    sock.init();
+    sock._websocket = { readyState: WebSocket.OPEN };
+    sock.enableEncryption(new AES128CBC(key), SHA1, iv);
+    sock.on('message', () => { sock.rQskipBytes(sock.rQlen()); });
+
+    // Simulate a prior burst that grew _rQ to 6 MiB, now drained.
+    sock._rQbufferSize = 6 * 1024 * 1024;
+    sock._rQ = new Uint8Array(sock._rQbufferSize);
+    sock._rQlen = 100;
+    sock._rQi = 100;
+
+    sock._encryptedRecv(new Uint8Array(makeRecord(0, Buffer.from('hello'))));
+    assert.equal(sock._rQbufferSize, 2 * 1024 * 1024, 'drained encrypted receive queue shrinks back to 2 MiB');
+    assert.equal(sock._rQ.byteLength, 2 * 1024 * 1024);
+    const plainBuf = sock._encPlainBuf;
+    const hashBuf = sock._encHashBuf;
+    assert.ok(plainBuf instanceof Uint8Array);
+    assert.ok(hashBuf instanceof Uint8Array);
+
+    // Second record of same size reuses the exact same scratch buffers.
+    sock._encryptedRecv(new Uint8Array(makeRecord(1, Buffer.from('world'))));
+    assert.equal(sock._encPlainBuf, plainBuf);
+    assert.equal(sock._encHashBuf, hashBuf);
+});
+
+test('Display releases temporary resize canvas and zeros canvases on dispose with tightened caps', async () => {
+    const { default: Display } = await import(fileUrl('Vendor/noVNC-ARD/noVNC/core/display.js'));
+    const created = [];
+    const origCreate = globalThis.document.createElement;
+    globalThis.document.createElement = (tag) => {
+        const c = makeCanvas();
+        created.push(c);
+        return c;
+    };
+    try {
+        const target = makeCanvas();
+        const view = new Display(target);
+        assert.ok(view._maxRenderQBlitBytes <= 12 * 1024 * 1024);
+        assert.ok(view._maxRenderQImageBytes <= 8 * 1024 * 1024);
+
+        view.resize(1280, 720);
+        const before = created.length;
+        view.resize(1920, 1080);
+        assert.equal(created.length, before + 1);
+        const preserved = created[created.length - 1];
+        assert.equal(preserved.width, 0, 'temporary resize canvas must be zeroed immediately');
+        assert.equal(preserved.height, 0);
+
+        let closed = 0;
+        const img = { complete: false, src: 'data:image/jpeg;base64,AAAA', addEventListener() {} };
+        view._renderQPush({ type: 'img', img, byteLength: 32, x: 0, y: 0, width: 1, height: 1 });
+        view._renderQPush({
+            type: 'frame',
+            frame: { ready: false, promise: new Promise(() => {}), frame: { close() { closed++; } } },
+            x: 0, y: 0, width: 1, height: 1,
+        });
+        view.dispose();
+        assert.equal(target.width, 0);
+        assert.equal(target.height, 0);
+        assert.equal(view._backbuffer.width, 0);
+        assert.equal(view._backbuffer.height, 0);
+        assert.equal(view._renderQ.length, 0);
+        assert.equal(img.src, '');
+        assert.equal(closed, 1);
+    } finally {
+        globalThis.document.createElement = origCreate;
+    }
+});
+
+test('DesktopViewer teardown, MutationObserver cleanup, and disconnect hygiene are wired', () => {
+    const viewer = readFileSync(join(root, 'Sources/DesktopViewer.swift'), 'utf8');
+    assert.match(viewer, /"--max-semi-space-size=1"/);
+    const stopStart = viewer.indexOf('    func stop() {');
+    const stopEnd = viewer.indexOf('    func windowShouldClose(', stopStart);
+    const stopBody = viewer.slice(stopStart, stopEnd);
+    assert.match(stopBody, /webView\.configuration\.userContentController\.removeAllUserScripts\(\)/);
+    assert.match(stopBody, /webView\.removeFromSuperview\(\)/);
+    assert.match(viewer, /if \(obs\) \{ obs\.disconnect\(\); obs = null; \}/);
+    assert.match(viewer, /p\.value = pass;\s*\n\s*pass = null;/);
+    assert.match(viewer, /if \(enabledForConnection && document\.documentElement\.classList\.contains\('noVNC_connected'\)\) return;/);
+
+    const ard = readFileSync(join(root, 'Vendor/noVNC-ARD/ard/ard-patch.js'), 'utf8');
+    assert.match(ard, /this\._ardUserAvatarPng = new Uint8Array\(pngBytes\);/);
+    assert.match(ard, /this\._ardCursorCache\.clear\(\);/);
+    const rfb = readFileSync(join(root, 'Vendor/noVNC-ARD/noVNC/core/rfb.js'), 'utf8');
+    assert.match(rfb, /this\._display\?\.dispose\?\.\(\);/);
 });

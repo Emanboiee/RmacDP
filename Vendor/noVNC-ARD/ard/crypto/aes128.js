@@ -261,6 +261,7 @@ export class AES128ECB {
 export class AES128CBC {
     constructor(keyBytes) {
         this._cipher = new AES128(keyBytes);
+        this._decScratch = new Uint8Array(16);
     }
 
     encrypt(plaintext, iv) {
@@ -279,13 +280,15 @@ export class AES128CBC {
         return { data: x, iv: prev };
     }
 
-    decrypt(ciphertext, iv) {
+    decrypt(ciphertext, iv, outBuf = null, nextIvBuf = null) {
         const x = ciphertext instanceof Uint8Array ? ciphertext : new Uint8Array(ciphertext);
         if (x.length % 16 !== 0) { return null; }
-        const out = new Uint8Array(x.length);
+        const out = (outBuf && outBuf.length >= x.length)
+            ? outBuf.subarray(0, x.length)
+            : new Uint8Array(x.length);
         // CBC chains against the previous input block. Keep the input read-only
-        // and reuse the same 16-byte scratch for the entire record.
-        const dec = new Uint8Array(16);
+        // and reuse the same 16-byte scratch across records.
+        const dec = this._decScratch;
         if (!(iv instanceof Uint8Array)) iv = new Uint8Array(iv);
         for (let pos = 0; pos < x.length; pos += 16) {
             this._cipher.decryptBlock(x, pos, dec);
@@ -295,6 +298,14 @@ export class AES128CBC {
                 out[pos + j] = dec[j] ^ prev[base + j];
             }
         }
-        return { data: out, iv: new Uint8Array(x.length ? x.subarray(-16) : iv) };
+        let nextIv;
+        if (nextIvBuf && nextIvBuf.length >= 16) {
+            if (x.length) nextIvBuf.set(x.subarray(-16));
+            else if (nextIvBuf !== iv) nextIvBuf.set(iv.subarray(0, 16));
+            nextIv = nextIvBuf;
+        } else {
+            nextIv = new Uint8Array(x.length ? x.subarray(-16) : iv);
+        }
+        return { data: out, iv: nextIv };
     }
 }

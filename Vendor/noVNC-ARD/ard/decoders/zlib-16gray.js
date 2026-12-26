@@ -19,6 +19,8 @@ const GRAY16_LUT = new Uint32Array(16);
     }
 }
 
+const PIXELS_RETAIN_MAX = 1024 * 1024;
+
 export default class ArdGray16Decoder {
     constructor() {
         this._zlib = new Inflator();
@@ -27,14 +29,18 @@ export default class ArdGray16Decoder {
         this._pixels32 = new Uint32Array(0);
     }
 
-    // Reuse one RGBA buffer across rects. blitImage consumes it
+    // Reuse one bounded RGBA buffer across small rects. blitImage consumes it
     // synchronously or copies it into the render queue.
     _ensurePixels(length) {
+        if (length > PIXELS_RETAIN_MAX) {
+            const pixels = new Uint8Array(length);
+            return { pixels, pixels32: new Uint32Array(pixels.buffer) };
+        }
         if (this._pixels.length < length) {
             this._pixels = new Uint8Array(length);
             this._pixels32 = new Uint32Array(this._pixels.buffer);
         }
-        return this._pixels;
+        return { pixels: this._pixels, pixels32: this._pixels32 };
     }
 
     decodeRect(x, y, width, height, sock, display, depth, native = false) {
@@ -64,13 +70,14 @@ export default class ArdGray16Decoder {
 
     dispose() {
         this._zlib.dispose();
+        this._pixels = new Uint8Array(0);
+        this._pixels32 = new Uint32Array(0);
     }
 
     _paint(x, y, width, height, display, gray4, rowBytes) {
 
         // Convert 4-bit grayscale (2 pixels per byte) to RGBA.
-        const pixels = this._ensurePixels(width * height * 4);
-        const pixels32 = this._pixels32;
+        const { pixels, pixels32 } = this._ensurePixels(width * height * 4);
         let pIdx = 0;
         for (let row = 0; row < height; row++) {
             const rowOff = row * rowBytes;

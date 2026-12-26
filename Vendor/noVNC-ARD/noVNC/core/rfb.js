@@ -677,6 +677,7 @@ export default class RFB extends EventTargetMixin {
         this._disposeMessageResumeChannel();
         this._decodedRect = null;
         for (const decoder of Object.values(this._decoders)) decoder.dispose?.();
+        this._display?.dispose?.();
         document.removeEventListener(
             'visibilitychange', this._eventHandlers.handleVisibilityChange);
         Log.Debug("<< RFB.disconnect");

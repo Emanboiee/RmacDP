@@ -16,14 +16,14 @@ export default class Display {
 
         this._renderQ = [];  // queue drawing actions for in-order rendering
         // Bound RGBA blits buffered while waiting on an image/video frame:
-        // 24 MiB is 3 full 1080p RGBA frames, independent of the network
+        // 12 MiB is ~1.5 full 1080p RGBA frames, independent of the network
         // receive queue cap.
         this._renderQBlitBytes = 0;
-        this._maxRenderQBlitBytes = 24 * 1024 * 1024;
+        this._maxRenderQBlitBytes = 12 * 1024 * 1024;
         // Bound queued JPEG/PNG images (base64 data URL bytes) and video
         // frames while an earlier decode holds the render queue.
         this._renderQImageBytes = 0;
-        this._maxRenderQImageBytes = 16 * 1024 * 1024;
+        this._maxRenderQImageBytes = 8 * 1024 * 1024;
         this._renderQFrames = 0;
         this._maxRenderQFrames = 16;
         this._flushPromise = null;
@@ -239,6 +239,10 @@ export default class Display {
 
             if (preserved) {
                 this._drawCtx.drawImage(preserved, 0, 0);
+                // Release the temporary canvas GPU IOSurface immediately
+                // instead of waiting for GC to sweep the detached element.
+                preserved.width = 0;
+                preserved.height = 0;
             }
         }
 
@@ -720,5 +724,39 @@ export default class Display {
             this._flushPromise = null;
             this._flushResolve = null;
         }
+    }
+
+    dispose() {
+        for (const action of this._renderQ) {
+            if (action.type === 'img' && action.img) {
+                action.img.src = "";
+            } else if (action.type === 'frame') {
+                this._closeQueuedFrame(action);
+            }
+        }
+        this._renderQ = [];
+        this._renderQBlitBytes = 0;
+        this._renderQImageBytes = 0;
+        this._renderQFrames = 0;
+        this._fullRefreshPending = false;
+        if (this._flushResolve) {
+            this._flushResolve();
+            this._flushPromise = null;
+            this._flushResolve = null;
+        }
+        // Zero canvas dimensions so WebKit releases backing GPU IOSurfaces
+        // immediately on disconnect instead of holding them until GC.
+        if (this._backbuffer) {
+            this._backbuffer.width = 0;
+            this._backbuffer.height = 0;
+        }
+        if (this._target) {
+            this._target.width = 0;
+            this._target.height = 0;
+        }
+        this._fbWidth = 0;
+        this._fbHeight = 0;
+        this._viewportLoc.w = 0;
+        this._viewportLoc.h = 0;
     }
 }

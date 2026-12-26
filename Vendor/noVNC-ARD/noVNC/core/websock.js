@@ -359,19 +359,22 @@ export default class Websock {
         this._rQi = 0;
     }
 
+    // Reset indices once fully drained and release any growth above the
+    // initial size so a burst never pins MAX_RQ_GROW_SIZE forever.
+    // A fresh array keeps outstanding subarray views valid.
+    _resetDrainedRQ() {
+        this._rQlen = 0;
+        this._rQi = 0;
+        if (this._rQbufferSize > INITIAL_RQ_SIZE) {
+            this._rQbufferSize = INITIAL_RQ_SIZE;
+            this._rQ = new Uint8Array(this._rQbufferSize);
+        }
+    }
+
     // push arraybuffer values onto the end of the receive que
     _recvMessage(e) {
         if (this._rQlen == this._rQi) {
-            // All data has now been processed, this means we
-            // can reset the receive queue.
-            this._rQlen = 0;
-            this._rQi = 0;
-            // Release any growth above the initial size once fully drained.
-            // A fresh array keeps outstanding subarray views valid.
-            if (this._rQbufferSize > INITIAL_RQ_SIZE) {
-                this._rQbufferSize = INITIAL_RQ_SIZE;
-                this._rQ = new Uint8Array(this._rQbufferSize);
-            }
+            this._resetDrainedRQ();
         }
         const u8 = new Uint8Array(e.data);
         if (u8.length > this._rQbufferSize - this._rQlen) {
@@ -382,6 +385,9 @@ export default class Websock {
 
         if (this._rQlen - this._rQi > 0) {
             this._eventHandlers.message();
+            if (this._rQlen === this._rQi && this._rQbufferSize > INITIAL_RQ_SIZE) {
+                this._resetDrainedRQ();
+            }
         } else {
             Log.Debug("Ignoring empty message");
         }
